@@ -30,9 +30,8 @@ jobs:
           java-version: "17"
 
       - uses: android-actions/setup-android@v3
-
-      - name: Install Android SDK Platform 35 & Build-Tools
-        run: sdkmanager "platforms;android-35" "build-tools;35.0.0"
+        with:
+          packages: "platforms;android-35 build-tools;35.0.0"
 
       - name: Compile droiddom-agent.jar via javac + d8
         run: bash scripts/build-agent.sh

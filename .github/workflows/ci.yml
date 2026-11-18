@@ -34,9 +34,8 @@ jobs:
 
       - name: Set up Android SDK (android-35 & d8)
         uses: android-actions/setup-android@v3
-
-      - name: Install Android Platform & Build-Tools
-        run: sdkmanager "platforms;android-35" "build-tools;35.0.0"
+        with:
+          packages: "platforms;android-35 build-tools;35.0.0"
 
       - name: Build 19KB Android Resident Micro-Agent (Unix)
         if: runner.os != 'Windows'
