@@ -1,0 +1,21 @@
+{
+  "scannedAt": "2026-11-18T02:04:18.1270503+08:00",
+  "serialHint": "",
+  "brand": "Redmi",
+  "model": "25102RKBEC",
+  "androidRelease": "17",
+  "sdkInt": 37,
+  "displayId": "CP2A.260605.016",
+  "signatures": {
+    "uiAutomationLooperCtor": true,
+    "uiAutomationConnectFlags": true,
+    "getWindowsOnAllDisplays": true,
+    "flagNotAccessibilityTool": true,
+    "checkedTriStateInt": true,
+    "expandedStateApi": true,
+    "supplementalDescription": true,
+    "fieldRequiredApi": true,
+    "accessibilityDataSensitive": true,
+    "embeddedUiHostWindowId": true
+  }
+}

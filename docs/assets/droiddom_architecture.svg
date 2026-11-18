@@ -1,0 +1,90 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 390" width="1120" height="390" role="img" aria-label="DroidDOM Architecture">
+  <defs>
+    <linearGradient id="archBg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#090d16"/>
+      <stop offset="100%" stop-color="#0b101d"/>
+    </linearGradient>
+    <linearGradient id="accentLine" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#00f0ff"/>
+      <stop offset="50%" stop-color="#3b82f6"/>
+      <stop offset="100%" stop-color="#a855f7"/>
+    </linearGradient>
+    <marker id="arrowCyan" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#00f0ff"/>
+    </marker>
+    <marker id="arrowViolet" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#a855f7"/>
+    </marker>
+  </defs>
+
+  <rect x="2" y="2" width="1116" height="386" rx="22" fill="url(#archBg)" stroke="rgba(255,255,255,0.12)" stroke-width="1.5"/>
+
+  <rect x="34" y="36" width="256" height="318" rx="16" fill="rgba(17,24,39,0.75)" stroke="rgba(0,240,255,0.3)" stroke-width="1.2"/>
+  <text x="162" y="68" text-anchor="middle" fill="#67e8f9" font-family="JetBrains Mono, Consolas, monospace" font-size="11.5" font-weight="700" letter-spacing="1">AGENT CLIENTS</text>
+  <text x="162" y="90" text-anchor="middle" fill="#94a3b8" font-family="Inter, Segoe UI, sans-serif" font-size="11.5">Auto-configured via droiddom connect</text>
+
+  <rect x="54" y="110" width="216" height="44" rx="9" fill="rgba(0,240,255,0.08)" stroke="rgba(0,240,255,0.24)"/>
+  <text x="162" y="130" text-anchor="middle" fill="#f8fafc" font-family="Inter, Segoe UI, sans-serif" font-size="12.5" font-weight="600">Claude Code · Codex · Kimi</text>
+  <text x="162" y="146" text-anchor="middle" fill="#67e8f9" font-family="JetBrains Mono, Consolas, monospace" font-size="10">SKILL.md (CLI) + MCP</text>
+
+  <rect x="54" y="168" width="216" height="44" rx="9" fill="rgba(59,130,246,0.08)" stroke="rgba(59,130,246,0.26)"/>
+  <text x="162" y="188" text-anchor="middle" fill="#f8fafc" font-family="Inter, Segoe UI, sans-serif" font-size="12.5" font-weight="600">Cursor · Windsurf · OpenCode</text>
+  <text x="162" y="204" text-anchor="middle" fill="#93c5fd" font-family="JetBrains Mono, Consolas, monospace" font-size="10">MCP stdio (JSON-RPC 2.0)</text>
+
+  <rect x="54" y="226" width="216" height="44" rx="9" fill="rgba(168,85,247,0.08)" stroke="rgba(168,85,247,0.26)"/>
+  <text x="162" y="246" text-anchor="middle" fill="#f8fafc" font-family="Inter, Segoe UI, sans-serif" font-size="12.5" font-weight="600">Claude Desktop · DeepSeek</text>
+  <text x="162" y="262" text-anchor="middle" fill="#d8b4fe" font-family="JetBrains Mono, Consolas, monospace" font-size="10">Cherry Studio · Cline · Grok</text>
+
+  <rect x="54" y="286" width="216" height="46" rx="9" fill="rgba(245,158,11,0.08)" stroke="rgba(245,158,11,0.3)"/>
+  <text x="162" y="306" text-anchor="middle" fill="#fde68a" font-family="Inter, Segoe UI, sans-serif" font-size="12" font-weight="600">Human Operator</text>
+  <text x="162" y="323" text-anchor="middle" fill="#fbbf24" font-family="JetBrains Mono, Consolas, monospace" font-size="10">Take over / 2FA Handoff Gate</text>
+
+  <line x1="290" y1="150" x2="366" y2="150" stroke="#00f0ff" stroke-width="1.8" marker-end="url(#arrowCyan)"/>
+  <text x="328" y="142" text-anchor="middle" fill="#67e8f9" font-family="JetBrains Mono, Consolas, monospace" font-size="9.5">CLI / MCP</text>
+
+  <line x1="290" y1="265" x2="366" y2="265" stroke="#a855f7" stroke-width="1.8" marker-end="url(#arrowViolet)"/>
+  <text x="328" y="257" text-anchor="middle" fill="#d8b4fe" font-family="JetBrains Mono, Consolas, monospace" font-size="9.5">60fps Overlay</text>
+
+  <rect x="372" y="36" width="336" height="318" rx="16" fill="rgba(17,24,39,0.85)" stroke="url(#accentLine)" stroke-width="1.5"/>
+  <text x="540" y="68" text-anchor="middle" fill="#ffffff" font-family="JetBrains Mono, Consolas, monospace" font-size="12" font-weight="700" letter-spacing="0.8">DROIDDOM HOST (SINGLE RUST BINARY)</text>
+  <text x="540" y="88" text-anchor="middle" fill="#94a3b8" font-family="Inter, Segoe UI, sans-serif" font-size="11.5">No Python or Node runtime required</text>
+
+  <rect x="394" y="108" width="292" height="68" rx="10" fill="rgba(0,240,255,0.07)" stroke="rgba(0,240,255,0.28)"/>
+  <text x="540" y="131" text-anchor="middle" fill="#f8fafc" font-family="Inter, Segoe UI, sans-serif" font-size="13" font-weight="700">Semantic @ref Compiler + Diff</text>
+  <text x="540" y="150" text-anchor="middle" fill="#cbd5e1" font-family="JetBrains Mono, Consolas, monospace" font-size="10.5">Z-Order Occlusion Culling · IME Collapse</text>
+  <text x="540" y="165" text-anchor="middle" fill="#67e8f9" font-family="JetBrains Mono, Consolas, monospace" font-size="10">Warm Loopback TCP (~180 tokens/frame)</text>
+
+  <rect x="394" y="190" width="292" height="72" rx="10" fill="rgba(168,85,247,0.08)" stroke="rgba(168,85,247,0.3)"/>
+  <text x="540" y="213" text-anchor="middle" fill="#f8fafc" font-family="Inter, Segoe UI, sans-serif" font-size="13" font-weight="700">Transparent Desktop Overlay</text>
+  <text x="540" y="232" text-anchor="middle" fill="#cbd5e1" font-family="JetBrains Mono, Consolas, monospace" font-size="10.5">tao + wry Per-Pixel Alpha Window</text>
+  <text x="540" y="248" text-anchor="middle" fill="#d8b4fe" font-family="JetBrains Mono, Consolas, monospace" font-size="10">WebCodecs H.264 · Point-Cloud · X-Ray</text>
+
+  <rect x="394" y="276" width="292" height="56" rx="10" fill="rgba(16,185,129,0.08)" stroke="rgba(16,185,129,0.28)"/>
+  <text x="540" y="299" text-anchor="middle" fill="#f8fafc" font-family="Inter, Segoe UI, sans-serif" font-size="12.5" font-weight="700">Dual Mode + ADB Device Suite</text>
+  <text x="540" y="317" text-anchor="middle" fill="#6ee7b7" font-family="JetBrains Mono, Consolas, monospace" font-size="10">Headless (0% GPU) · App / File / Clip / Wi-Fi</text>
+
+  <line x1="708" y1="145" x2="796" y2="145" stroke="#00f0ff" stroke-width="1.8" marker-end="url(#arrowCyan)"/>
+  <text x="752" y="136" text-anchor="middle" fill="#67e8f9" font-family="JetBrains Mono, Consolas, monospace" font-size="9.5">:27918 DOM</text>
+
+  <line x1="708" y1="230" x2="796" y2="230" stroke="#a855f7" stroke-width="1.8" marker-end="url(#arrowViolet)"/>
+  <text x="752" y="221" text-anchor="middle" fill="#d8b4fe" font-family="JetBrains Mono, Consolas, monospace" font-size="9.5">:27919 H.264</text>
+
+  <rect x="802" y="36" width="284" height="318" rx="16" fill="rgba(17,24,39,0.75)" stroke="rgba(168,85,247,0.34)" stroke-width="1.2"/>
+  <text x="944" y="68" text-anchor="middle" fill="#d8b4fe" font-family="JetBrains Mono, Consolas, monospace" font-size="11.5" font-weight="700" letter-spacing="0.8">ANDROID 10 - 17+ DEVICE</text>
+  <text x="944" y="88" text-anchor="middle" fill="#94a3b8" font-family="Inter, Segoe UI, sans-serif" font-size="11.5">Zero APK · 22 KB app_process Agent</text>
+
+  <rect x="822" y="108" width="244" height="52" rx="9" fill="rgba(255,255,255,0.04)" stroke="rgba(255,255,255,0.12)"/>
+  <text x="944" y="130" text-anchor="middle" fill="#f8fafc" font-family="Inter, Segoe UI, sans-serif" font-size="12.5" font-weight="600">In-Memory UiAutomation Bridge</text>
+  <text x="944" y="147" text-anchor="middle" fill="#94a3b8" font-family="JetBrains Mono, Consolas, monospace" font-size="10">0.8 ms - 9 ms Binder Tree Read</text>
+
+  <rect x="822" y="172" width="244" height="52" rx="9" fill="rgba(255,255,255,0.04)" stroke="rgba(255,255,255,0.12)"/>
+  <text x="944" y="194" text-anchor="middle" fill="#f8fafc" font-family="Inter, Segoe UI, sans-serif" font-size="12.5" font-weight="600">Native · Compose · Flutter · WebView</text>
+  <text x="944" y="211" text-anchor="middle" fill="#94a3b8" font-family="JetBrains Mono, Consolas, monospace" font-size="10">Virtual Semantics + Live CDP Splice</text>
+
+  <rect x="822" y="236" width="244" height="52" rx="9" fill="rgba(255,255,255,0.04)" stroke="rgba(255,255,255,0.12)"/>
+  <text x="944" y="258" text-anchor="middle" fill="#f8fafc" font-family="Inter, Segoe UI, sans-serif" font-size="12.5" font-weight="600">Zero-Copy MediaCodec H.264</text>
+  <text x="944" y="275" text-anchor="middle" fill="#94a3b8" font-family="JetBrains Mono, Consolas, monospace" font-size="10">On-Demand VirtualDisplay (0% Idle)</text>
+
+  <rect x="822" y="300" width="244" height="36" rx="8" fill="rgba(0,240,255,0.07)" stroke="rgba(0,240,255,0.22)"/>
+  <text x="944" y="322" text-anchor="middle" fill="#67e8f9" font-family="JetBrains Mono, Consolas, monospace" font-size="10.5">Unrooted Shell · Magisk · KSU · APatch</text>
+</svg>

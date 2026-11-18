@@ -1,0 +1,80 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 440" width="1120" height="440" role="img" aria-label="DroidDOM Latency and Token Benchmark">
+  <defs>
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#090d16"/>
+      <stop offset="55%" stop-color="#0d1220"/>
+      <stop offset="100%" stop-color="#080b13"/>
+    </linearGradient>
+    <linearGradient id="cyanViolet" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#00f0ff"/>
+      <stop offset="55%" stop-color="#3b82f6"/>
+      <stop offset="100%" stop-color="#a855f7"/>
+    </linearGradient>
+    <linearGradient id="emeraldCyan" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#10b981"/>
+      <stop offset="100%" stop-color="#00f0ff"/>
+    </linearGradient>
+    <linearGradient id="slateWarn" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#334155"/>
+      <stop offset="100%" stop-color="#475569"/>
+    </linearGradient>
+    <linearGradient id="amberRed" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#475569"/>
+      <stop offset="100%" stop-color="#64748b"/>
+    </linearGradient>
+    <filter id="glow" x="-15%" y="-30%" width="130%" height="160%">
+      <feGaussianBlur stdDeviation="6" result="blur"/>
+      <feComposite in="SourceGraphic" in2="blur" operator="over"/>
+    </filter>
+  </defs>
+
+  <rect x="2" y="2" width="1116" height="436" rx="22" fill="url(#bgGrad)" stroke="rgba(255,255,255,0.12)" stroke-width="1.5"/>
+  <rect x="2" y="2" width="1116" height="3" rx="2" fill="url(#cyanViolet)" opacity="0.85"/>
+
+  <text x="42" y="50" fill="#f8fafc" font-family="Inter, -apple-system, BlinkMacSystemFont, Segoe UI, sans-serif" font-size="20" font-weight="700" letter-spacing="-0.3">Hardware Benchmark · Android 15 - 17 Devices</text>
+  <text x="42" y="74" fill="#94a3b8" font-family="JetBrains Mono, Consolas, monospace" font-size="12">Measured on REDMI K90 Pro Max (API 37) · OnePlus 15 (API 37) · Xiaomi 14 Pro (API 36) · OnePlus Ace Pro (API 35)</text>
+
+  <rect x="866" y="30" width="212" height="34" rx="17" fill="rgba(0,240,255,0.1)" stroke="rgba(0,240,255,0.38)" stroke-width="1"/>
+  <text x="972" y="52" text-anchor="middle" fill="#67e8f9" font-family="JetBrains Mono, Consolas, monospace" font-size="12.5" font-weight="700">20x - 188x FASTER</text>
+
+  <line x1="42" y1="96" x2="1078" y2="96" stroke="rgba(255,255,255,0.08)" stroke-width="1"/>
+
+  <text x="42" y="132" fill="#e2e8f0" font-family="Inter, Segoe UI, sans-serif" font-size="14.5" font-weight="600">End-to-End Snapshot RTT (Lower is Better)</text>
+
+  <text x="42" y="170" fill="#ffffff" font-family="Inter, Segoe UI, sans-serif" font-size="13.5" font-weight="700">DroidDOM (Warm Loopback TCP)</text>
+  <rect x="42" y="180" width="470" height="28" rx="7" fill="rgba(255,255,255,0.04)"/>
+  <rect x="42" y="180" width="18" height="28" rx="6" fill="url(#cyanViolet)" filter="url(#glow)"/>
+  <text x="70" y="199" fill="#67e8f9" font-family="JetBrains Mono, Consolas, monospace" font-size="13" font-weight="700">10.1 - 14.2 ms</text>
+
+  <text x="42" y="242" fill="#94a3b8" font-family="Inter, Segoe UI, sans-serif" font-size="13">screencap + Vision Model Loop</text>
+  <rect x="42" y="252" width="470" height="28" rx="7" fill="rgba(255,255,255,0.04)"/>
+  <rect x="42" y="252" width="320" height="28" rx="7" fill="url(#slateWarn)"/>
+  <text x="372" y="271" fill="#cbd5e1" font-family="JetBrains Mono, Consolas, monospace" font-size="12.5">1,850 ms</text>
+
+  <text x="42" y="314" fill="#94a3b8" font-family="Inter, Segoe UI, sans-serif" font-size="13">adb shell uiautomator dump (120 Hz UI / Games)</text>
+  <rect x="42" y="324" width="470" height="28" rx="7" fill="rgba(255,255,255,0.04)"/>
+  <rect x="42" y="324" width="456" height="28" rx="7" fill="url(#amberRed)"/>
+  <text x="396" y="343" fill="#f8fafc" font-family="JetBrains Mono, Consolas, monospace" font-size="12.5">2,840 ms+</text>
+
+  <line x1="560" y1="114" x2="560" y2="386" stroke="rgba(255,255,255,0.08)" stroke-width="1"/>
+
+  <text x="598" y="132" fill="#e2e8f0" font-family="Inter, Segoe UI, sans-serif" font-size="14.5" font-weight="600">Context Tokens per Step (Lower is Better)</text>
+
+  <text x="598" y="170" fill="#ffffff" font-family="Inter, Segoe UI, sans-serif" font-size="13.5" font-weight="700">DroidDOM Compact @ref DOM (+ --diff)</text>
+  <rect x="598" y="180" width="480" height="28" rx="7" fill="rgba(255,255,255,0.04)"/>
+  <rect x="598" y="180" width="22" height="28" rx="6" fill="url(#emeraldCyan)" filter="url(#glow)"/>
+  <text x="630" y="199" fill="#34d399" font-family="JetBrains Mono, Consolas, monospace" font-size="13" font-weight="700">~180 tokens  (-96.8%)</text>
+
+  <text x="598" y="242" fill="#94a3b8" font-family="Inter, Segoe UI, sans-serif" font-size="13">1080x2400 Screenshot + Set-of-Mark VLM</text>
+  <rect x="598" y="252" width="480" height="28" rx="7" fill="rgba(255,255,255,0.04)"/>
+  <rect x="598" y="252" width="235" height="28" rx="7" fill="url(#slateWarn)"/>
+  <text x="844" y="271" fill="#cbd5e1" font-family="JetBrains Mono, Consolas, monospace" font-size="12.5">~3,800 tokens</text>
+
+  <text x="598" y="314" fill="#94a3b8" font-family="Inter, Segoe UI, sans-serif" font-size="13">Raw Unfiltered Accessibility XML</text>
+  <rect x="598" y="324" width="480" height="28" rx="7" fill="rgba(255,255,255,0.04)"/>
+  <rect x="598" y="324" width="464" height="28" rx="7" fill="url(#amberRed)"/>
+  <text x="942" y="343" fill="#f8fafc" font-family="JetBrains Mono, Consolas, monospace" font-size="12.5">~9,600 tokens</text>
+
+  <rect x="42" y="378" width="1036" height="40" rx="10" fill="rgba(255,255,255,0.03)" stroke="rgba(255,255,255,0.07)" stroke-width="1"/>
+  <text x="560" y="403" text-anchor="middle" fill="#cbd5e1" font-family="JetBrains Mono, Consolas, monospace" font-size="12">No APK Install  ·  22 KB Resident app_process Agent  ·  Single ~1.5 MB Rust Binary  ·  Headless (0% GPU) + 60fps Transparent Overlay</text>
+</svg>

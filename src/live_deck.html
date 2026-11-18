@@ -1,0 +1,2263 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>DroidDOM</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Space+Grotesk:wght@600;700&display=swap" rel="stylesheet" />
+  <style>
+    @property --capsule-angle {
+      syntax: "<angle>";
+      initial-value: 0deg;
+      inherits: false;
+    }
+
+    :root {
+      --surface-glass: rgba(13, 16, 24, 0.92);
+      --border-subtle: rgba(255, 255, 255, 0.11);
+      --border-strong: rgba(255, 255, 255, 0.2);
+      --text-primary: #f8fafc;
+      --text-secondary: #94a3b8;
+      --text-muted: #64748b;
+      --cyan: #00f0ff;
+      --sapphire: #3b82f6;
+      --violet: #a855f7;
+      --amber: #f59e0b;
+      --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
+      --font-display: "Space Grotesk", "Inter", "PingFang SC", sans-serif;
+      --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Consolas, monospace;
+      --ease-spring: cubic-bezier(0.22, 1, 0.36, 1);
+    }
+
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+      user-select: none;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    /* 100% ZERO WEBPAGE BACKGROUND — Pure Per-Pixel Alpha Floating Desktop Widget */
+    html, body {
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: transparent !important;
+      color: var(--text-primary);
+      font-family: var(--font-sans);
+    }
+
+    .studio {
+      width: 100%;
+      height: 100%;
+      display: flex;
+      align-items: flex-start;
+      justify-content: flex-start;
+      padding: 14px 16px;
+      gap: 14px;
+    }
+
+    /* Center neatly only when opened inside a wide regular browser tab */
+    body.in-browser .studio {
+      align-items: flex-start;
+      justify-content: center;
+      padding-top: max(16px, calc((100vh - 848px) * 0.5));
+    }
+
+    /* === FLOATING HANDSET + RIGHT BAR + BOTTOM NEURAL CAPSULE === */
+    .device-assembly {
+      display: inline-flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 12px;
+      position: relative;
+      z-index: 10;
+    }
+
+    .handset-row {
+      display: flex;
+      align-items: flex-start;
+      position: relative;
+    }
+
+    /* Subtle Tight Bioluminescent Rim Glow (Contained within 14px widget margin so zero box clipping!) */
+    .chassis-backlight {
+      position: absolute;
+      inset: -5px;
+      border-radius: 49px;
+      background: conic-gradient(
+        from var(--capsule-angle),
+        rgba(0, 240, 255, 0.45),
+        rgba(59, 130, 246, 0.2),
+        rgba(168, 85, 247, 0.45),
+        rgba(59, 130, 246, 0.2),
+        rgba(0, 240, 255, 0.45)
+      );
+      filter: blur(10px);
+      animation: spinOrbit 4.8s linear infinite;
+      opacity: 0.9;
+      pointer-events: none;
+      transition: opacity 0.35s ease;
+    }
+
+    body[data-mode="handoff"] .chassis-backlight {
+      background: conic-gradient(
+        from var(--capsule-angle),
+        rgba(251, 191, 36, 0.52),
+        rgba(239, 68, 68, 0.38),
+        rgba(245, 158, 11, 0.52)
+      );
+      animation-duration: 2.4s;
+    }
+
+    body[data-mode="user"] .chassis-backlight {
+      opacity: 0;
+    }
+
+    @keyframes spinOrbit {
+      to { --capsule-angle: 360deg; }
+    }
+
+    /* Brushed Dark-Titanium Handset Chassis (Draggable Bezel!) */
+    .phone-rig {
+      position: relative;
+      padding: 9px;
+      border-radius: 44px;
+      background: linear-gradient(160deg, #303540 0%, #171922 42%, #0d0f14 100%);
+      box-shadow:
+        0 0 0 1px rgba(255, 255, 255, 0.16),
+        inset 0 1px 1px rgba(255, 255, 255, 0.18),
+        0 14px 32px -8px rgba(0, 0, 0, 0.72);
+      z-index: 2;
+      cursor: grab;
+    }
+
+    .phone-rig:active {
+      cursor: grabbing;
+    }
+
+    /* Physical Side Buttons */
+    .phone-rig::before {
+      content: "";
+      position: absolute;
+      left: -2.5px;
+      top: 126px;
+      width: 2.5px;
+      height: 78px;
+      background: linear-gradient(180deg, #434957, #1d2029);
+      border-radius: 2px 0 0 2px;
+      pointer-events: none;
+    }
+
+    .phone-rig::after {
+      content: "";
+      position: absolute;
+      right: -2.5px;
+      top: 162px;
+      width: 2.5px;
+      height: 50px;
+      background: linear-gradient(180deg, #434957, #1d2029);
+      border-radius: 0 2px 2px 0;
+      pointer-events: none;
+    }
+
+    .bezel-inner {
+      position: relative;
+      z-index: 2;
+      padding: 3px;
+      border-radius: 36px;
+      background: #030406;
+      box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.06);
+    }
+
+    .screen-wrap {
+      position: relative;
+      border-radius: 33px;
+      overflow: hidden;
+      background: #06070b;
+      cursor: default;
+    }
+
+    body[data-mode="user"] .screen-wrap {
+      cursor: pointer;
+    }
+
+    #videoCanvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+      background: #06070b;
+    }
+
+    /* 1. 60fps WebGL Liquid Plasma Perimeter Shader */
+    #auraShaderCanvas {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      border-radius: 33px;
+      pointer-events: none;
+      z-index: 6;
+    }
+
+    /* 2. 60fps Real-Screen 3D LiDAR Point-Cloud Sweep Canvas */
+    #pointCloudCanvas {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      border-radius: 33px;
+      pointer-events: none;
+      mix-blend-mode: screen;
+      z-index: 11;
+    }
+
+    /* 3. 60fps Comet Ribbon & Impact Sparks Canvas */
+    #fxCanvas {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      border-radius: 33px;
+      pointer-events: none;
+      z-index: 13;
+    }
+
+    /* Sci-Fi Viewfinder Corner Reticle */
+    .hud-corners {
+      position: absolute;
+      inset: 9px;
+      pointer-events: none;
+      z-index: 7;
+      opacity: 0.78;
+      transition: opacity 0.3s ease;
+    }
+
+    body[data-mode="user"] .hud-corners {
+      opacity: 0;
+    }
+
+    .hud-corners svg {
+      width: 100%;
+      height: 100%;
+    }
+
+    /* Dynamic Island Neural Pill */
+    .island-pill {
+      position: absolute;
+      top: 10px;
+      left: 50%;
+      transform: translateX(-50%) translateY(-6px) scale(0.95);
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      height: 24px;
+      padding: 0 11px;
+      border-radius: 999px;
+      background: rgba(7, 10, 16, 0.9);
+      backdrop-filter: blur(16px);
+      border: 1px solid rgba(0, 240, 255, 0.42);
+      color: #ecfeff;
+      font-family: var(--font-mono);
+      font-size: 10px;
+      font-weight: 600;
+      letter-spacing: 0.02em;
+      white-space: nowrap;
+      pointer-events: none;
+      z-index: 16;
+      opacity: 0;
+      transition: opacity 0.22s ease, transform 0.26s var(--ease-spring), border-color 0.25s ease;
+      box-shadow: 0 6px 18px rgba(0, 0, 0, 0.55), 0 0 14px rgba(0, 240, 255, 0.25);
+    }
+
+    .island-pill.active,
+    body[data-mode="handoff"] .island-pill {
+      opacity: 1;
+      transform: translateX(-50%) translateY(0) scale(1);
+    }
+
+    body[data-mode="handoff"] .island-pill {
+      border-color: rgba(245, 158, 11, 0.6);
+      color: #fef3c7;
+      box-shadow: 0 6px 18px rgba(0, 0, 0, 0.55), 0 0 16px rgba(245, 158, 11, 0.3);
+    }
+
+    .island-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: var(--cyan);
+      box-shadow: 0 0 8px var(--cyan);
+    }
+
+    body[data-mode="handoff"] .island-dot {
+      background: var(--amber);
+      box-shadow: 0 0 8px var(--amber);
+    }
+
+    /* Subtle Wavefront Horizon Glint Paired with the 3D Point-Cloud Sweep */
+    .scan-beam {
+      position: absolute;
+      left: 0;
+      right: 0;
+      top: 0;
+      height: 44px;
+      background: linear-gradient(
+        180deg,
+        transparent 0%,
+        rgba(0, 240, 255, 0.12) 78%,
+        rgba(168, 85, 247, 0.32) 93%,
+        rgba(224, 255, 255, 0.92) 100%
+      );
+      box-shadow: 0 3px 18px rgba(0, 240, 255, 0.5);
+      opacity: 0;
+      transform: translateY(-48px);
+      pointer-events: none;
+      z-index: 10;
+    }
+
+    .scan-beam.sweeping {
+      animation: lidarHorizon 0.72s cubic-bezier(0.2, 0.9, 0.3, 1) forwards;
+    }
+
+    @keyframes lidarHorizon {
+      0% { opacity: 0.95; transform: translateY(-40px); }
+      82% { opacity: 0.85; }
+      100% { opacity: 0; transform: translateY(var(--scan-h, 740px)); }
+    }
+
+    /* === X-RAY WIREFRAME OVERLAY === */
+    #xrayLayer {
+      position: absolute;
+      inset: 0;
+      z-index: 12;
+      pointer-events: none;
+      opacity: 0;
+      transition: opacity 0.18s ease;
+    }
+
+    body.xray-on #xrayLayer {
+      opacity: 1;
+      pointer-events: auto;
+    }
+
+    .xray-box {
+      position: absolute;
+      border: 1px solid rgba(0, 240, 255, 0.62);
+      background: rgba(0, 240, 255, 0.06);
+      border-radius: 6px;
+      cursor: pointer;
+      transition: background-color 0.12s ease, border-color 0.12s ease;
+    }
+
+    .xray-box[data-engine="virt"] {
+      border-color: rgba(168, 85, 247, 0.74);
+      background: rgba(168, 85, 247, 0.075);
+    }
+
+    .xray-box:hover {
+      background: rgba(0, 240, 255, 0.22);
+      border-color: #a5f3fc;
+      box-shadow: 0 0 14px rgba(0, 240, 255, 0.35);
+      z-index: 25;
+    }
+
+    .xray-badge {
+      position: absolute;
+      top: 2px;
+      left: 2px;
+      padding: 1px 4.5px;
+      border-radius: 4px;
+      background: rgba(8, 145, 178, 0.94);
+      color: #ffffff;
+      font-family: var(--font-mono);
+      font-size: 9.5px;
+      font-weight: 600;
+      line-height: 1.2;
+      pointer-events: none;
+    }
+
+    .xray-box[data-engine="virt"] .xray-badge {
+      background: rgba(124, 58, 237, 0.94);
+    }
+
+    /* === 4-CORNER TACTICAL LOCK-ON BRACKETS + SHOCKWAVE === */
+    .target-lock {
+      position: absolute;
+      pointer-events: none;
+      z-index: 14;
+      background: rgba(0, 240, 255, 0.08);
+      border-radius: 6px;
+      animation: lockSnap 0.7s var(--ease-spring) forwards;
+    }
+
+    .target-lock::before {
+      content: "";
+      position: absolute;
+      inset: -2px;
+      background:
+        linear-gradient(90deg, var(--cyan) 9px, transparent 9px) 0 0,
+        linear-gradient(90deg, var(--cyan) 9px, transparent 9px) 0 100%,
+        linear-gradient(270deg, var(--cyan) 9px, transparent 9px) 100% 0,
+        linear-gradient(270deg, var(--cyan) 9px, transparent 9px) 100% 100%,
+        linear-gradient(180deg, var(--cyan) 9px, transparent 9px) 0 0,
+        linear-gradient(180deg, var(--cyan) 9px, transparent 9px) 100% 0,
+        linear-gradient(0deg, var(--cyan) 9px, transparent 9px) 0 100%,
+        linear-gradient(0deg, var(--cyan) 9px, transparent 9px) 100% 100%;
+      background-repeat: no-repeat;
+      background-size: 10px 2px, 10px 2px, 10px 2px, 10px 2px, 2px 10px, 2px 10px, 2px 10px, 2px 10px;
+      filter: drop-shadow(0 0 6px var(--cyan));
+    }
+
+    @keyframes lockSnap {
+      0% { opacity: 0; transform: scale(1.18); }
+      22% { opacity: 1; transform: scale(1); }
+      76% { opacity: 0.92; transform: scale(1); }
+      100% { opacity: 0; transform: scale(0.98); }
+    }
+
+    .touch-ripple {
+      position: absolute;
+      width: 40px;
+      height: 40px;
+      margin-left: -20px;
+      margin-top: -20px;
+      border-radius: 50%;
+      border: 1.8px solid var(--cyan);
+      background: radial-gradient(circle, rgba(0, 240, 255, 0.45) 0%, rgba(168, 85, 247, 0.2) 55%, transparent 74%);
+      box-shadow: 0 0 18px rgba(0, 240, 255, 0.6);
+      pointer-events: none;
+      z-index: 15;
+      animation: shockwaveOut 0.58s var(--ease-spring) forwards;
+    }
+
+    @keyframes shockwaveOut {
+      0% { transform: scale(0.22); opacity: 1; }
+      100% { transform: scale(2.15); opacity: 0; }
+    }
+
+    /* === SCI-FI ORBITAL AI POINTER === */
+    #agentCursor {
+      position: absolute;
+      left: 0;
+      top: 0;
+      z-index: 18;
+      pointer-events: none;
+      opacity: 0;
+      transform: translate3d(var(--cx, 150px), var(--cy, 240px), 0);
+      transition: transform 0.34s var(--ease-spring), opacity 0.22s ease;
+    }
+
+    body[data-mode="agent"] #agentCursor.visible {
+      opacity: 1;
+    }
+
+    body.xray-on #agentCursor.visible {
+      opacity: 0;
+    }
+
+    .cursor-orbit {
+      position: absolute;
+      left: -15px;
+      top: -15px;
+      width: 30px;
+      height: 30px;
+      animation: spinReticle 3s linear infinite;
+      filter: drop-shadow(0 0 6px rgba(0, 240, 255, 0.7));
+    }
+
+    @keyframes spinReticle {
+      to { transform: rotate(360deg); }
+    }
+
+    .cursor-svg {
+      position: relative;
+      width: 22px;
+      height: 22px;
+      filter: drop-shadow(0 3px 10px rgba(0, 240, 255, 0.6)) drop-shadow(0 2px 4px rgba(0, 0, 0, 0.65));
+      transform: translate(-2px, -2px);
+    }
+
+    .cursor-label-pill {
+      position: absolute;
+      left: 16px;
+      top: 14px;
+      padding: 4.5px 11px;
+      border-radius: 999px;
+      background:
+        linear-gradient(rgba(8, 11, 18, 0.92), rgba(8, 11, 18, 0.92)) padding-box,
+        conic-gradient(from var(--capsule-angle), #00f0ff, #3b82f6, #a855f7, #00f0ff) border-box;
+      border: 1.2px solid transparent;
+      color: #f0fdfa;
+      font-family: var(--font-sans);
+      font-size: 11.5px;
+      font-weight: 500;
+      letter-spacing: -0.01em;
+      white-space: nowrap;
+      box-shadow: 0 8px 20px rgba(0, 0, 0, 0.7), 0 0 16px rgba(0, 240, 255, 0.28);
+      animation: spinOrbit 3s linear infinite;
+    }
+
+    .cursor-label-pill.flip-left {
+      left: auto;
+      right: 12px;
+    }
+
+    /* === FLOATING RIGHT HARDWARE & WINDOW TOOL STRIP === */
+    .side-strip {
+      margin-left: 12px;
+      margin-top: 18px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 3px;
+      padding: 6px 5px;
+      border-radius: 15px;
+      background: var(--surface-glass);
+      backdrop-filter: blur(22px) saturate(170%);
+      border: 1px solid var(--border-subtle);
+      box-shadow: 0 12px 28px rgba(0, 0, 0, 0.55);
+      z-index: 20;
+    }
+
+    .drag-grip {
+      width: 18px;
+      height: 10px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      cursor: grab;
+      color: var(--text-muted);
+      margin-bottom: 2px;
+    }
+
+    .drag-grip:active {
+      cursor: grabbing;
+    }
+
+    .strip-sep {
+      width: 18px;
+      height: 1px;
+      margin: 3px 0;
+      background: var(--border-subtle);
+    }
+
+    .icon-btn {
+      position: relative;
+      width: 31px;
+      height: 31px;
+      border-radius: 9px;
+      border: none;
+      background: transparent;
+      color: var(--text-secondary);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      transition: background-color 0.15s ease, color 0.15s ease, transform 0.1s ease;
+    }
+
+    .icon-btn:hover {
+      background: rgba(255, 255, 255, 0.09);
+      color: var(--text-primary);
+    }
+
+    .icon-btn.win-close:hover {
+      background: rgba(239, 68, 68, 0.22);
+      color: #fca5a5;
+    }
+
+    .icon-btn:active {
+      transform: scale(0.93);
+    }
+
+    .icon-btn.is-active {
+      background: rgba(0, 240, 255, 0.15);
+      color: #67e8f9;
+      box-shadow: inset 0 0 0 1px rgba(0, 240, 255, 0.34);
+    }
+
+    body.in-browser .native-only {
+      display: none;
+    }
+
+    /* === BOTTOM SCI-FI POINT-CLOUD NEURAL COMMAND CAPSULE === */
+    .control-capsule {
+      position: relative;
+      width: 100%;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 9px 11px 9px 12px;
+      border-radius: 20px;
+      background:
+        linear-gradient(135deg, rgba(11, 14, 23, 0.95) 0%, rgba(8, 10, 17, 0.97) 100%) padding-box,
+        conic-gradient(
+          from var(--capsule-angle),
+          rgba(0, 240, 255, 0.98) 0deg,
+          rgba(59, 130, 246, 0.78) 60deg,
+          rgba(168, 85, 247, 0.92) 125deg,
+          rgba(255, 255, 255, 0.09) 190deg,
+          rgba(255, 255, 255, 0.07) 300deg,
+          rgba(0, 240, 255, 0.98) 360deg
+        ) border-box;
+      border: 1.5px solid transparent;
+      box-shadow:
+        0 14px 30px -8px rgba(0, 0, 0, 0.78),
+        0 0 22px -6px rgba(0, 240, 255, 0.3),
+        inset 0 1px 0 rgba(255, 255, 255, 0.09);
+      animation: spinOrbit 3.6s linear infinite;
+      overflow: hidden;
+      cursor: grab;
+    }
+
+    .control-capsule:active {
+      cursor: grabbing;
+    }
+
+    /* Live 60fps Undulating 3D Point-Cloud Wavefield Inside the Capsule! */
+    #capsuleCloudCanvas {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      pointer-events: none;
+      opacity: 0.85;
+      z-index: 1;
+    }
+
+    body[data-mode="handoff"] .control-capsule {
+      background:
+        linear-gradient(135deg, rgba(22, 15, 9, 0.95) 0%, rgba(14, 9, 7, 0.97) 100%) padding-box,
+        conic-gradient(
+          from var(--capsule-angle),
+          rgba(251, 191, 36, 0.98) 0deg,
+          rgba(245, 158, 11, 0.88) 85deg,
+          rgba(239, 68, 68, 0.88) 155deg,
+          rgba(255, 255, 255, 0.08) 225deg,
+          rgba(251, 191, 36, 0.98) 360deg
+        ) border-box;
+      box-shadow:
+        0 14px 30px -8px rgba(0, 0, 0, 0.78),
+        0 0 24px -6px rgba(245, 158, 11, 0.38);
+      animation-duration: 2.2s;
+    }
+
+    body[data-mode="user"] .control-capsule {
+      background: rgba(16, 18, 25, 0.94);
+      border-color: var(--border-subtle);
+      box-shadow: 0 14px 28px -8px rgba(0, 0, 0, 0.7);
+      animation: none;
+    }
+
+    body[data-mode="user"] #capsuleCloudCanvas {
+      opacity: 0.18;
+    }
+
+    .capsule-info {
+      position: relative;
+      z-index: 2;
+      display: flex;
+      align-items: center;
+      gap: 11px;
+      min-width: 0;
+      flex: 1;
+    }
+
+    /* 3D Rotating Fibonacci Point-Cloud Sphere */
+    #coreOrbCanvas {
+      width: 36px;
+      height: 36px;
+      flex-shrink: 0;
+    }
+
+    .capsule-text {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      min-width: 0;
+      flex: 1;
+    }
+
+    .headline-row {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+    }
+
+    .capsule-headline {
+      font-family: var(--font-display);
+      font-size: 13px;
+      font-weight: 700;
+      letter-spacing: 0.02em;
+      background: linear-gradient(90deg, #ffffff 0%, #67e8f9 42%, #d8b4fe 78%, #ffffff 100%);
+      background-size: 200% auto;
+      -webkit-background-clip: text;
+      background-clip: text;
+      color: transparent;
+      animation: textSheen 3.6s linear infinite;
+      white-space: nowrap;
+    }
+
+    body[data-mode="handoff"] .capsule-headline {
+      background: linear-gradient(90deg, #fef3c7 0%, #fbbf24 50%, #fca5a5 85%, #fef3c7 100%);
+      background-size: 200% auto;
+      -webkit-background-clip: text;
+      background-clip: text;
+      color: transparent;
+    }
+
+    body[data-mode="user"] .capsule-headline {
+      background: none;
+      color: var(--text-primary);
+      animation: none;
+    }
+
+    @keyframes textSheen {
+      to { background-position: 200% center; }
+    }
+
+    .neural-tag {
+      font-family: var(--font-mono);
+      font-size: 9.5px;
+      font-weight: 600;
+      padding: 1px 5.5px;
+      border-radius: 4px;
+      background: rgba(0, 240, 255, 0.14);
+      border: 1px solid rgba(0, 240, 255, 0.34);
+      color: #67e8f9;
+      letter-spacing: 0.03em;
+      white-space: nowrap;
+    }
+
+    body[data-mode="handoff"] .neural-tag {
+      background: rgba(245, 158, 11, 0.18);
+      border-color: rgba(245, 158, 11, 0.42);
+      color: #fcd34d;
+    }
+
+    body[data-mode="user"] .neural-tag {
+      background: rgba(255, 255, 255, 0.06);
+      border-color: rgba(255, 255, 255, 0.12);
+      color: var(--text-secondary);
+    }
+
+    .capsule-sub {
+      font-family: var(--font-mono);
+      font-size: 10.8px;
+      color: #cbd5e1;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      text-shadow: 0 1px 4px rgba(0, 0, 0, 0.85);
+    }
+
+    .capsule-btn {
+      position: relative;
+      z-index: 2;
+      height: 34px;
+      padding: 0 14px;
+      border-radius: 11px;
+      border: 1px solid rgba(0, 240, 255, 0.38);
+      background: linear-gradient(180deg, rgba(10, 22, 36, 0.88) 0%, rgba(14, 28, 48, 0.92) 100%);
+      color: #ecfeff;
+      font-family: var(--font-sans);
+      font-size: 12px;
+      font-weight: 600;
+      letter-spacing: -0.01em;
+      white-space: nowrap;
+      cursor: pointer;
+      box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.2), 0 4px 12px rgba(0, 0, 0, 0.45);
+      transition: all 0.16s ease;
+    }
+
+    .capsule-btn:hover {
+      background: linear-gradient(180deg, rgba(0, 240, 255, 0.25) 0%, rgba(59, 130, 246, 0.2) 100%);
+      border-color: rgba(0, 240, 255, 0.68);
+      box-shadow: 0 0 16px rgba(0, 240, 255, 0.32);
+    }
+
+    .capsule-btn:active {
+      transform: scale(0.96);
+    }
+
+    body[data-mode="user"] .capsule-btn {
+      background: linear-gradient(135deg, #00f0ff 0%, #3b82f6 100%);
+      border-color: #67e8f9;
+      color: #04070d;
+      font-weight: 700;
+      box-shadow: 0 0 18px rgba(0, 240, 255, 0.38);
+    }
+
+    body[data-mode="handoff"] .capsule-btn {
+      background: linear-gradient(135deg, #fbbf24 0%, #f59e0b 100%);
+      border-color: #fde68a;
+      color: #090602;
+      font-weight: 700;
+      box-shadow: 0 0 18px rgba(245, 158, 11, 0.45);
+    }
+
+    /* === SCI-FI HOLOGRAPHIC AGENT TRACE POD (Optional Side Timeline) === */
+    .inspector-drawer {
+      position: relative;
+      width: 262px;
+      max-height: 510px;
+      margin-top: 18px;
+      display: none;
+      flex-direction: column;
+      border-radius: 20px;
+      background:
+        linear-gradient(155deg, rgba(10, 13, 22, 0.94) 0%, rgba(7, 9, 16, 0.97) 100%) padding-box,
+        conic-gradient(
+          from var(--capsule-angle),
+          rgba(0, 240, 255, 0.82) 0deg,
+          rgba(59, 130, 246, 0.45) 70deg,
+          rgba(168, 85, 247, 0.75) 140deg,
+          rgba(255, 255, 255, 0.08) 210deg,
+          rgba(255, 255, 255, 0.06) 310deg,
+          rgba(0, 240, 255, 0.82) 360deg
+        ) border-box;
+      border: 1.2px solid transparent;
+      backdrop-filter: blur(24px) saturate(180%);
+      box-shadow:
+        0 18px 42px -10px rgba(0, 0, 0, 0.82),
+        0 0 24px -8px rgba(0, 240, 255, 0.22),
+        inset 0 1px 0 rgba(255, 255, 255, 0.08);
+      animation: spinOrbit 5s linear infinite;
+      overflow: hidden;
+    }
+
+    body.drawer-open .inspector-drawer {
+      display: flex;
+    }
+
+    .trace-header {
+      padding: 13px 15px 10px;
+      background: radial-gradient(140px 50px at 20% 0%, rgba(0, 240, 255, 0.12), transparent 80%);
+      border-bottom: 1px solid rgba(255, 255, 255, 0.07);
+    }
+
+    .trace-title-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 6px;
+    }
+
+    .trace-title {
+      font-family: var(--font-display);
+      font-size: 12px;
+      font-weight: 700;
+      letter-spacing: 0.06em;
+      background: linear-gradient(90deg, #ffffff 0%, #67e8f9 55%, #d8b4fe 100%);
+      -webkit-background-clip: text;
+      background-clip: text;
+      color: transparent;
+    }
+
+    .trace-title-right {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .trace-badge {
+      font-family: var(--font-mono);
+      font-size: 9.5px;
+      font-weight: 600;
+      padding: 1.5px 6.5px;
+      border-radius: 999px;
+      background: rgba(0, 240, 255, 0.12);
+      border: 1px solid rgba(0, 240, 255, 0.28);
+      color: #67e8f9;
+    }
+
+    .trace-close {
+      width: 20px;
+      height: 20px;
+      border-radius: 6px;
+      border: none;
+      background: rgba(255, 255, 255, 0.05);
+      color: var(--text-secondary);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      transition: background-color 0.15s ease, color 0.15s ease;
+    }
+
+    .trace-close:hover {
+      background: rgba(255, 255, 255, 0.14);
+      color: #ffffff;
+    }
+
+    .trace-telemetry {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      font-family: var(--font-mono);
+      font-size: 10px;
+      color: var(--text-secondary);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .trace-dot {
+      width: 5px;
+      height: 5px;
+      border-radius: 50%;
+      background: #34d399;
+      box-shadow: 0 0 6px #34d399;
+      flex-shrink: 0;
+    }
+
+    .trace-dot[data-live="false"] {
+      background: var(--amber);
+      box-shadow: 0 0 6px var(--amber);
+    }
+
+    .feed-list {
+      position: relative;
+      flex: 1;
+      overflow-y: auto;
+      padding: 12px 12px 14px 26px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    /* Glowing Vertical Neural Timeline Spine */
+    .feed-list::before {
+      content: "";
+      position: absolute;
+      left: 14px;
+      top: 16px;
+      bottom: 16px;
+      width: 1.5px;
+      background: linear-gradient(180deg, rgba(0, 240, 255, 0.72) 0%, rgba(168, 85, 247, 0.38) 68%, transparent 100%);
+      pointer-events: none;
+    }
+
+    .feed-entry {
+      position: relative;
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+      padding: 7px 9px;
+      border-radius: 10px;
+      background: rgba(255, 255, 255, 0.028);
+      border: 1px solid rgba(255, 255, 255, 0.055);
+    }
+
+    .feed-entry:first-child {
+      background: linear-gradient(135deg, rgba(0, 240, 255, 0.095) 0%, rgba(168, 85, 247, 0.065) 100%);
+      border-color: rgba(0, 240, 255, 0.28);
+      box-shadow: 0 4px 14px -4px rgba(0, 240, 255, 0.18);
+    }
+
+    /* Timeline Orbital Node Dot */
+    .feed-entry::before {
+      content: "";
+      position: absolute;
+      left: -15.5px;
+      top: 10px;
+      width: 7.5px;
+      height: 7.5px;
+      border-radius: 50%;
+      background: #0b0f19;
+      border: 1.5px solid #818cf8;
+    }
+
+    .feed-entry:first-child::before {
+      background: var(--cyan);
+      border-color: #ffffff;
+      box-shadow: 0 0 10px var(--cyan);
+    }
+
+    .feed-entry[data-kind="handoff"]::before {
+      background: var(--amber);
+      border-color: #fef3c7;
+      box-shadow: 0 0 10px var(--amber);
+    }
+
+    .feed-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-family: var(--font-mono);
+      font-size: 9.8px;
+      color: var(--text-muted);
+    }
+
+    .feed-op {
+      color: #67e8f9;
+      font-weight: 600;
+      letter-spacing: 0.05em;
+      text-transform: uppercase;
+    }
+
+    .feed-ms {
+      color: #34d399;
+      font-weight: 600;
+    }
+
+    .feed-entry[data-kind="handoff"] .feed-op {
+      color: #fcd34d;
+    }
+
+    .feed-body {
+      font-size: 11.5px;
+      font-weight: 500;
+      line-height: 1.35;
+      color: #f1f5f9;
+      word-break: break-word;
+    }
+
+    .trace-empty {
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      color: var(--text-muted);
+      padding: 6px 0;
+    }
+  </style>
+</head>
+<body data-mode="agent">
+  <main class="studio">
+    <div class="device-assembly" id="deviceAssembly">
+      <div class="handset-row">
+        <!-- Realistic Brushed Titanium Handset -->
+        <div class="phone-rig" id="phoneRig">
+          <div class="chassis-backlight"></div>
+          <div class="bezel-inner">
+            <div class="screen-wrap" id="screenWrap" style="width: 344px; height: 766px;">
+              <canvas id="videoCanvas" width="560" height="1280" aria-label="Android screen"></canvas>
+
+              <!-- 1. 60fps WebGL Liquid Plasma Perimeter Shader -->
+              <canvas id="auraShaderCanvas" aria-hidden="true"></canvas>
+
+              <!-- 2. 60fps Real-Screen 3D LiDAR Point-Cloud Sweep -->
+              <canvas id="pointCloudCanvas" aria-hidden="true"></canvas>
+
+              <!-- 3. 60fps Comet Ribbon & Impact Sparks -->
+              <canvas id="fxCanvas" aria-hidden="true"></canvas>
+
+              <!-- Precision Sci-Fi Corner Reticle Marks -->
+              <div class="hud-corners" aria-hidden="true">
+                <svg viewBox="0 0 300 660" preserveAspectRatio="none" fill="none">
+                  <path d="M2 28V16C2 8.268 8.268 2 16 2H28" stroke="rgba(0,240,255,0.62)" stroke-width="1.4" stroke-linecap="round"/>
+                  <path d="M272 2H284C291.732 2 298 8.268 298 16V28" stroke="rgba(168,85,247,0.62)" stroke-width="1.4" stroke-linecap="round"/>
+                  <path d="M2 632V644C2 651.732 8.268 658 16 658H28" stroke="rgba(168,85,247,0.62)" stroke-width="1.4" stroke-linecap="round"/>
+                  <path d="M272 658H284C291.732 658 298 651.732 298 644V632" stroke="rgba(0,240,255,0.62)" stroke-width="1.4" stroke-linecap="round"/>
+                </svg>
+              </div>
+
+              <div class="island-pill" id="islandPill">
+                <span class="island-dot"></span>
+                <span id="islandText">NEURAL SCAN</span>
+              </div>
+
+              <div class="scan-beam" id="scanBeam"></div>
+              <div id="xrayLayer"></div>
+
+              <!-- Orbital Sci-Fi AI Pointer -->
+              <div id="agentCursor">
+                <svg class="cursor-orbit" viewBox="0 0 32 32" fill="none" aria-hidden="true">
+                  <circle cx="16" cy="16" r="13.5" stroke="rgba(0, 240, 255, 0.78)" stroke-width="1.2" stroke-dasharray="6 5" />
+                  <circle cx="16" cy="16" r="9.5" stroke="rgba(168, 85, 247, 0.7)" stroke-width="1" stroke-dasharray="3 6" />
+                </svg>
+                <svg class="cursor-svg" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                  <defs>
+                    <linearGradient id="ptrGrad" x1="4" y1="2" x2="20" y2="20" gradientUnits="userSpaceOnUse">
+                      <stop offset="0%" stop-color="#00f0ff" />
+                      <stop offset="55%" stop-color="#3b82f6" />
+                      <stop offset="100%" stop-color="#a855f7" />
+                    </linearGradient>
+                  </defs>
+                  <path d="M4.2 2.2L19.8 10.1L12.1 12.8L9.5 20.4L4.2 2.2Z" fill="url(#ptrGrad)" stroke="#ffffff" stroke-width="1.7" stroke-linejoin="round"/>
+                </svg>
+                <div class="cursor-label-pill" id="cursorLabel">Ready</div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Floating Right Hardware & Native Window Tool Strip -->
+        <div class="side-strip" id="sideStrip" role="toolbar" aria-label="Device tools">
+          <div class="drag-grip native-only" id="dragGrip" title="Drag floating phone">
+            <svg width="14" height="6" viewBox="0 0 14 6" fill="currentColor">
+              <circle cx="3" cy="1.5" r="1"></circle><circle cx="7" cy="1.5" r="1"></circle><circle cx="11" cy="1.5" r="1"></circle>
+              <circle cx="3" cy="4.5" r="1"></circle><circle cx="7" cy="4.5" r="1"></circle><circle cx="11" cy="4.5" r="1"></circle>
+            </svg>
+          </div>
+          <button class="icon-btn" type="button" id="xrayBtn" title="X-Ray @ref Overlay (Tab)" aria-label="Toggle X-Ray Overlay">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="3" y="3" width="7" height="7" rx="1.5"></rect>
+              <rect x="14" y="3" width="7" height="7" rx="1.5"></rect>
+              <rect x="14" y="14" width="7" height="7" rx="1.5"></rect>
+              <rect x="3" y="14" width="7" height="7" rx="1.5"></rect>
+            </svg>
+          </button>
+          <button class="icon-btn" type="button" id="drawerBtn" title="AI Action Trace (I)" aria-label="Toggle Action Trace">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <polyline points="22 12 18 12 15 21 9 3 6 12 2 12"></polyline>
+            </svg>
+          </button>
+          <button class="icon-btn native-only" type="button" id="pinBtn" title="Pin Always on Top" aria-label="Pin Always on Top">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M12 17v5M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V17h14v-1.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V6a1 1 0 0 1 1-1h.5a.5.5 0 0 0 .5-.5v-1a.5.5 0 0 0-.5-.5h-9a.5.5 0 0 0-.5.5v1a.5.5 0 0 0 .5.5H8a1 1 0 0 1 1 1v4.76z"></path>
+            </svg>
+          </button>
+          <div class="strip-sep"></div>
+          <button class="icon-btn hw-key" type="button" data-key="4" title="Back" aria-label="Android Back">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M15 18l-6-6 6-6"></path>
+            </svg>
+          </button>
+          <button class="icon-btn hw-key" type="button" data-key="3" title="Home" aria-label="Android Home">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+              <circle cx="12" cy="12" r="7.5"></circle>
+            </svg>
+          </button>
+          <button class="icon-btn hw-key" type="button" data-key="187" title="Recents" aria-label="Android Recents">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round">
+              <rect x="5" y="5" width="14" height="14" rx="3"></rect>
+            </svg>
+          </button>
+          <button class="icon-btn hw-key" type="button" data-wake="1" title="Wake Screen" aria-label="Wake Screen">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
+              <circle cx="12" cy="12" r="4"></circle>
+              <path d="M12 3v2M12 19v2M3 12h2M19 12h2M5.6 5.6l1.4 1.4M17 17l1.4 1.4M18.4 5.6L17 7M7 17l-1.4 1.4"></path>
+            </svg>
+          </button>
+          <div class="strip-sep native-only"></div>
+          <button class="icon-btn native-only" type="button" id="minBtn" title="Minimize" aria-label="Minimize">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+              <path d="M5 12h14"></path>
+            </svg>
+          </button>
+          <button class="icon-btn win-close native-only" type="button" id="closeBtn" title="Close Mirror (Switch to Headless)" aria-label="Close Mirror">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+              <path d="M18 6L6 18M6 6l12 12"></path>
+            </svg>
+          </button>
+        </div>
+      </div>
+
+      <!-- Sci-Fi 3D Point-Cloud Neural Command Capsule -->
+      <div class="control-capsule" id="controlCapsule" style="width: 368px;">
+        <canvas id="capsuleCloudCanvas" width="368" height="58" aria-hidden="true"></canvas>
+        <div class="capsule-info">
+          <canvas id="coreOrbCanvas" width="72" height="72" aria-hidden="true"></canvas>
+          <div class="capsule-text">
+            <div class="headline-row">
+              <span class="capsule-headline" id="capHeadline">Agent is in control</span>
+              <span class="neural-tag" id="neuralTag">POINT-LINK</span>
+            </div>
+            <div class="capsule-sub" id="capSub">▸ Neural Bridge active · Touch to override</div>
+          </div>
+        </div>
+        <button class="capsule-btn" type="button" id="toggleControlBtn">Take over</button>
+      </div>
+    </div>
+
+    <!-- Optional Holographic AI Action Trace Pod (Toggle via Pulse Icon or `I`) -->
+    <aside class="inspector-drawer" id="inspectorDrawer">
+      <div class="trace-header">
+        <div class="trace-title-row">
+          <span class="trace-title">AGENT TRACE</span>
+          <div class="trace-title-right">
+            <span class="trace-badge" id="eventCount">0 STEPS</span>
+            <button class="trace-close" type="button" id="traceCloseBtn" title="Close Trace" aria-label="Close Trace">
+              <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round">
+                <path d="M18 6L6 18M6 6l12 12"></path>
+              </svg>
+            </button>
+          </div>
+        </div>
+        <div class="trace-telemetry">
+          <span class="trace-dot" id="connBadge" data-live="true"></span>
+          <span id="devModel">Detecting…</span>
+          <span>·</span>
+          <span id="fpsVal">60 fps</span>
+          <span>·</span>
+          <span id="domMsVal">-- ms</span>
+        </div>
+      </div>
+      <div class="feed-list" id="feedList">
+        <div class="trace-empty" id="traceEmpty">Awaiting AI agent operations…</div>
+      </div>
+    </aside>
+  </main>
+
+  <script>
+    const isNativeOverlay = Boolean(window.ipc && typeof window.ipc.postMessage === "function");
+    if (!isNativeOverlay) {
+      document.body.classList.add("in-browser");
+    }
+
+    let physW = 1080;
+    let physH = 2400;
+    let currentMode = "agent";
+    let xrayEnabled = false;
+    let drawerOpen = false;
+    let pinnedTop = false;
+    let latestElements = [];
+    let frameCount = 0;
+    let totalEvents = 0;
+    let decoder = null;
+    let videoTs = 0;
+    let streamConfigured = false;
+    let islandTimer = null;
+
+    // Shader & Point-Cloud VFX State
+    let shaderImpulse = 0.4;
+    let shaderTarget = [0.5, 0.35];
+    let shaderActive = 1.0;
+    let shaderModeMix = 0.0;
+    let prevCursorCss = null;
+    const cometPoints = [];
+    const sparkParticles = [];
+
+    // 3D LiDAR Point-Cloud Wave State
+    let activeSweep = null; // { kind: "scan" | "radial", startMs, durationMs, ox, oy, points: [...] }
+    let lastAutoPulseMs = 0;
+    const ambientMotes = Array.from({ length: 85 }, () => ({
+      x: Math.random(),
+      y: Math.random(),
+      vx: (Math.random() - 0.5) * 0.0004,
+      vy: -0.0003 - Math.random() * 0.0005,
+      phase: Math.random() * Math.PI * 2,
+      hue: Math.random() > 0.42 ? 0 : 1
+    }));
+
+    // Precompute 96-point 3D Fibonacci Sphere for the Neural Capsule Orb
+    const spherePts = Array.from({ length: 96 }, (_, i) => {
+      const y = 1 - (i / 95) * 2;
+      const r = Math.sqrt(Math.max(0, 1 - y * y));
+      const theta = i * 2.39996323;
+      return { x: Math.cos(theta) * r, y, z: Math.sin(theta) * r };
+    });
+
+    const canvas = document.getElementById("videoCanvas");
+    const ctx = canvas.getContext("2d", { alpha: false, willReadFrequently: true });
+    const auraCanvas = document.getElementById("auraShaderCanvas");
+    const pcCanvas = document.getElementById("pointCloudCanvas");
+    const pcCtx = pcCanvas.getContext("2d");
+    const fxCanvas = document.getElementById("fxCanvas");
+    const fxCtx = fxCanvas.getContext("2d");
+    const orbCanvas = document.getElementById("coreOrbCanvas");
+    const orbCtx = orbCanvas.getContext("2d");
+    const capCloudCanvas = document.getElementById("capsuleCloudCanvas");
+    const capCloudCtx = capCloudCanvas.getContext("2d");
+
+    // Offscreen low-res sampler for real Android UI edge-detection point clouds
+    const sampleCanvas = document.createElement("canvas");
+    const SAMPLE_W = 76;
+    const SAMPLE_H = 168;
+    sampleCanvas.width = SAMPLE_W;
+    sampleCanvas.height = SAMPLE_H;
+    const sampleCtx = sampleCanvas.getContext("2d", { willReadFrequently: true });
+
+    const screenWrap = document.getElementById("screenWrap");
+    const controlCapsule = document.getElementById("controlCapsule");
+    const xrayLayer = document.getElementById("xrayLayer");
+    const agentCursor = document.getElementById("agentCursor");
+    const cursorLabel = document.getElementById("cursorLabel");
+    const scanBeam = document.getElementById("scanBeam");
+    const islandPill = document.getElementById("islandPill");
+
+    // === NATIVE TRANSPARENT WINDOW DRAG & CONTROLS ===
+    function sendIpc(cmd) {
+      if (isNativeOverlay) {
+        try { window.ipc.postMessage(cmd); } catch {}
+      }
+    }
+
+    document.getElementById("phoneRig").addEventListener("mousedown", (e) => {
+      if (e.target.closest("#screenWrap")) return;
+      sendIpc("drag");
+    });
+    document.getElementById("dragGrip").addEventListener("mousedown", () => sendIpc("drag"));
+    controlCapsule.addEventListener("mousedown", (e) => {
+      if (e.target.closest("button")) return;
+      sendIpc("drag");
+    });
+    document.getElementById("pinBtn").addEventListener("click", () => {
+      pinnedTop = !pinnedTop;
+      document.getElementById("pinBtn").classList.toggle("is-active", pinnedTop);
+      sendIpc("toggle_pin");
+    });
+    document.getElementById("minBtn").addEventListener("click", () => sendIpc("minimize"));
+    document.getElementById("closeBtn").addEventListener("click", () => sendIpc("close"));
+
+    // === 1. 60FPS WEBGL LIQUID PLASMA PERIMETER SHADER ===
+    let gl = null;
+    let glProg = null;
+    let glUniforms = {};
+
+    function initAuraWebGL() {
+      gl = auraCanvas.getContext("webgl", { alpha: true, premultipliedAlpha: true, antialias: true });
+      if (!gl) return;
+
+      const vsSrc = `
+        attribute vec2 a_pos;
+        varying vec2 v_uv;
+        void main() {
+          v_uv = a_pos * 0.5 + 0.5;
+          gl_Position = vec4(a_pos, 0.0, 1.0);
+        }
+      `;
+
+      const fsSrc = `
+        precision highp float;
+        varying vec2 v_uv;
+        uniform vec2 u_res;
+        uniform float u_dpr;
+        uniform float u_time;
+        uniform float u_active;
+        uniform float u_mode;
+        uniform float u_impulse;
+        uniform vec2 u_target;
+
+        float sdRoundedBox(vec2 p, vec2 b, float r) {
+          vec2 q = abs(p) - b + r;
+          return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;
+        }
+
+        void main() {
+          if (u_active < 0.005) {
+            gl_FragColor = vec4(0.0);
+            return;
+          }
+          vec2 px = vec2(v_uv.x, 1.0 - v_uv.y) * u_res;
+          vec2 halfRes = 0.5 * u_res;
+          vec2 p = px - halfRes;
+          float radius = 33.0 * u_dpr;
+
+          float d = -sdRoundedBox(p, halfRes, radius);
+          if (d < 0.0) {
+            gl_FragColor = vec4(0.0);
+            return;
+          }
+
+          float ang = atan(p.y, p.x);
+          float w1 = sin(ang * 3.0 - u_time * 2.4 + sin(ang * 2.0 + u_time * 1.5));
+          float w2 = cos(ang * 5.0 + u_time * 1.9 - cos(ang * 4.0 - u_time * 1.2));
+          float w3 = sin(ang * 8.0 - u_time * 3.8);
+          float fluid = 0.5 + 0.26 * w1 + 0.17 * w2 + 0.07 * w3;
+
+          float c1 = pow(0.5 + 0.5 * cos(ang - u_time * 2.9), 10.0);
+          float c2 = pow(0.5 + 0.5 * cos(ang - u_time * 2.9 + 3.14159), 10.0);
+          float comets = c1 + c2;
+
+          vec2 targetPx = u_target * u_res;
+          float distToTarget = length(px - targetPx) / max(u_res.x, 1.0);
+          float targetFlare = exp(-distToTarget * 3.1) * u_impulse;
+
+          float reach = (18.0 + 17.0 * fluid + 14.0 * comets + 30.0 * targetFlare) * u_dpr;
+          float veil = exp(-d / reach) * (0.42 + 0.42 * fluid + 0.58 * targetFlare);
+          float rim = exp(-d / (2.6 * u_dpr)) * (0.75 + 0.55 * comets + 0.62 * u_impulse);
+
+          vec3 cyan = vec3(0.0, 0.94, 1.0);
+          vec3 cobalt = vec3(0.20, 0.48, 1.0);
+          vec3 violet = vec3(0.68, 0.30, 1.0);
+          float hueWave = 0.5 + 0.5 * sin(ang * 2.0 - u_time * 1.7);
+          vec3 agentCol = mix(cyan, violet, hueWave);
+          agentCol = mix(agentCol, cobalt, 0.32 + 0.25 * w2);
+
+          vec3 gold = vec3(1.0, 0.80, 0.12);
+          vec3 crimson = vec3(1.0, 0.24, 0.10);
+          vec3 handoffCol = mix(gold, crimson, 0.45 + 0.45 * sin(ang * 2.0 + u_time * 2.6));
+
+          vec3 baseCol = mix(agentCol, handoffCol, u_mode);
+          vec3 hotCore = mix(vec3(0.88, 0.99, 1.0), vec3(1.0, 0.95, 0.78), u_mode);
+
+          float alpha = clamp((veil * 0.62 + rim * 0.9) * u_active, 0.0, 0.96);
+          vec3 finalCol = mix(baseCol, hotCore, clamp(rim * 0.8 + comets * 0.35, 0.0, 1.0));
+
+          gl_FragColor = vec4(finalCol * alpha, alpha);
+        }
+      `;
+
+      const compile = (type, src) => {
+        const s = gl.createShader(type);
+        gl.shaderSource(s, src);
+        gl.compileShader(s);
+        return s;
+      };
+
+      glProg = gl.createProgram();
+      gl.attachShader(glProg, compile(gl.VERTEX_SHADER, vsSrc));
+      gl.attachShader(glProg, compile(gl.FRAGMENT_SHADER, fsSrc));
+      gl.linkProgram(glProg);
+      gl.useProgram(glProg);
+
+      const buf = gl.createBuffer();
+      gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+      gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
+      const loc = gl.getAttribLocation(glProg, "a_pos");
+      gl.enableVertexAttribArray(loc);
+      gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
+
+      glUniforms = {
+        res: gl.getUniformLocation(glProg, "u_res"),
+        dpr: gl.getUniformLocation(glProg, "u_dpr"),
+        time: gl.getUniformLocation(glProg, "u_time"),
+        active: gl.getUniformLocation(glProg, "u_active"),
+        mode: gl.getUniformLocation(glProg, "u_mode"),
+        impulse: gl.getUniformLocation(glProg, "u_impulse"),
+        target: gl.getUniformLocation(glProg, "u_target"),
+      };
+    }
+
+    // === 2. REAL-SCREEN 3D LIDAR POINT-CLOUD SAMPLER & RENDERER ===
+    function buildScreenPointCloud() {
+      const rect = screenWrap.getBoundingClientRect();
+      const w = Math.max(1, rect.width);
+      const h = Math.max(1, rect.height);
+
+      sampleCtx.drawImage(canvas, 0, 0, SAMPLE_W, SAMPLE_H);
+      const data = sampleCtx.getImageData(0, 0, SAMPLE_W, SAMPLE_H).data;
+      const luma = new Float32Array(SAMPLE_W * SAMPLE_H);
+
+      for (let i = 0, p = 0; i < data.length; i += 4, p++) {
+        luma[p] = (0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2]) / 255;
+      }
+
+      const pts = [];
+      const cellW = w / SAMPLE_W;
+      const cellH = h / SAMPLE_H;
+
+      for (let gy = 1; gy < SAMPLE_H - 1; gy++) {
+        for (let gx = 1; gx < SAMPLE_W - 1; gx++) {
+          const idx = gy * SAMPLE_W + gx;
+          const dx = Math.abs(luma[idx + 1] - luma[idx - 1]);
+          const dy = Math.abs(luma[idx + SAMPLE_W] - luma[idx - SAMPLE_W]);
+          const edge = Math.min(1, (dx + dy) * 2.8);
+
+          // Emit dense points along all UI edges/text/icons + structured lattice across flat glass
+          const isEdge = edge > 0.16;
+          const isLattice = (gx % 2 === 0) && (gy % 2 === 0);
+          if (!isEdge && !isLattice) continue;
+
+          const jitterX = isEdge ? (Math.random() - 0.5) * cellW * 0.45 : (gy % 4 === 0 ? cellW * 0.5 : 0);
+          const jitterY = isEdge ? (Math.random() - 0.5) * cellH * 0.45 : 0;
+          const px = (gx + 0.5) * cellW + jitterX;
+          const py = (gy + 0.5) * cellH + jitterY;
+
+          pts.push({
+            x: px,
+            y: py,
+            nx: px / w,
+            ny: py / h,
+            edge,
+            luma: luma[idx],
+            isEdge,
+            hueMix: ((gx * 0.06 + gy * 0.035) % 1)
+          });
+        }
+      }
+      return pts;
+    }
+
+    function triggerPointCloudSweep(kind = "scan", ox = 0.5, oy = 0.5) {
+      const pts = buildScreenPointCloud();
+      const now = performance.now();
+      lastAutoPulseMs = now;
+      activeSweep = {
+        kind,
+        startMs: now,
+        durationMs: kind === "scan" ? 920 : 780,
+        ox,
+        oy,
+        points: pts
+      };
+      if (kind === "scan") {
+        scanBeam.classList.remove("sweeping");
+        void scanBeam.offsetWidth;
+        scanBeam.classList.add("sweeping");
+      }
+    }
+
+    function renderPointCloudLayer(nowMs) {
+      const dpr = window.devicePixelRatio || 1;
+      const w = pcCanvas.width / dpr;
+      const h = pcCanvas.height / dpr;
+      pcCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      pcCtx.clearRect(0, 0, w, h);
+
+      if (currentMode === "user") return;
+
+      // Periodic gentle autonomous LiDAR perception sweep every 6.2s in Agent mode
+      if (currentMode === "agent" && streamConfigured && !activeSweep && nowMs - lastAutoPulseMs > 6200) {
+        triggerPointCloudSweep("scan");
+      }
+
+      pcCtx.globalCompositeOperation = "lighter";
+      const isHandoff = currentMode === "handoff";
+
+      // A. Ambient Bioluminescent Quantum Dust near perimeter
+      for (const m of ambientMotes) {
+        m.x += m.vx + Math.sin(nowMs * 0.0015 + m.phase) * 0.00025;
+        m.y += m.vy;
+        if (m.y < 0.02) { m.y = 0.98; m.x = Math.random(); }
+        if (m.x < 0.02) m.x = 0.98;
+        if (m.x > 0.98) m.x = 0.02;
+
+        // Concentrate near left/right/top/bottom edges so center video stays crystal clear at rest
+        const edgeDist = Math.min(m.x, 1 - m.x, m.y * 0.8, (1 - m.y) * 0.8);
+        const edgeMask = Math.max(0, 1 - edgeDist * 4.2);
+        if (edgeMask <= 0.04) continue;
+
+        const pulse = 0.45 + 0.55 * Math.sin(nowMs * 0.004 + m.phase);
+        const alpha = edgeMask * pulse * 0.65;
+        pcCtx.fillStyle = isHandoff
+          ? `rgba(251, 191, 36, ${alpha.toFixed(3)})`
+          : (m.hue === 0 ? `rgba(0, 240, 255, ${alpha.toFixed(3)})` : `rgba(168, 85, 247, ${alpha.toFixed(3)})`);
+        pcCtx.beginPath();
+        pcCtx.arc(m.x * w, m.y * h, 1.3 + pulse * 0.7, 0, Math.PI * 2);
+        pcCtx.fill();
+      }
+
+      // B. Active 3D LiDAR Point-Cloud Sweep (Full-Screen Curtain or Radial Sonar Shockwave!)
+      if (activeSweep) {
+        const elapsed = nowMs - activeSweep.startMs;
+        if (elapsed > activeSweep.durationMs + 340) {
+          activeSweep = null;
+        } else {
+          const progress = elapsed / activeSweep.durationMs; // 0 .. ~1.35
+          const pts = activeSweep.points;
+          const crestHits = [];
+
+          for (let i = 0; i < pts.length; i++) {
+            const pt = pts[i];
+            let wavePos;
+            if (activeSweep.kind === "scan") {
+              // Parabolic curved LiDAR scan curtain top -> bottom
+              const curveOffset = Math.pow(pt.nx - 0.5, 2) * 0.14;
+              wavePos = pt.ny + curveOffset;
+            } else {
+              // Radial sonar shockwave expanding outward from target click (ox, oy)
+              const dx = pt.nx - activeSweep.ox;
+              const dy = (pt.ny - activeSweep.oy) * (h / Math.max(1, w));
+              wavePos = Math.hypot(dx, dy) * 0.82;
+            }
+
+            const delta = progress * 1.18 - wavePos;
+            // Waveband width: 0.0 (leading edge) to 0.28 (trailing quantum tail)
+            if (delta < 0 || delta > 0.30) continue;
+
+            const norm = 1 - delta / 0.30; // 1.0 right at leading crest, 0.0 at tail end
+            const crestBoost = Math.pow(norm, 1.7);
+            const energy = pt.isEdge ? (0.55 + pt.edge * 0.65) : 0.34;
+            const alpha = Math.min(1, crestBoost * energy * 1.35);
+            if (alpha < 0.06) continue;
+
+            // 3D Perspective Z-Pop Displacement outward from phone center proportional to UI edge + brightness!
+            const zLift = crestBoost * (3.5 + pt.edge * 8.5);
+            const vx = pt.nx - 0.5;
+            const vy = pt.ny - 0.5;
+            const drawX = pt.x + vx * zLift;
+            const drawY = pt.y + vy * zLift - (1 - norm) * 4.0;
+            const radius = pt.isEdge ? (1.25 + pt.edge * 1.45 * crestBoost) : (0.95 + 0.5 * crestBoost);
+
+            if (norm > 0.78 && pt.isEdge) {
+              // Hot Ice-White / Cyan Leading Crest!
+              pcCtx.fillStyle = isHandoff
+                ? `rgba(254, 243, 199, ${alpha.toFixed(3)})`
+                : `rgba(224, 255, 255, ${alpha.toFixed(3)})`;
+              if (crestHits.length < 75 && Math.random() < 0.32) {
+                crestHits.push({ x: drawX, y: drawY, a: alpha });
+              }
+            } else if (pt.hueMix < 0.55) {
+              pcCtx.fillStyle = isHandoff
+                ? `rgba(251, 191, 36, ${alpha.toFixed(3)})`
+                : `rgba(0, 240, 255, ${alpha.toFixed(3)})`;
+            } else {
+              pcCtx.fillStyle = isHandoff
+                ? `rgba(249, 115, 22, ${alpha.toFixed(3)})`
+                : `rgba(168, 85, 247, ${alpha.toFixed(3)})`;
+            }
+
+            pcCtx.fillRect(drawX - radius * 0.5, drawY - radius * 0.5, radius * 1.35, radius * 1.35);
+          }
+
+          // Delicate Neural Constellation Micro-Filaments connecting adjacent UI Edge Points at the Wave Crest!
+          pcCtx.lineWidth = 0.75;
+          for (let i = 0; i < crestHits.length; i++) {
+            const a = crestHits[i];
+            for (let j = i + 1; j < crestHits.length; j++) {
+              const b = crestHits[j];
+              const d = Math.hypot(a.x - b.x, a.y - b.y);
+              if (d > 8 && d < 36) {
+                const lineA = (1 - d / 36) * 0.36;
+                pcCtx.strokeStyle = isHandoff
+                  ? `rgba(251, 191, 36, ${lineA.toFixed(3)})`
+                  : `rgba(0, 240, 255, ${lineA.toFixed(3)})`;
+                pcCtx.beginPath();
+                pcCtx.moveTo(a.x, a.y);
+                pcCtx.lineTo(b.x, b.y);
+                pcCtx.stroke();
+              }
+            }
+          }
+        }
+      }
+      pcCtx.globalCompositeOperation = "source-over";
+    }
+
+    // === 3. BOTTOM CAPSULE: 3D FIBONACCI POINT-CLOUD SPHERE + UNDULATING WAVEFIELD ===
+    function renderCapsulePointCloud(t) {
+      // A. Left 3D Rotating Fibonacci Point-Sphere (`#coreOrbCanvas`)
+      const ow = orbCanvas.width;
+      const oh = orbCanvas.height;
+      const ocx = ow * 0.5;
+      const ocy = oh * 0.5;
+      orbCtx.clearRect(0, 0, ow, oh);
+
+      const isUser = currentMode === "user";
+      const isHandoff = currentMode === "handoff";
+
+      const glow = orbCtx.createRadialGradient(ocx, ocy, 1, ocx, ocy, 28);
+      if (isUser) {
+        glow.addColorStop(0, "rgba(148, 163, 184, 0.35)");
+        glow.addColorStop(1, "rgba(148, 163, 184, 0)");
+      } else if (isHandoff) {
+        glow.addColorStop(0, "rgba(254, 243, 199, 0.85)");
+        glow.addColorStop(0.5, "rgba(245, 158, 11, 0.35)");
+        glow.addColorStop(1, "rgba(239, 68, 68, 0)");
+      } else {
+        glow.addColorStop(0, "rgba(224, 255, 255, 0.85)");
+        glow.addColorStop(0.45, "rgba(0, 240, 255, 0.36)");
+        glow.addColorStop(0.8, "rgba(168, 85, 247, 0.18)");
+        glow.addColorStop(1, "rgba(0, 240, 255, 0)");
+      }
+      orbCtx.fillStyle = glow;
+      orbCtx.beginPath();
+      orbCtx.arc(ocx, ocy, 28, 0, Math.PI * 2);
+      orbCtx.fill();
+
+      const rotY = t * (isUser ? 0.5 : 1.8 + shaderImpulse * 1.4);
+      const rotX = Math.sin(t * 0.9) * 0.45;
+      const cosY = Math.cos(rotY), sinY = Math.sin(rotY);
+      const cosX = Math.cos(rotX), sinX = Math.sin(rotX);
+      const rad = 21 + shaderImpulse * 3.5;
+
+      for (let i = 0; i < spherePts.length; i++) {
+        const sp = spherePts[i];
+        const x1 = sp.x * cosY - sp.z * sinY;
+        const z1 = sp.x * sinY + sp.z * cosY;
+        const y2 = sp.y * cosX - z1 * sinX;
+        const z2 = sp.y * sinX + z1 * cosX;
+
+        const depth = (z2 + 1.4) / 2.4; // ~0.16 .. 1.0
+        const sx = ocx + x1 * rad;
+        const sy = ocy + y2 * rad;
+        const sz = 0.8 + depth * 1.7;
+        const a = 0.18 + depth * 0.8;
+
+        orbCtx.fillStyle = isUser
+          ? `rgba(148, 163, 184, ${(a * 0.6).toFixed(2)})`
+          : isHandoff
+            ? (i % 2 === 0 ? `rgba(251, 191, 36, ${a.toFixed(2)})` : `rgba(248, 113, 113, ${a.toFixed(2)})`)
+            : (i % 2 === 0 ? `rgba(0, 240, 255, ${a.toFixed(2)})` : `rgba(192, 132, 252, ${a.toFixed(2)})`);
+        orbCtx.beginPath();
+        orbCtx.arc(sx, sy, sz, 0, Math.PI * 2);
+        orbCtx.fill();
+      }
+
+      // B. Undulating 3D Point-Cloud Wave Carpet Inside the Capsule (`#capsuleCloudCanvas`)
+      const cw = capCloudCanvas.width;
+      const ch = capCloudCanvas.height;
+      capCloudCtx.clearRect(0, 0, cw, ch);
+
+      const cols = 30;
+      const rows = 5;
+      for (let r = 0; r < rows; r++) {
+        for (let c = 0; c < cols; c++) {
+          const u = c / (cols - 1);
+          const v = r / (rows - 1);
+          const wave = Math.sin(u * 7.5 - t * 3.2 + v * 1.8) * (3.5 + shaderImpulse * 7.0);
+          const px = u * cw;
+          const py = ch * 0.56 + (v - 0.5) * 26 + wave;
+          const fade = Math.sin(u * Math.PI) * (0.22 + 0.36 * (0.5 + 0.5 * Math.sin(u * 6 - t * 2.5)));
+
+          capCloudCtx.fillStyle = isHandoff
+            ? `rgba(251, 191, 36, ${fade.toFixed(3)})`
+            : ((c + r) % 2 === 0 ? `rgba(0, 240, 255, ${fade.toFixed(3)})` : `rgba(168, 85, 247, ${fade.toFixed(3)})`);
+          capCloudCtx.fillRect(px, py, 1.6, 1.6);
+        }
+      }
+    }
+
+    // === 4. COMET RIBBON & TARGET CONVERGENCE SPARKS ===
+    function spawnCometArc(x1, y1, x2, y2) {
+      const dist = Math.hypot(x2 - x1, y2 - y1);
+      const steps = Math.min(30, Math.max(12, Math.floor(dist / 9)));
+      const midX = (x1 + x2) * 0.5 + (y2 - y1) * 0.16;
+      const midY = (y1 + y2) * 0.5 - (x2 - x1) * 0.16;
+      const now = performance.now();
+
+      for (let i = 0; i <= steps; i++) {
+        const t = i / steps;
+        const inv = 1 - t;
+        const px = inv * inv * x1 + 2 * inv * t * midX + t * t * x2;
+        const py = inv * inv * y1 + 2 * inv * t * midY + t * t * y2;
+        cometPoints.push({ x: px, y: py, born: now + t * 175 });
+      }
+
+      // 24 Point-Cloud Convergence & Burst Sparks around target
+      for (let k = 0; k < 24; k++) {
+        const a = (Math.PI * 2 * k) / 24 + Math.random() * 0.3;
+        const spd = 0.8 + Math.random() * 2.4;
+        sparkParticles.push({
+          x: x2,
+          y: y2,
+          vx: Math.cos(a) * spd,
+          vy: Math.sin(a) * spd,
+          born: now + 185,
+          hue: k % 2 === 0 ? "#00f0ff" : "#c084fc"
+        });
+      }
+    }
+
+    function renderFxOverlay(now) {
+      const dpr = window.devicePixelRatio || 1;
+      const w = fxCanvas.width / dpr;
+      const h = fxCanvas.height / dpr;
+      fxCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      fxCtx.clearRect(0, 0, w, h);
+
+      while (cometPoints.length && now - cometPoints[0].born > 520) {
+        cometPoints.shift();
+      }
+      const visiblePts = cometPoints.filter((p) => now >= p.born);
+      if (visiblePts.length >= 2) {
+        for (let i = 1; i < visiblePts.length; i++) {
+          const p0 = visiblePts[i - 1];
+          const p1 = visiblePts[i];
+          const age = (now - p1.born) / 520;
+          const alpha = Math.max(0, 1 - age);
+          fxCtx.strokeStyle = i % 2 === 0
+            ? `rgba(0, 240, 255, ${(alpha * 0.88).toFixed(3)})`
+            : `rgba(168, 85, 247, ${(alpha * 0.84).toFixed(3)})`;
+          fxCtx.lineWidth = (1 - age) * 4.2 + 0.8;
+          fxCtx.lineCap = "round";
+          fxCtx.beginPath();
+          fxCtx.moveTo(p0.x, p0.y);
+          fxCtx.lineTo(p1.x, p1.y);
+          fxCtx.stroke();
+        }
+      }
+
+      for (let i = sparkParticles.length - 1; i >= 0; i--) {
+        const sp = sparkParticles[i];
+        if (now < sp.born) continue;
+        const age = (now - sp.born) / 480;
+        if (age >= 1) {
+          sparkParticles.splice(i, 1);
+          continue;
+        }
+        const sx = sp.x + sp.vx * (age * 30);
+        const sy = sp.y + sp.vy * (age * 30);
+        fxCtx.fillStyle = sp.hue;
+        fxCtx.globalAlpha = 1 - age;
+        fxCtx.beginPath();
+        fxCtx.arc(sx, sy, (1 - age) * 2.4, 0, Math.PI * 2);
+        fxCtx.fill();
+      }
+      fxCtx.globalAlpha = 1;
+    }
+
+    function tickVfx(nowMs) {
+      const t = nowMs * 0.001;
+      const targetActive = currentMode === "user" ? 0.0 : 1.0;
+      const targetMode = currentMode === "handoff" ? 1.0 : 0.0;
+      shaderActive += (targetActive - shaderActive) * 0.09;
+      shaderModeMix += (targetMode - shaderModeMix) * 0.09;
+      shaderImpulse = Math.max(0.0, shaderImpulse * 0.955);
+
+      if (gl && glProg) {
+        const dpr = window.devicePixelRatio || 1;
+        gl.viewport(0, 0, auraCanvas.width, auraCanvas.height);
+        gl.clearColor(0, 0, 0, 0);
+        gl.clear(gl.COLOR_BUFFER_BIT);
+        gl.uniform2f(glUniforms.res, auraCanvas.width, auraCanvas.height);
+        gl.uniform1f(glUniforms.dpr, dpr);
+        gl.uniform1f(glUniforms.time, t);
+        gl.uniform1f(glUniforms.active, shaderActive);
+        gl.uniform1f(glUniforms.mode, shaderModeMix);
+        gl.uniform1f(glUniforms.impulse, shaderImpulse);
+        gl.uniform2f(glUniforms.target, shaderTarget[0], shaderTarget[1]);
+        gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+      }
+
+      renderPointCloudLayer(nowMs);
+      renderFxOverlay(nowMs);
+      renderCapsulePointCloud(t);
+      requestAnimationFrame(tickVfx);
+    }
+
+    function fitPhoneViewport() {
+      const maxH = isNativeOverlay ? 766 : Math.max(460, window.innerHeight - 126);
+      const maxW = isNativeOverlay ? 356 : Math.max(250, window.innerWidth - (drawerOpen ? 420 : 110));
+      const aspect = physW / physH;
+      let h = maxH;
+      let w = h * aspect;
+      if (w > maxW) {
+        w = maxW;
+        h = w / aspect;
+      }
+      const rw = Math.round(w);
+      const rh = Math.round(h);
+      screenWrap.style.width = rw + "px";
+      screenWrap.style.height = rh + "px";
+      controlCapsule.style.width = (rw + 24) + "px";
+      capCloudCanvas.width = rw + 24;
+      scanBeam.style.setProperty("--scan-h", rh + "px");
+
+      const dpr = window.devicePixelRatio || 1;
+      auraCanvas.width = Math.max(1, Math.round(rw * dpr));
+      auraCanvas.height = Math.max(1, Math.round(rh * dpr));
+      pcCanvas.width = auraCanvas.width;
+      pcCanvas.height = auraCanvas.height;
+      fxCanvas.width = auraCanvas.width;
+      fxCanvas.height = auraCanvas.height;
+
+      if (xrayEnabled) renderXrayBoxes();
+    }
+
+    window.addEventListener("resize", fitPhoneViewport);
+
+    setInterval(() => {
+      document.getElementById("fpsVal").textContent =
+        frameCount > 0 ? frameCount + " fps" : (streamConfigured ? "60 fps idle" : "-- fps");
+      frameCount = 0;
+    }, 1000);
+
+    function flashIsland(text, holdMs = 2400) {
+      document.getElementById("islandText").textContent = text;
+      islandPill.classList.add("active");
+      clearTimeout(islandTimer);
+      if (currentMode !== "handoff") {
+        islandTimer = setTimeout(() => islandPill.classList.remove("active"), holdMs);
+      }
+    }
+
+    function setControlMode(mode, reasonText) {
+      currentMode = mode;
+      document.body.dataset.mode = mode;
+      shaderImpulse = 0.88;
+      const btn = document.getElementById("toggleControlBtn");
+      const head = document.getElementById("capHeadline");
+      const tag = document.getElementById("neuralTag");
+      const sub = document.getElementById("capSub");
+
+      if (mode === "agent") {
+        head.textContent = "Agent is in control";
+        tag.textContent = "POINT-LINK";
+        sub.textContent = reasonText ? `▸ ${reasonText}` : "▸ Neural Bridge active · Touch to override";
+        btn.textContent = "Take over";
+        islandPill.classList.remove("active");
+      } else if (mode === "handoff") {
+        head.textContent = "Waiting for you";
+        tag.textContent = "HANDOFF";
+        sub.textContent = reasonText ? `▸ ${reasonText}` : "▸ Complete on phone, then click Resume";
+        btn.textContent = "Resume";
+        document.getElementById("islandText").textContent = "HUMAN VERIFICATION";
+        islandPill.classList.add("active");
+        triggerPointCloudSweep("scan");
+      } else {
+        head.textContent = "You are in control";
+        tag.textContent = "MANUAL";
+        sub.textContent = reasonText ? `▸ ${reasonText}` : "▸ Agent paused · Direct touch enabled";
+        btn.textContent = "Resume";
+        islandPill.classList.remove("active");
+      }
+    }
+
+    function pushFeed(kind, op, detail, ms) {
+      const emptyEl = document.getElementById("traceEmpty");
+      if (emptyEl) emptyEl.remove();
+
+      totalEvents++;
+      document.getElementById("eventCount").textContent = `${totalEvents} ${totalEvents === 1 ? "STEP" : "STEPS"}`;
+      const list = document.getElementById("feedList");
+      const el = document.createElement("div");
+      el.className = "feed-entry";
+      el.dataset.kind = kind;
+      const now = new Date().toLocaleTimeString([], { hour12: false });
+
+      const head = document.createElement("div");
+      head.className = "feed-head";
+      const opSpan = document.createElement("span");
+      opSpan.className = "feed-op";
+      opSpan.textContent = op;
+      const tSpan = document.createElement("span");
+      if (ms) {
+        const msSpan = document.createElement("span");
+        msSpan.className = "feed-ms";
+        msSpan.textContent = `${ms}ms`;
+        tSpan.append(msSpan, ` · ${now}`);
+      } else {
+        tSpan.textContent = now;
+      }
+      head.append(opSpan, tSpan);
+
+      const body = document.createElement("div");
+      body.className = "feed-body";
+      body.textContent = detail;
+
+      el.append(head, body);
+      list.prepend(el);
+      while (list.children.length > 40) list.lastChild.remove();
+    }
+
+    function physToCss(px, py) {
+      const rect = screenWrap.getBoundingClientRect();
+      return [
+        (px / physW) * rect.width,
+        (py / physH) * rect.height
+      ];
+    }
+
+    function animateAgentAction(ev) {
+      if (ev.op === "snapshot") {
+        shaderImpulse = 0.85;
+        triggerPointCloudSweep("scan");
+        flashIsland("POINT-CLOUD SCAN", 1400);
+        if (ev.latency_ms) {
+          const msTxt = ev.latency_ms.toFixed(1) + " ms";
+          document.getElementById("domMsVal").textContent = msTxt;
+          document.getElementById("neuralTag").textContent = `${ev.latency_ms.toFixed(0)}MS`;
+        }
+        pushFeed("agent", "scan", ev.label || `${ev.refs_count || 0} semantic @refs`, ev.latency_ms ? ev.latency_ms.toFixed(1) : "");
+        return;
+      }
+
+      if (ev.x !== undefined && ev.y !== undefined) {
+        const rect = screenWrap.getBoundingClientRect();
+        const [cx, cy] = physToCss(ev.x, ev.y);
+        const normX = Math.max(0, Math.min(1, cx / Math.max(1, rect.width)));
+        const normY = Math.max(0, Math.min(1, cy / Math.max(1, rect.height)));
+
+        const startPt = prevCursorCss || [rect.width * 0.5, rect.height * 0.62];
+        spawnCometArc(startPt[0], startPt[1], cx, cy);
+        prevCursorCss = [cx, cy];
+
+        shaderTarget = [normX, normY];
+        shaderImpulse = 1.0;
+
+        agentCursor.classList.add("visible");
+        agentCursor.style.setProperty("--cx", Math.round(cx) + "px");
+        agentCursor.style.setProperty("--cy", Math.round(cy) + "px");
+        cursorLabel.classList.toggle("flip-left", cx > rect.width * 0.52);
+
+        const label = ev.label || `${ev.op} @${ev.ref_id || ""}`;
+        cursorLabel.textContent = label;
+        flashIsland(label.toUpperCase().slice(0, 26));
+        document.getElementById("capSub").textContent = ev.latency_ms
+          ? `▸ ${label} · ${ev.latency_ms.toFixed(1)} ms`
+          : `▸ ${label}`;
+        if (ev.latency_ms) {
+          document.getElementById("neuralTag").textContent = `${ev.latency_ms.toFixed(0)}MS`;
+        }
+
+        setTimeout(() => {
+          // Radial 3D LiDAR Point-Cloud Shockwave outward across real UI edges from touch target!
+          triggerPointCloudSweep("radial", normX, normY);
+
+          const ripple = document.createElement("div");
+          ripple.className = "touch-ripple";
+          ripple.style.left = cx + "px";
+          ripple.style.top = cy + "px";
+          screenWrap.appendChild(ripple);
+          setTimeout(() => ripple.remove(), 600);
+
+          if (ev.bounds && ev.bounds.length === 4) {
+            const [l, t] = physToCss(ev.bounds[0], ev.bounds[1]);
+            const [r, b] = physToCss(ev.bounds[2], ev.bounds[3]);
+            const lock = document.createElement("div");
+            lock.className = "target-lock";
+            lock.style.left = l + "px";
+            lock.style.top = t + "px";
+            lock.style.width = Math.max(16, r - l) + "px";
+            lock.style.height = Math.max(16, b - t) + "px";
+            screenWrap.appendChild(lock);
+            setTimeout(() => lock.remove(), 720);
+          }
+        }, 200);
+      }
+
+      pushFeed("agent", ev.op, ev.label || `Target @${ev.ref_id || ""}`, ev.latency_ms ? ev.latency_ms.toFixed(1) : "");
+    }
+
+    function renderXrayBoxes() {
+      xrayLayer.innerHTML = "";
+      if (!xrayEnabled || !latestElements.length) return;
+      for (const el of latestElements) {
+        if (!el.bounds || el.bounds.length !== 4) continue;
+        const flags = el.flags || [];
+        const interactive = flags.includes("click") || flags.includes("edit") || flags.includes("scroll") || flags.includes("cdp") || el.role === "switch" || el.role === "slider" || el.role === "radio" || el.role === "checkbox";
+        if (!interactive && !flags.includes("virt")) continue;
+
+        const [l, t] = physToCss(el.bounds[0], el.bounds[1]);
+        const [r, b] = physToCss(el.bounds[2], el.bounds[3]);
+        const w = r - l;
+        const h = b - t;
+        if (w < 10 || h < 10) continue;
+
+        const box = document.createElement("div");
+        box.className = "xray-box";
+        box.dataset.engine = flags.includes("virt") ? "virt" : "native";
+        box.style.left = l + "px";
+        box.style.top = t + "px";
+        box.style.width = w + "px";
+        box.style.height = h + "px";
+
+        const badge = document.createElement("span");
+        badge.className = "xray-badge";
+        badge.textContent = String(el.ref_id);
+        box.appendChild(badge);
+
+        box.addEventListener("mouseenter", () => {
+          const text = `▸ @${el.ref_id} [${el.role}] ${el.label ? el.label.slice(0, 38) : `(${el.center[0]}, ${el.center[1]})`}`;
+          document.getElementById("capSub").textContent = text;
+        });
+
+        box.addEventListener("click", async (e) => {
+          e.stopPropagation();
+          await safeFetch("/api/act", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ op: "click_ref", ref_id: el.ref_id, label: `Click @${el.ref_id} ${(el.label || el.role).slice(0, 18)}` })
+          });
+          setTimeout(refreshXraySnapshot, 420);
+        });
+
+        xrayLayer.appendChild(box);
+      }
+    }
+
+    async function safeFetch(url, opts) {
+      if (location.protocol !== "http:" && location.protocol !== "https:") return null;
+      try {
+        return await fetch(url, opts);
+      } catch {
+        return null;
+      }
+    }
+
+    async function refreshXraySnapshot() {
+      const r = await safeFetch("/api/xray");
+      if (!r || !r.ok) return;
+      const data = await r.json();
+      if (data.elements) {
+        latestElements = data.elements;
+        if (data.latency_ms) {
+          document.getElementById("domMsVal").textContent = data.latency_ms.toFixed(1) + " ms";
+        }
+        renderXrayBoxes();
+      }
+    }
+
+    let dragStart = null;
+    screenWrap.addEventListener("mousedown", (e) => {
+      if (xrayEnabled) return;
+      const rect = screenWrap.getBoundingClientRect();
+      dragStart = {
+        x: Math.round(((e.clientX - rect.left) / rect.width) * physW),
+        y: Math.round(((e.clientY - rect.top) / rect.height) * physH),
+        t: Date.now()
+      };
+    });
+
+    window.addEventListener("mouseup", async (e) => {
+      if (!dragStart) return;
+      const start = dragStart;
+      dragStart = null;
+      const rect = screenWrap.getBoundingClientRect();
+      const endX = Math.max(0, Math.min(physW, Math.round(((e.clientX - rect.left) / rect.width) * physW)));
+      const endY = Math.max(0, Math.min(physH, Math.round(((e.clientY - rect.top) / rect.height) * physH)));
+      const dist = Math.hypot(endX - start.x, endY - start.y);
+      const dur = Math.min(800, Math.max(120, Date.now() - start.t));
+
+      if (currentMode === "agent") {
+        await safeFetch("/api/control", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ mode: "user", reason: "Agent paused · Human touch override" })
+        });
+      }
+
+      if (dist < 18) {
+        await safeFetch("/api/human-input", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ op: "tap", x: start.x, y: start.y })
+        });
+      } else {
+        await safeFetch("/api/human-input", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ op: "swipe", x1: start.x, y1: start.y, x2: endX, y2: endY, ms: dur })
+        });
+      }
+    });
+
+    document.getElementById("toggleControlBtn").addEventListener("click", async () => {
+      const nextMode = currentMode === "agent" ? "user" : "agent";
+      const reason = nextMode === "user"
+        ? "Agent paused · Direct touch enabled"
+        : "Neural Bridge active · Touch to override";
+      await safeFetch("/api/control", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ mode: nextMode, reason })
+      });
+    });
+
+    async function toggleXray() {
+      xrayEnabled = !xrayEnabled;
+      document.body.classList.toggle("xray-on", xrayEnabled);
+      document.getElementById("xrayBtn").classList.toggle("is-active", xrayEnabled);
+      if (xrayEnabled) {
+        await refreshXraySnapshot();
+      }
+    }
+
+    function toggleDrawer(forceState) {
+      drawerOpen = forceState !== undefined ? forceState : !drawerOpen;
+      document.body.classList.toggle("drawer-open", drawerOpen);
+      document.getElementById("drawerBtn").classList.toggle("is-active", drawerOpen);
+      sendIpc(drawerOpen ? "drawer_open" : "drawer_close");
+      fitPhoneViewport();
+    }
+
+    document.getElementById("xrayBtn").addEventListener("click", toggleXray);
+    document.getElementById("drawerBtn").addEventListener("click", () => toggleDrawer());
+    document.getElementById("traceCloseBtn").addEventListener("click", () => toggleDrawer(false));
+
+    window.addEventListener("keydown", (e) => {
+      if (e.key === "Tab" && !e.altKey && !e.ctrlKey && !e.metaKey) {
+        e.preventDefault();
+        toggleXray();
+      } else if ((e.key === "i" || e.key === "I") && !e.altKey && !e.ctrlKey && !e.metaKey) {
+        toggleDrawer();
+      }
+    });
+
+    document.querySelectorAll(".hw-key").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        if (btn.dataset.wake) {
+          await safeFetch("/api/human-input", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ op: "wake" })
+          });
+        } else if (btn.dataset.key) {
+          await safeFetch("/api/human-input", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ op: "key", keycode: parseInt(btn.dataset.key, 10) })
+          });
+        }
+      });
+    });
+
+    function initWebCodecs(codecStr, w, h) {
+      canvas.width = w;
+      canvas.height = h;
+      let firstDecoded = false;
+      if (decoder) {
+        try { decoder.close(); } catch {}
+      }
+      decoder = new VideoDecoder({
+        output: (frame) => {
+          ctx.drawImage(frame, 0, 0, canvas.width, canvas.height);
+          frame.close();
+          frameCount++;
+          if (!firstDecoded) {
+            firstDecoded = true;
+            // Fire initial 3D LiDAR Point-Cloud Sweep the moment live phone video arrives!
+            setTimeout(() => triggerPointCloudSweep("scan"), 120);
+          }
+        },
+        error: (err) => console.error("WebCodecs error:", err)
+      });
+      decoder.configure({
+        codec: codecStr || "avc1.640028",
+        optimizeForLatency: true
+      });
+      streamConfigured = true;
+    }
+
+    function connectLiveStream() {
+      const ws = new WebSocket(`ws://${location.host}/ws`);
+      ws.binaryType = "arraybuffer";
+
+      ws.onopen = () => {
+        const b = document.getElementById("connBadge");
+        b.dataset.live = "true";
+      };
+
+      ws.onmessage = (ev) => {
+        if (typeof ev.data === "string") {
+          const msg = JSON.parse(ev.data);
+          if (msg.type === "device_info") {
+            document.getElementById("devModel").textContent = msg.model || "Android";
+            physW = msg.screenW || physW;
+            physH = msg.screenH || physH;
+            fitPhoneViewport();
+          } else if (msg.type === "stream_init") {
+            physW = msg.physW || physW;
+            physH = msg.physH || physH;
+            fitPhoneViewport();
+            initWebCodecs(msg.codec, msg.w, msg.h);
+          } else if (msg.type === "control_state") {
+            setControlMode(msg.mode, msg.reason);
+            if (msg.mode === "handoff" || msg.mode === "user") {
+              pushFeed(msg.mode === "handoff" ? "handoff" : "user", msg.mode, msg.reason || "Control state changed", "");
+            }
+          } else if (msg.type === "agent_action") {
+            animateAgentAction(msg);
+          }
+        } else {
+          if (!decoder || decoder.state !== "configured") return;
+          const bytes = new Uint8Array(ev.data);
+          if (bytes.length < 2) return;
+          const isKey = bytes[0] === 1;
+          const payload = bytes.subarray(1);
+          videoTs += 16666;
+          try {
+            decoder.decode(new EncodedVideoChunk({
+              type: isKey ? "key" : "delta",
+              timestamp: videoTs,
+              data: payload
+            }));
+          } catch (e) {
+            console.warn("Decode chunk error:", e);
+          }
+        }
+      };
+
+      ws.onclose = () => {
+        const b = document.getElementById("connBadge");
+        b.dataset.live = "false";
+        setTimeout(connectLiveStream, 1200);
+      };
+    }
+
+    initAuraWebGL();
+    fitPhoneViewport();
+    requestAnimationFrame(tickVfx);
+    if (location.protocol === "http:" || location.protocol === "https:") {
+      connectLiveStream();
+    }
+  </script>
+</body>
+</html>

@@ -1,0 +1,148 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.3.0)"
+        required: true
+        default: "v0.3.0"
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-agent:
+    name: Build Reproducible 19KB Android Micro-Agent
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK Platform 35 & Build-Tools
+        run: sdkmanager "platforms;android-35" "build-tools;35.0.0"
+
+      - name: Compile droiddom-agent.jar via javac + d8
+        run: bash scripts/build-agent.sh
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: droiddom-agent-jar
+          path: agent/build/droiddom-agent.jar
+
+  build-binaries:
+    name: Build Release Binary (${{ matrix.asset }})
+    needs: build-agent
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            asset: droiddom-windows-x86_64
+            ext: zip
+          - os: windows-latest
+            target: aarch64-pc-windows-msvc
+            asset: droiddom-windows-aarch64
+            ext: zip
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            asset: droiddom-macos-aarch64
+            ext: tar.gz
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            asset: droiddom-macos-x86_64
+            ext: tar.gz
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            asset: droiddom-linux-x86_64
+            ext: tar.gz
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download Freshly Built droiddom-agent.jar
+        uses: actions/download-artifact@v4
+        with:
+          name: droiddom-agent-jar
+          path: agent/build
+
+      - name: Install Linux System Dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgtk-3-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev
+
+      - name: Install Rust Target (${{ matrix.target }})
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Build Single-File Release Binary
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Package Archive (Unix)
+        if: runner.os != 'Windows'
+        run: |
+          mkdir -p dist
+          cp "target/${{ matrix.target }}/release/droiddom" dist/
+          cp SKILL.md README.md LICENSE dist/
+          tar -C dist -czf "${{ matrix.asset }}.${{ matrix.ext }}" droiddom SKILL.md README.md LICENSE
+
+      - name: Package Archive (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item "target\${{ matrix.target }}\release\droiddom.exe" dist\
+          Copy-Item SKILL.md, README.md, LICENSE dist\
+          Compress-Archive -Path dist\* -DestinationPath "${{ matrix.asset }}.${{ matrix.ext }}" -Force
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bin-${{ matrix.asset }}
+          path: "${{ matrix.asset }}.${{ matrix.ext }}"
+
+  publish-release:
+    name: Publish GitHub Release & Checksums
+    needs: [build-agent, build-binaries]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Collect All Artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        working-directory: artifacts
+        run: |
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
+          generate_release_notes: true
+          files: |
+            artifacts/*

@@ -1,0 +1,21 @@
+{
+  "scannedAt": "2026-11-18T02:38:38.8482865+08:00",
+  "serialHint": "",
+  "brand": "OnePlus",
+  "model": "PLC110",
+  "androidRelease": "16",
+  "sdkInt": 36,
+  "displayId": "PLC110_16.0.5.700(CN01)",
+  "signatures": {
+    "uiAutomationLooperCtor": true,
+    "uiAutomationConnectFlags": true,
+    "getWindowsOnAllDisplays": true,
+    "flagNotAccessibilityTool": true,
+    "checkedTriStateInt": true,
+    "expandedStateApi": true,
+    "supplementalDescription": true,
+    "fieldRequiredApi": true,
+    "accessibilityDataSensitive": true,
+    "embeddedUiHostWindowId": false
+  }
+}

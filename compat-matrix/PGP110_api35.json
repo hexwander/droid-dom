@@ -1,0 +1,21 @@
+{
+  "scannedAt": "2026-11-18T03:18:42.8020717+08:00",
+  "serialHint": "",
+  "brand": "OnePlus",
+  "model": "PGP110",
+  "androidRelease": "15",
+  "sdkInt": 35,
+  "displayId": "PGP110_15.0.0.700(CN01)",
+  "signatures": {
+    "uiAutomationLooperCtor": true,
+    "uiAutomationConnectFlags": true,
+    "getWindowsOnAllDisplays": true,
+    "flagNotAccessibilityTool": true,
+    "checkedTriStateInt": false,
+    "expandedStateApi": false,
+    "supplementalDescription": false,
+    "fieldRequiredApi": false,
+    "accessibilityDataSensitive": true,
+    "embeddedUiHostWindowId": false
+  }
+}

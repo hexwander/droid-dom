@@ -1,0 +1,8 @@
+/target/
+/agent/build/classes/
+*.pdb
+*.log
+*.bak
+.DS_Store
+Thumbs.db
+/tmp/

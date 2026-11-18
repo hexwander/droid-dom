@@ -1,0 +1,21 @@
+{
+  "scannedAt": "2026-11-18T02:46:03.2634516+08:00",
+  "serialHint": "",
+  "brand": "Xiaomi",
+  "model": "23116PN5BC",
+  "androidRelease": "16",
+  "sdkInt": 36,
+  "displayId": "BP2A.250605.031.A3",
+  "signatures": {
+    "uiAutomationLooperCtor": true,
+    "uiAutomationConnectFlags": true,
+    "getWindowsOnAllDisplays": true,
+    "flagNotAccessibilityTool": true,
+    "checkedTriStateInt": true,
+    "expandedStateApi": true,
+    "supplementalDescription": true,
+    "fieldRequiredApi": true,
+    "accessibilityDataSensitive": true,
+    "embeddedUiHostWindowId": false
+  }
+}

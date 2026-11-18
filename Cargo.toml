@@ -1,0 +1,19 @@
+[package]
+name = "droiddom"
+version = "0.3.0"
+edition = "2024"
+description = "Sub-10ms Android semantic DOM bridge, transparent 60fps H.264 desktop overlay, and MCP server (API 29-37)"
+license = "MIT"
+
+[dependencies]
+clap = { version = "4.5", features = ["derive"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tao = "0.37"
+wry = "0.57"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
