@@ -1,6 +1,6 @@
 use crate::cdp::{CdpDomItem, CdpPageTarget, WebViewSocketEndpoint};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 #[derive(Debug, Deserialize)]
 #[allow(dead_code)]
@@ -20,6 +20,10 @@ pub struct RawSnapshot {
     pub screen_h: i32,
     #[serde(default)]
     pub rotation: i32,
+    #[serde(default)]
+    pub epoch: u64,
+    #[serde(default)]
+    pub trunc: bool,
     #[serde(default, rename = "hydratedHybrid")]
     pub hydrated_hybrid: i32,
     #[serde(default, rename = "agentLatencyUs")]
@@ -127,6 +131,8 @@ pub struct CompiledElement {
     pub resource_id: String,
     pub cdp_socket: Option<String>,
     pub cdp_selector: Option<String>,
+    #[serde(default)]
+    pub target_id: Option<String>,
     pub flags: Vec<String>,
     pub bounds: [i32; 4],
     pub center: [i32; 2],
@@ -139,6 +145,10 @@ pub struct PersistedSessionState {
     pub display_id: i32,
     pub screen_w: i32,
     pub screen_h: i32,
+    #[serde(default)]
+    pub snapshot_epoch: u64,
+    #[serde(default)]
+    pub rotation: i32,
     pub active_pkg: String,
     pub elements: BTreeMap<usize, CompiledElement>,
     pub compact_lines: Vec<String>,
@@ -159,6 +169,56 @@ pub struct CdpAttachment {
     pub items: Vec<CdpDomItem>,
 }
 
+fn rotation_degrees(rotation: i32) -> i32 {
+    match rotation {
+        1 | 90 => 90,
+        2 | 180 => 180,
+        3 | 270 => 270,
+        _ => 0,
+    }
+}
+
+/// Computes the visible tap center clamped to `node ∩ window ∩ screen` (`TECH-P2-04`).
+fn clamp_visible_center(
+    node_b: [i32; 4],
+    win_b: [i32; 4],
+    screen_w: i32,
+    screen_h: i32,
+) -> Option<[i32; 2]> {
+    let mut l = node_b[0];
+    let mut t = node_b[1];
+    let mut r = node_b[2];
+    let mut b = node_b[3];
+
+    if win_b[2] > win_b[0] && win_b[3] > win_b[1] {
+        l = l.max(win_b[0]);
+        t = t.max(win_b[1]);
+        r = r.min(win_b[2]);
+        b = b.min(win_b[3]);
+    }
+
+    if screen_w > 0 && screen_h > 0 {
+        l = l.max(0);
+        t = t.max(0);
+        r = r.min(screen_w);
+        b = b.min(screen_h);
+    }
+
+    if r <= l || b <= t {
+        return None;
+    }
+
+    let mut cx = ((l as i64 + r as i64) / 2) as i32;
+    let mut cy = ((t as i64 + b as i64) / 2) as i32;
+    if screen_w > 0 {
+        cx = cx.clamp(0, screen_w - 1);
+    }
+    if screen_h > 0 {
+        cy = cy.clamp(0, screen_h - 1);
+    }
+    Some([cx, cy])
+}
+
 pub fn compile_semantic_dom(
     serial: &str,
     snap: &RawSnapshot,
@@ -171,7 +231,9 @@ pub fn compile_semantic_dom(
     let mut occluders: Vec<[i32; 4]> = Vec::new();
     let mut culled_occluded_count = 0usize;
     let mut active_pkg = String::new();
-    let mut webview_viewport_offset = [0i32, 0i32];
+    let mut webview_offsets_by_pkg: HashMap<String, [i32; 2]> = HashMap::new();
+    let mut fallback_webview_offset = [0i32, 0i32];
+    let mut have_active_webview_offset = false;
 
     for win in &snap.windows {
         if win.active && !win.pkg.is_empty() {
@@ -180,7 +242,17 @@ pub fn compile_semantic_dom(
         if let Some(root) = &win.root
             && let Some(wv_bounds) = find_first_webview_bounds(root)
         {
-            webview_viewport_offset = [wv_bounds[0], wv_bounds[1]];
+            let offset = [wv_bounds[0], wv_bounds[1]];
+            if !win.pkg.is_empty() && (win.active || !webview_offsets_by_pkg.contains_key(&win.pkg))
+            {
+                webview_offsets_by_pkg.insert(win.pkg.clone(), offset);
+            }
+            if win.active || !have_active_webview_offset {
+                fallback_webview_offset = offset;
+                if win.active {
+                    have_active_webview_offset = true;
+                }
+            }
         }
     }
     if active_pkg.is_empty()
@@ -214,6 +286,7 @@ pub fn compile_semantic_dom(
             root,
             &win.win_type,
             &win.pkg,
+            win.bounds,
             snap.screen_w,
             snap.screen_h,
             &occluders,
@@ -261,10 +334,21 @@ pub fn compile_semantic_dom(
         if att.items.is_empty() {
             continue;
         }
+        let webview_viewport_offset = webview_offsets_by_pkg
+            .get(&att.pkg)
+            .copied()
+            .unwrap_or(fallback_webview_offset);
+        let target_id = if att.page.id.is_empty() {
+            None
+        } else {
+            Some(att.page.id.clone())
+        };
+
         compact_lines.push(format!(
-            "# WebView CDP [socket={} pkg={} url={}]",
+            "# WebView CDP [socket={} pkg={} target={} url={}]",
             att.socket,
             if att.pkg.is_empty() { "-" } else { &att.pkg },
+            target_id.as_deref().unwrap_or("-"),
             att.page.url
         ));
 
@@ -278,8 +362,12 @@ pub fn compile_semantic_dom(
                 item.rect[2] + webview_viewport_offset[0],
                 item.rect[3] + webview_viewport_offset[1],
             ];
-            let cx = (mapped_bounds[0] + mapped_bounds[2]) / 2;
-            let cy = (mapped_bounds[1] + mapped_bounds[3]) / 2;
+            let [cx, cy] =
+                clamp_visible_center(mapped_bounds, [0, 0, 0, 0], snap.screen_w, snap.screen_h)
+                    .unwrap_or([
+                        (mapped_bounds[0] + mapped_bounds[2]) / 2,
+                        (mapped_bounds[1] + mapped_bounds[3]) / 2,
+                    ]);
 
             let role = if !item.role.is_empty() {
                 item.role.clone()
@@ -316,6 +404,7 @@ pub fn compile_semantic_dom(
                 resource_id: item.selector.clone(),
                 cdp_socket: Some(att.socket.clone()),
                 cdp_selector: Some(item.selector.clone()),
+                target_id: target_id.clone(),
                 flags: vec!["cdp".into(), "click".into()],
                 bounds: mapped_bounds,
                 center: [cx, cy],
@@ -371,20 +460,42 @@ pub fn compile_semantic_dom(
         String::new()
     };
 
+    let epoch_badge = if snap.epoch > 0 {
+        format!(" epoch={}", snap.epoch)
+    } else {
+        String::new()
+    };
+
+    let trunc_badge = if snap.trunc { " [truncated]" } else { "" };
+
     let state_label = if snap.screen_state.is_empty() {
         "UNKNOWN"
     } else {
         snap.screen_state.as_str()
     };
 
+    let rot_deg = rotation_degrees(snap.rotation);
+    let is_landscape = if snap.screen_w > 0 && snap.screen_h > 0 {
+        snap.screen_w > snap.screen_h
+    } else {
+        rot_deg == 90 || rot_deg == 270
+    };
+    let orient_label = if is_landscape {
+        "landscape"
+    } else {
+        "portrait"
+    };
+
     let header = format!(
-        "[DroidDOM sdk={} uid={} disp={} state={} screen={}x{} pkg={} raw_nodes={} semantic_refs={} culled={} agent_ms={:.2}{}{}]",
+        "[DroidDOM sdk={} uid={} disp={} state={} screen={}x{} rot={} {} pkg={} raw_nodes={} semantic_refs={} culled={} agent_ms={:.2}{}{}{}{}]",
         snap.sdk,
         snap.uid,
         snap.display_id,
         state_label,
         snap.screen_w,
         snap.screen_h,
+        rot_deg,
+        orient_label,
         if active_pkg.is_empty() {
             "-"
         } else {
@@ -394,8 +505,10 @@ pub fn compile_semantic_dom(
         elements.len(),
         culled_occluded_count,
         snap.agent_latency_us as f64 / 1000.0,
+        epoch_badge,
         hydrated_badge,
-        wv_summary
+        wv_summary,
+        trunc_badge
     );
 
     let mut all_lines = Vec::with_capacity(compact_lines.len() + 2);
@@ -421,6 +534,8 @@ pub fn compile_semantic_dom(
             display_id: snap.display_id,
             screen_w: snap.screen_w,
             screen_h: snap.screen_h,
+            snapshot_epoch: snap.epoch,
+            rotation: snap.rotation,
             active_pkg,
             elements,
             compact_lines,
@@ -448,6 +563,7 @@ fn walk_and_collapse(
     node: &RawNode,
     win_type: &str,
     pkg: &str,
+    win_bounds: [i32; 4],
     screen_w: i32,
     screen_h: i32,
     occluders: &[[i32; 4]],
@@ -461,12 +577,10 @@ fn walk_and_collapse(
     if w <= 1 || h <= 1 {
         return;
     }
-    if node.b[2] <= 0 || node.b[3] <= 0 || node.b[0] >= screen_w || node.b[1] >= screen_h {
-        return;
-    }
 
-    let cx = (node.b[0] + node.b[2]) / 2;
-    let cy = (node.b[1] + node.b[3]) / 2;
+    let Some([cx, cy]) = clamp_visible_center(node.b, win_bounds, screen_w, screen_h) else {
+        return;
+    };
 
     if occluders
         .iter()
@@ -526,6 +640,7 @@ fn walk_and_collapse(
             child,
             win_type,
             pkg,
+            win_bounds,
             screen_w,
             screen_h,
             occluders,
@@ -646,6 +761,7 @@ fn build_element(
         resource_id: res,
         cdp_socket: None,
         cdp_selector: None,
+        target_id: None,
         flags,
         bounds: n.b,
         center: [cx, cy],
@@ -765,38 +881,227 @@ pub fn compute_diff(prev: &[String], curr: &[String]) -> String {
         trimmed.to_string()
     };
 
-    let prev_norms: Vec<String> = prev.iter().map(|s| norm(s)).collect();
-    let curr_norms: Vec<String> = curr.iter().map(|s| norm(s)).collect();
+    let mut prev_counts: HashMap<String, usize> = HashMap::new();
+    let prev_norms: Vec<String> = prev
+        .iter()
+        .map(|s| {
+            let n = norm(s);
+            *prev_counts.entry(n.clone()).or_insert(0) += 1;
+            n
+        })
+        .collect();
 
-    let mut out = Vec::new();
+    let mut curr_counts: HashMap<String, usize> = HashMap::new();
+    let curr_norms: Vec<String> = curr
+        .iter()
+        .map(|s| {
+            let n = norm(s);
+            *curr_counts.entry(n.clone()).or_insert(0) += 1;
+            n
+        })
+        .collect();
+
+    let mut added = Vec::new();
     let mut shifted_count = 0usize;
-    for (idx, c_raw) in curr.iter().enumerate() {
-        if !prev_norms.contains(&curr_norms[idx]) {
-            out.push(format!("+ {}", c_raw));
-        } else if !prev.iter().any(|p_raw| p_raw == c_raw) {
-            shifted_count += 1;
+    let mut remaining_prev = prev_counts;
+    for (c_raw, key) in curr.iter().zip(&curr_norms) {
+        if let Some(cnt) = remaining_prev.get_mut(key)
+            && *cnt > 0
+        {
+            *cnt -= 1;
+            if !prev.iter().any(|p_raw| p_raw == c_raw) {
+                shifted_count += 1;
+            }
+        } else {
+            added.push(format!("+ {}", c_raw));
         }
     }
-    let removed_count = prev_norms
-        .iter()
-        .filter(|p| !curr_norms.contains(p))
-        .count();
-    if out.is_empty() && removed_count == 0 && shifted_count == 0 {
+
+    let mut removed = Vec::new();
+    let mut remaining_curr = curr_counts;
+    for (p_raw, key) in prev.iter().zip(&prev_norms) {
+        if let Some(cnt) = remaining_curr.get_mut(key)
+            && *cnt > 0
+        {
+            *cnt -= 1;
+        } else {
+            removed.push(format!("- {}", p_raw));
+        }
+    }
+
+    if added.is_empty() && removed.is_empty() && shifted_count == 0 {
         return "[Diff: No UI semantic changes]".into();
     }
-    out.insert(
-        0,
-        format!(
-            "[Diff: +{} added/updated lines, -{} removed lines]",
-            out.len(),
-            removed_count
-        ),
-    );
+
+    let mut out = Vec::with_capacity(1 + added.len() + removed.len() + 1);
+    out.push(format!(
+        "[Diff: +{} added/updated lines, -{} removed lines]",
+        added.len(),
+        removed.len()
+    ));
+    out.extend(removed);
+    out.extend(added);
     if shifted_count > 0 {
         out.push(format!(
-            "[Note: {} unchanged @ref IDs shifted due to UI insertion/removal — run full `snapshot` before clicking older @refs]",
+            "[Note: {} unchanged @ref IDs shifted due to UI insertion/removal — capture a fresh snapshot before clicking older @refs]",
             shifted_count
         ));
     }
     out.join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_raw_node(n: i32, txt: &str, bounds: [i32; 4], clk: bool) -> RawNode {
+        RawNode {
+            n,
+            cls: "android.widget.Button".into(),
+            res: String::new(),
+            uid: String::new(),
+            txt: txt.into(),
+            desc: String::new(),
+            hint: String::new(),
+            state: String::new(),
+            supp: String::new(),
+            ctitle: String::new(),
+            crole: String::new(),
+            url: String::new(),
+            tag: String::new(),
+            virt: false,
+            clk,
+            lclk: false,
+            scr: false,
+            edt: false,
+            foc: false,
+            sel: false,
+            chk_able: false,
+            ena: true,
+            chk: 0,
+            exp: 0,
+            req: false,
+            sens: false,
+            pwd: false,
+            b: bounds,
+            c: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn test_landscape_header_epoch_trunc_and_bounds_clamping() {
+        let snap = RawSnapshot {
+            ok: true,
+            sdk: 35,
+            uid: 2000,
+            display_id: 0,
+            screen_state: "AWAKE_UNLOCKED".into(),
+            screen_w: 2400,
+            screen_h: 1080,
+            rotation: 1,
+            epoch: 42,
+            trunc: true,
+            hydrated_hybrid: 0,
+            agent_latency_us: 3500,
+            raw_node_count: 5,
+            webview_endpoints: Vec::new(),
+            windows: vec![RawWindow {
+                id: 1,
+                layer: 10,
+                win_type: "APP".into(),
+                title: "Main".into(),
+                pkg: "com.example.landscape".into(),
+                active: true,
+                bounds: [100, 50, 2300, 1030],
+                root: Some(RawNode {
+                    b: [0, 0, 2400, 1080],
+                    c: vec![
+                        // Partially off-left and off-window node: raw center would be (-50, 150),
+                        // clamped node ∩ win ∩ screen = [100, 100, 200, 200] -> center (150, 150)!
+                        sample_raw_node(2, "EdgeButton", [-300, 100, 200, 200], true),
+                        // Completely outside window right edge (x >= 2300) -> culled!
+                        sample_raw_node(3, "HiddenRight", [2310, 100, 2390, 200], true),
+                    ],
+                    ..sample_raw_node(1, "", [0, 0, 2400, 1080], false)
+                }),
+            }],
+        };
+
+        let cdp_att = CdpAttachment {
+            socket: "chrome_devtools_remote".into(),
+            pkg: "com.example.landscape".into(),
+            page: CdpPageTarget {
+                id: "PAGE-TARGET-99".into(),
+                title: "Shop".into(),
+                url: "https://example.com".into(),
+                target_type: "page".into(),
+                ws_url: "ws://127.0.0.1/devtools/page/PAGE-TARGET-99".into(),
+            },
+            items: vec![CdpDomItem {
+                tag: "button".into(),
+                role: String::new(),
+                text: "Buy Now".into(),
+                href: String::new(),
+                value: String::new(),
+                placeholder: String::new(),
+                selector: "#buy".into(),
+                rect: [200, 300, 400, 400],
+            }],
+        };
+
+        let out = compile_semantic_dom("DEV1", &snap, &[cdp_att], false);
+        assert_eq!(out.state.snapshot_epoch, 42);
+        assert_eq!(out.state.rotation, 1);
+
+        let header = out.compact_text.lines().next().unwrap();
+        assert!(header.contains("screen=2400x1080"), "header={}", header);
+        assert!(header.contains("rot=90 landscape"), "header={}", header);
+        assert!(header.contains("epoch=42"), "header={}", header);
+        assert!(header.contains("[truncated]"), "header={}", header);
+
+        // EdgeButton clamped center & HiddenRight culled
+        let edge_el = out
+            .state
+            .elements
+            .values()
+            .find(|e| e.label == "EdgeButton")
+            .expect("EdgeButton should be emitted");
+        assert_eq!(edge_el.center, [150, 150]);
+        assert!(
+            !out.state
+                .elements
+                .values()
+                .any(|e| e.label == "HiddenRight"),
+            "node outside window bounds must be culled"
+        );
+
+        // CDP element carries exact target_id
+        let cdp_el = out
+            .state
+            .elements
+            .values()
+            .find(|e| e.window_type == "CDP")
+            .expect("CDP element should be emitted");
+        assert_eq!(cdp_el.target_id.as_deref(), Some("PAGE-TARGET-99"));
+    }
+
+    #[test]
+    fn test_compute_diff_emits_additions_and_removals() {
+        let prev = vec![
+            "@1 [btn:click] \"Keep\" (100,100)".to_string(),
+            "@2 [btn:click] \"OldButton\" (100,200)".to_string(),
+        ];
+        let curr = vec![
+            "@1 [btn:click] \"NewTop\" (100,50)".to_string(),
+            "@2 [btn:click] \"Keep\" (100,100)".to_string(),
+        ];
+
+        let diff = compute_diff(&prev, &curr);
+        assert!(diff.contains("[Diff: +1 added/updated lines, -1 removed lines]"));
+        assert!(diff.contains("- @2 [btn:click] \"OldButton\" (100,200)"));
+        assert!(diff.contains("+ @1 [btn:click] \"NewTop\" (100,50)"));
+        assert!(diff.contains("1 unchanged @ref IDs shifted"));
+
+        assert_eq!(compute_diff(&curr, &curr), "[Diff: No UI semantic changes]");
+    }
 }

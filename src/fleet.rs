@@ -1,7 +1,8 @@
 use crate::adb::{
-    DaemonClient, PrivilegeMode, apply_oem_fleet_tuning, list_online_serials, probe_root_flavor,
-    stop_daemon,
+    DaemonClient, PrivilegeMode, apply_oem_fleet_tuning, check_agent_ok, list_online_serials,
+    probe_root_flavor, stop_daemon,
 };
+use crate::live;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fs;
@@ -23,6 +24,14 @@ pub struct FleetDeviceRow {
     pub note: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FleetStopOutcome {
+    pub serial: String,
+    pub ok: bool,
+    pub stopped_visual_port: Option<u16>,
+    pub error: Option<String>,
+}
+
 pub fn inspect_fleet_parallel(
     mode: PrivilegeMode,
     fix_oem: bool,
@@ -35,14 +44,20 @@ pub fn inspect_fleet_parallel(
     let rows: Vec<FleetDeviceRow> = thread::scope(|s| {
         let handles: Vec<_> = serials
             .iter()
-            .map(|serial| s.spawn(move || inspect_single_device(serial, mode, fix_oem)))
+            .map(|serial| {
+                let serial_copy = serial.clone();
+                (
+                    serial_copy,
+                    s.spawn(move || inspect_single_device(serial, mode, fix_oem)),
+                )
+            })
             .collect();
 
         handles
             .into_iter()
-            .map(|h| {
+            .map(|(serial_copy, h)| {
                 h.join().unwrap_or_else(|_| FleetDeviceRow {
-                    serial: "unknown".into(),
+                    serial: serial_copy,
                     ok: false,
                     model: "-".into(),
                     android_sdk: "-".into(),
@@ -51,7 +66,7 @@ pub fn inspect_fleet_parallel(
                     screen: "-".into(),
                     warm_rtt_ms: 0.0,
                     webview_sockets: 0,
-                    note: "Thread panicked".into(),
+                    note: "Inspection worker panicked".into(),
                 })
             })
             .collect()
@@ -64,30 +79,58 @@ fn inspect_single_device(serial: &str, mode: PrivilegeMode, fix_oem: bool) -> Fl
     let flavor = probe_root_flavor(serial);
     let mut notes = Vec::new();
 
-    if fix_oem
-        && flavor.is_root()
-        && let Ok(applied) = apply_oem_fleet_tuning(serial, flavor)
-    {
-        notes.push(format!("tuned({})", applied.len()));
+    if fix_oem {
+        if flavor.is_root() {
+            match apply_oem_fleet_tuning(serial, flavor) {
+                Ok(applied) => notes.push(format!("tuned({})", applied.len())),
+                Err(e) => notes.push(format!("fix-oem failed: {}", e)),
+            }
+        } else {
+            notes.push("fix-oem skipped (unrooted)".into());
+        }
     }
 
     match DaemonClient::connect_or_spawn(Some(serial), mode) {
         Ok(mut client) => {
-            let info_raw = client.request("info").unwrap_or_default();
-            let wv_raw = client.request("webviews").unwrap_or_default();
+            let info_raw = match client.request("info") {
+                Ok(raw) => raw,
+                Err(e) => {
+                    return failed_row(
+                        serial,
+                        client.flavor.label(),
+                        format!("info request failed: {}", e),
+                    );
+                }
+            };
+            let v = match check_agent_ok(&info_raw) {
+                Ok(val) => val,
+                Err(e) => {
+                    return failed_row(serial, client.flavor.label(), format!("info error: {}", e));
+                }
+            };
 
-            // Measure warm ping RTT after initial spawn
+            // Measure warm ping RTT and verify the daemon responds cleanly
             let t_warm = Instant::now();
-            let _ = client.ping();
+            if let Err(e) = client.ping() {
+                return failed_row(
+                    serial,
+                    client.flavor.label(),
+                    format!("warm ping failed: {}", e),
+                );
+            }
             let warm_rtt_ms = t_warm.elapsed().as_secs_f64() * 1000.0;
 
-            let v: Value = serde_json::from_str(&info_raw).unwrap_or_default();
-            let wv_v: Value = serde_json::from_str(&wv_raw).unwrap_or_default();
-            let wv_count = wv_v
-                .get("endpoints")
-                .and_then(|a| a.as_array())
-                .map(|a| a.len())
-                .unwrap_or(0);
+            let wv_count = match client.request("webviews").and_then(|r| check_agent_ok(&r)) {
+                Ok(wv_v) => wv_v
+                    .get("endpoints")
+                    .and_then(|a| a.as_array())
+                    .map(|a| a.len())
+                    .unwrap_or(0),
+                Err(e) => {
+                    notes.push(format!("webviews_err={}", e));
+                    0
+                }
+            };
 
             let brand = v.get("brand").and_then(|x| x.as_str()).unwrap_or("");
             let model = v.get("model").and_then(|x| x.as_str()).unwrap_or("-");
@@ -105,14 +148,24 @@ fn inspect_single_device(serial: &str, mode: PrivilegeMode, fix_oem: bool) -> Fl
                 notes.push(format!("cdp_sockets={}", wv_count));
             }
 
+            let full_model = format!("{} {}", brand, model).trim().to_string();
+
             FleetDeviceRow {
                 serial: serial.to_string(),
                 ok: true,
-                model: format!("{} {}", brand, model).trim().to_string(),
+                model: if full_model.is_empty() {
+                    "-".into()
+                } else {
+                    full_model
+                },
                 android_sdk: format!("Android {} (API {})", release, sdk),
                 rom: rom.to_string(),
                 privilege: client.flavor.label().to_string(),
-                screen: format!("{}x{}", sw, sh),
+                screen: if sw > 0 && sh > 0 {
+                    format!("{}x{}", sw, sh)
+                } else {
+                    "-".into()
+                },
                 warm_rtt_ms,
                 webview_sockets: wv_count,
                 note: if notes.is_empty() {
@@ -122,31 +175,105 @@ fn inspect_single_device(serial: &str, mode: PrivilegeMode, fix_oem: bool) -> Fl
                 },
             }
         }
-        Err(e) => FleetDeviceRow {
-            serial: serial.to_string(),
-            ok: false,
-            model: "-".into(),
-            android_sdk: "-".into(),
-            rom: "-".into(),
-            privilege: flavor.label().to_string(),
-            screen: "-".into(),
-            warm_rtt_ms: 0.0,
-            webview_sockets: 0,
-            note: e,
-        },
+        Err(e) => failed_row(serial, flavor.label(), e),
     }
 }
 
-pub fn stop_all_fleet() -> Result<Vec<String>, String> {
+fn failed_row(serial: &str, privilege: &str, error: String) -> FleetDeviceRow {
+    FleetDeviceRow {
+        serial: serial.to_string(),
+        ok: false,
+        model: "-".into(),
+        android_sdk: "-".into(),
+        rom: "-".into(),
+        privilege: privilege.to_string(),
+        screen: "-".into(),
+        warm_rtt_ms: 0.0,
+        webview_sockets: 0,
+        note: format!("ERROR: {}", error),
+    }
+}
+
+pub fn stop_all_fleet_detailed() -> Result<Vec<FleetStopOutcome>, String> {
     let serials = list_online_serials()?;
-    thread::scope(|s| {
-        for serial in &serials {
-            s.spawn(move || {
-                let _ = stop_daemon(Some(serial));
-            });
-        }
+    if serials.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let outcomes: Vec<FleetStopOutcome> = thread::scope(|s| {
+        let handles: Vec<_> = serials
+            .iter()
+            .map(|serial| {
+                let serial_copy = serial.clone();
+                (
+                    serial_copy,
+                    s.spawn(move || {
+                        let mut errs = Vec::new();
+                        let stopped_visual_port =
+                            match live::stop_background_visual_deck(Some(serial)) {
+                                Ok(p) => p,
+                                Err(e) => {
+                                    errs.push(format!("visual deck: {}", e));
+                                    None
+                                }
+                            };
+                        if let Err(e) = stop_daemon(Some(serial)) {
+                            errs.push(format!("daemon: {}", e));
+                        }
+                        FleetStopOutcome {
+                            serial: serial.clone(),
+                            ok: errs.is_empty(),
+                            stopped_visual_port,
+                            error: if errs.is_empty() {
+                                None
+                            } else {
+                                Some(errs.join("; "))
+                            },
+                        }
+                    }),
+                )
+            })
+            .collect();
+
+        handles
+            .into_iter()
+            .map(|(serial_copy, h)| {
+                h.join().unwrap_or_else(|_| FleetStopOutcome {
+                    serial: serial_copy,
+                    ok: false,
+                    stopped_visual_port: None,
+                    error: Some("Stop worker panicked".into()),
+                })
+            })
+            .collect()
     });
-    Ok(serials)
+
+    Ok(outcomes)
+}
+
+#[allow(dead_code)]
+pub fn stop_all_fleet() -> Result<Vec<String>, String> {
+    let outcomes = stop_all_fleet_detailed()?;
+    let failures: Vec<String> = outcomes
+        .iter()
+        .filter(|o| !o.ok)
+        .map(|o| {
+            format!(
+                "{}: {}",
+                o.serial,
+                o.error.as_deref().unwrap_or("unknown error")
+            )
+        })
+        .collect();
+    if !failures.is_empty() {
+        return Err(format!(
+            "Failed stopping {} of {} device(s): {}",
+            failures.len(),
+            outcomes.len(),
+            failures.join(" | ")
+        ));
+    }
+    Ok(outcomes.into_iter().map(|o| o.serial).collect())
 }
 
 pub fn generate_compat_matrix_markdown(matrix_dir: &Path) -> Result<String, String> {

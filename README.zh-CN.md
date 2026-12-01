@@ -2,7 +2,7 @@
 
 # DroidDOM
 
-面向 Android 真机的毫秒级语义 `@ref` DOM 桥接器、逐像素透明 60fps H.264 桌面悬浮窗与 MCP 服务端。
+面向 Android 真机的毫秒级语义 `@ref` DOM 桥接器、GPU 加速逐像素透明 60fps H.264 桌面悬浮窗与 MCP 服务端。
 
 [![Release](https://img.shields.io/badge/release-v0.3.0-00f0ff?style=flat-square&labelColor=0b0f19)](https://github.com/hexwander/droid-dom/releases)
 [![Android](https://img.shields.io/badge/Android-10%20--%2017%2B%20(API%2029--37)-34d399?style=flat-square&labelColor=0b0f19)](compat-matrix/COMPAT_MATRIX.md)
@@ -28,7 +28,7 @@
 2. **混合渲染视图缺失**：默认 XML 无法完整提取 Jetpack Compose、Flutter（`SemanticsOwner`）的虚拟语义节点，也拿不到 `WebView` 内部的超链接目标地址。
 3. **终端盲操缺乏可控性**：让模型在后台盲操已登录个人账号的真机时缺乏实时画面反馈，遇到二次验证（2FA）、验证码或支付确认页面时无法立即中断并交由人工处理。
 
-`droiddom` 将宿主端语义编译器、MCP 服务端、常用 ADB 工具集与原生桌面悬浮窗打包为单个 `~1.5 MB` 的 Rust 可执行文件，手机端仅通过 `app_process` 运行一个 `22 KB` 的内存常驻微内核（无需安装 APK，不修改 `ro.debuggable`）。
+`droiddom` 将宿主端语义编译器、MCP 服务端、常用 ADB 工具集与原生桌面悬浮窗打包为单个 `~1.5 MB` 的 Rust 可执行文件，手机端仅通过 `app_process` 运行一个 `22 KB` 的内存常驻微内核（通过随机 Token 鉴权的本地回环 TCP 通信，无需安装 APK，不修改 `ro.debuggable`）。
 
 <div align="center">
   <img src="docs/assets/droiddom_benchmark.svg" alt="快照延迟与上下文开销对比" width="100%" />
@@ -38,21 +38,27 @@
 | :--- | :--- | :--- | :--- |
 | **热连接快照延迟** | `1,850 - 3,200 ms` | 仅视频画面 | **`10.1 - 14.2 ms`**（快 `20x - 188x`） |
 | **单步上下文体积** | `3,500 - 9,600 tokens` | 不适用 | **`~180 tokens`**（`--diff` 约 `~45`） |
-| **桌面端呈现形态** | 纯终端文本日志 | 普通矩形窗口 | **无边框逐像素透明手机悬浮窗** |
-| **运行模式** | 单一循环 | 仅图形界面 | **`headless` 无头模式 (`0%` GPU) 与 `visual` 60fps 悬浮模式** |
-| **人工接管控制** | 强杀进程或拔线 | 纯手动点击 | **`Take over` 一键接管与 `handoff` 安全闸门** |
+| **桌面端呈现形态** | 纯终端文本日志 | 普通矩形窗口 | **无边框 GPU 加速透明悬浮窗（自动横竖屏自适应）** |
+| **空载功耗与生命周期** | 轮询常驻 | 持续编码流 | **静态画面 0fps 编码、按需动效、MCP 退出自动回收窗口** |
+| **人工接管控制** | 强杀进程或拔线 | 纯手动点击 | **统一 `Take over` 与 `handoff --wait` 故障安全闸门** |
 | **支持 UI 框架** | 像素 OCR 识别 | 仅像素流 | **Native、Compose、Flutter、Chromium/WebView (`AXTree` + `CDP`)** |
 
 ---
 
 ## 透明桌面悬浮窗（`visual` 模式）
 
-执行 `droiddom live` 或 `droiddom mode visual` 会基于 `tao + wry` 启动无边框、逐像素 Alpha 透明的原生桌面窗口，并通过硬件 `MediaCodec` 推送 60fps H.264 画面（`WebCodecs` 解码）。桌面上没有浏览器外壳或矩形背景底板，仅保留手机机身、侧边快捷栏与底部状态胶囊。
+执行 `droiddom live` 或 `droiddom mode visual` 会基于 `tao + wry` 启动无边框、逐像素 Alpha 透明的原生桌面窗口，并通过硬件 `MediaCodec`（Android 14–17+ 使用 `DisplayManager`，Android 10–13 自动回退 `SurfaceControl`）推送 60fps H.264 画面，由桌面端 GPU 加速的 `WebCodecs`（`prefer-hardware`）与 GPU Canvas 直接渲染。
 
-| 指针轨迹与点云扫描 | `X-Ray @ref` 线框与操作回放 | 人工接管状态 (`handoff`) |
+核心体验升级：
+- **GPU 加速与零空载功耗**：画面静止时设备端 H.264 编码自动降至 `0 fps`，桌面端动画严格按需触发并在窗口最小化/隐藏时完全挂起；由 MCP 会话拉起的悬浮窗在 MCP 断开时自动清理，不会常驻后台耗电。
+- **自动横竖屏切换与显示器自适应**：实时监听 `0°/90°/180°/270°` 屏幕旋转，无缝重建编码/解码流，并根据当前显示器工作区动态缩放并限位窗口（在 1080p@125% 或 1366×768 笔记本屏幕上也能完整显示底部接管/恢复按钮）。
+- **完整桌面键鼠交互与统一人工接管**：支持左键点击、长按（`>450ms`）、实时拖拽、滚轮滚动、缩放预设（`75%/100%/125%`），以及人工接管模式下的桌面键盘/中文输入法（IME）输入与 `Ctrl+V` 粘贴。任何人工操作都会统一切换至接管状态并暂停 Agent，点击 **Resume** 后恢复。
+- **多设备端口隔离与本地鉴权**：每台设备默认绑定独立临时端口（`--port 0`），开启随机 Token + `Host`/`Origin` 校验，X-Ray 线框采用只读快照（`snapshot_readonly`）绝不污染 Agent 的 `@ref` 缓存。
+
+| 指针轨迹与按需动效 | `X-Ray @ref` 线框与操作回放 | 人工接管状态 (`handoff`) |
 | :---: | :---: | :---: |
-| <img src="docs/assets/droiddom_live_agent_aura.png" width="280" alt="指针轨迹与边缘点云" /> | <img src="docs/assets/droiddom_live_xray_hud.png" width="380" alt="X-Ray 线框与操作历史" /> | <img src="docs/assets/droiddom_live_handoff.png" width="280" alt="人工接管状态" /> |
-| 基于实时画面边缘的 3D 点云扫描、弧形指针轨迹与目标框锁定 | 按 `Tab` 切换 `@ref` 交互热区线框；按 `I` 展开单步耗时历史轴 | 调用 `droiddom handoff` 切换为琥珀色并阻断模型输入，点 **Resume** 恢复 |
+| <img src="docs/assets/droiddom_live_agent_aura.png" width="280" alt="指针轨迹与动效" /> | <img src="docs/assets/droiddom_live_xray_hud.png" width="380" alt="X-Ray 线框与操作历史" /> | <img src="docs/assets/droiddom_live_handoff.png" width="280" alt="人工接管状态" /> |
+| 仅在 Agent 执行动作时触发 GPU 光晕、指针轨迹与目标框高亮 | 按 `Ctrl+Shift+X` 切换只读 `@ref` 线框；按 `Ctrl+Shift+I` 展开单步耗时历史轴 | 调用 `droiddom handoff` 切换为琥珀色并阻断所有敏感/写操作，点 **Resume** 恢复 |
 
 ---
 
@@ -90,13 +96,13 @@ droiddom doctor
 `droiddom` 同时支持零常驻上下文开销的 **CLI + `SKILL.md`** 调用模式，以及内建的 **stdio `MCP` 服务端**（自动兼容 `2025-03-26` 换行帧与 `Content-Length` 帧）。
 
 ```bash
-# 查看本机已检测到的客户端接入状态
+# 查看本机已检测到的客户端接入状态（分别校验 SKILL.md 与 MCP 配置）
 droiddom connect status
 
-# 将已检测到的客户端统一配置为可视化模式（修改前自动备份为 *.droiddom.bak）
+# 将已检测到的客户端统一配置为可视化模式（首次修改前保留原始备份 *.droiddom.bak）
 droiddom --visual connect all
 
-# 或按需配置单个客户端（去掉 --visual 即为无头模式）：
+# 或按需配置单个客户端（去掉 --visual 即显式写入 --headless 无头模式）：
 droiddom --visual connect claude-code
 droiddom --visual connect codex
 droiddom --visual connect cursor
@@ -129,13 +135,51 @@ args = ["mcp", "--visual"]
   }
 }
 ```
+*（纯无头模式请使用 `["mcp", "--headless"]`。）*
 
 </details>
 
-### 内置 18 个 MCP 工具
+### 内置 20 个 MCP 工具
 
-- **界面感知与交互**：`android_list_devices`、`android_set_mode`、`android_open`、`android_snapshot`、`android_click`、`android_type`、`android_scroll`、`android_tap`、`android_swipe`、`android_key`、`android_handoff`、`android_webview_eval`
-- **设备与常用 ADB 能力**：`android_screenshot` *(内存抓图并直接返回多模态图像内容)*、`android_clipboard` *(UTF-8 剪贴板读写)*、`android_app` *(安装包列表、当前前台、版本信息、强行停止、清缓存、安装/卸载)*、`android_file` *(文件推拉并自动刷新系统媒体库)*、`android_wifi_adb` *(无线调试切换与配对)*、`android_system` *(通知栏控制、Logcat 崩溃日志、系统属性、限时 Shell)*
+- **界面感知、交互与人工接管**：`android_list_devices`、`android_set_mode`、`android_control_status`、`android_open`、`android_snapshot`、`android_click`、`android_type` *(支持 `clear` 清空与 `submit` 回车提交)*、`android_scroll` *(支持 `down`/`up`/`left`/`right`/`forward`/`backward`)*、`android_tap` *(物理像素坐标)*、`android_swipe` *(物理像素坐标)*、`android_key` *(支持整数键码或 `enter`/`back`/`home` 等键名)*、`android_wake`、`android_handoff` *(支持 `wait: true` 与 `timeout_s` 阻塞等待恢复)*、`android_webview_eval`
+- **设备与常用 ADB 能力**：`android_screenshot` *(内存抓图，返回多模态图像及 `physical`/`image`/`scale`/`rotation` 坐标元数据)*、`android_clipboard` *(常驻守护进程 UTF-8 剪贴板读写)*、`android_app` *(安装包列表、当前前台、版本信息、强行停止、清除应用全部数据（含登录态与本地数据）、安装/卸载)*、`android_file` *(文件推拉并自动刷新系统媒体库)*、`android_wifi_adb` *(无线调试切换、配对与连接)*、`android_system` *(通知栏控制、Logcat 崩溃日志、系统属性、限时 Shell)*
+
+**快照语法与坐标约定**：
+- 快照节点格式为 `@id [role:flags] "label" -> url #res (cx,cy)`，并与单调递增的 `snapshot_epoch` 绑定；若界面已变化将返回 `STALE_REF` 提示重新抓取快照，避免误点错误元素。
+- `android_tap` 与 `android_swipe` 始终接收**物理屏幕像素坐标**；依据 `android_screenshot` 图像点击时，请将图像坐标除以返回的 `scale` 缩放比例。
+- Android 11+ 无线调试的**配对端口**与**连接端口**不同：先用配对弹窗中的 `ip:port` + 6 位配对码执行 `wifi pair`，再用无线调试主界面的 `ip:port` 执行 `wifi connect`。
+
+---
+
+## 运行模式与 CLI 示例
+
+```bash
+# 无头模式（0% 视频编码与 GPU 开销）
+droiddom mode headless
+droiddom open calculator
+droiddom snapshot --wake
+droiddom click 24 --label "数字 1"
+
+# 可视化悬浮模式（为每台设备启动独立端口的 60fps 透明桌面悬浮窗）
+droiddom mode visual
+droiddom open display
+droiddom snapshot
+droiddom click 10 --label "开启深色模式"
+droiddom handoff "请在手机上完成二次验证，完成后点击 Resume" --wait --timeout 300
+droiddom resume
+
+# 常用 ADB 设备能力
+droiddom app list
+droiddom app current
+droiddom clipboard set "Verification code: 482910"
+droiddom clipboard get
+droiddom file push ./photo.jpg
+droiddom wifi enable
+# Android 11+ 无线调试的配对端口与连接端口不同：
+# droiddom wifi pair <pairing_ip:port> <6-digit-code> && droiddom wifi connect <device_ip:port>
+droiddom fleet list --json
+droiddom sys logcat --crash -n 60
+```
 
 ---
 
@@ -149,7 +193,7 @@ args = ["mcp", "--visual"]
 `droiddom` 对此做了三层处理：
 1. **`open` 自动优选浏览器**：执行 `droiddom open <http/https URL>`（或 `android_open`）时，会自动检索并优先使用已安装的 Chromium 或系统 WebView 浏览器打开链接，避免被系统默认 Intent 劫持到裁剪过无障碍接口的定制浏览器中。
 2. **缺失正文自动提示**：如果用户手动打开了上述定制内核浏览器且页面内没有任何 `[virt]` / `[cdp]` 网页节点，`snapshot` 会自动附加一行 `[Hint]` 说明原因。
-3. **内存级截图兜底**：对于本身不存在语义树节点的场景（OpenGL/Vulkan 游戏、HTML5 `<canvas>`、地图、图形验证码或封闭内核页面），直接调用 `droiddom screenshot`（或 MCP `android_screenshot`）通过 `UiAutomation.takeScreenshot()` 在内存中抓取当前画面供多模态模型读取。
+3. **内存级截图兜底**：对于本身不存在语义树节点的场景（OpenGL/Vulkan 游戏、HTML5 `<canvas>`、地图、图形验证码或封闭内核页面），直接调用 `droiddom screenshot`（或 MCP `android_screenshot`）通过 `UiAutomation.takeScreenshot()` 在内存中抓取当前画面并返回精确的物理/图像分辨率与缩放元数据供多模态模型读取。
 
 ---
 
@@ -173,7 +217,7 @@ args = ["mcp", "--visual"]
 | **OnePlus 15 (`PLQ110`)** | Android 17 (`API 37`) | ColorOS / OxygenOS 17 | `KernelSU` | 快照 `10.14 ms`，热连接回环 Ping `0.78 ms` |
 | **Xiaomi 14 Pro (`23116PN5BC`)** | Android 16 (`API 36`) | HyperOS 3.0 | `adb-root` | Flutter (`SemanticsOwner`) `12.46 ms` 及混合 WebView 提取 |
 | **OnePlus Ace 5 Ultra (`PLC110`)** | Android 16 (`API 36`) | ColorOS 16.0 | `adb-root` | 首帧 WebView 唤醒与输入法软键盘遮挡剔除 |
-| **OnePlus Ace Pro (`PGP110`)** | Android 15 (`API 35`) | ColorOS 15.0 | `KernelSU` | 90fps H.264 桌面透明悬浮窗与 18 工具 MCP 验证 |
+| **OnePlus Ace Pro (`PGP110`)** | Android 15 (`API 35`) | ColorOS 15.0 | `KernelSU` | 90fps H.264 桌面透明悬浮窗与 20 工具 MCP 验证 |
 
 ## 许可证
 

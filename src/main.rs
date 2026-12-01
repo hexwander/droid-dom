@@ -10,8 +10,8 @@ mod overlay_win;
 mod skill_doc;
 
 use adb::{
-    DaemonClient, PrivilegeMode, apply_oem_fleet_tuning, probe_root_flavor, resolve_serial,
-    state_cache_path, stop_daemon,
+    DaemonClient, PrivilegeMode, apply_oem_fleet_tuning, atomic_write_file, probe_root_flavor,
+    resolve_serial, state_cache_path_for_scope, stop_daemon, validate_serial,
 };
 use clap::{Parser, Subcommand};
 use compiler::{
@@ -21,7 +21,6 @@ use live::UiMode;
 use serde_json::{Value, json};
 use std::fs;
 use std::path::PathBuf;
-use std::process::Command;
 use std::time::Instant;
 
 #[derive(Parser)]
@@ -31,7 +30,7 @@ use std::time::Instant;
     about = "Sub-10ms Android semantic DOM bridge, transparent 60fps H.264 desktop overlay, and MCP server (API 29-37)"
 )]
 struct Cli {
-    /// Target ADB device serial (auto-selects first online device if omitted)
+    /// Target ADB device serial (required when multiple online devices are attached; or set DROIDDOM_SERIAL)
     #[arg(short, long, global = true)]
     serial: Option<String>,
 
@@ -48,7 +47,7 @@ struct Cli {
     visual: bool,
 
     /// Shorthand for `--mode headless`: strict zero-UI mode for pure sub-10ms execution
-    #[arg(long, global = true)]
+    #[arg(long, global = true, conflicts_with = "visual")]
     headless: bool,
 
     #[command(subcommand)]
@@ -65,8 +64,8 @@ enum Commands {
 
     /// Run 60fps H.264 transparent desktop overlay in foreground
     Live {
-        /// Local HTTP/WebSocket port for the overlay server
-        #[arg(long, default_value_t = live::DEFAULT_LIVE_UI_PORT)]
+        /// Local HTTP/WebSocket port for the overlay server (0 = isolated per-device ephemeral port)
+        #[arg(long, default_value_t = 0)]
         port: u16,
 
         /// Do not auto-open the standalone overlay window
@@ -76,6 +75,10 @@ enum Commands {
         /// Do not auto-wake sleeping display on startup
         #[arg(long)]
         no_wake: bool,
+
+        /// Optional parent process ID; overlay shuts down cleanly when parent exits
+        #[arg(long, hide = true)]
+        parent_pid: Option<u32>,
     },
 
     /// Print the embedded SKILL.md guide for coding agents
@@ -83,7 +86,7 @@ enum Commands {
 
     /// Configure DroidDOM (SKILL.md + MCP) for installed coding agents
     Connect {
-        /// Target agent (`status`, `snippet`, `claude-code`, `codex`, `cursor`, `windsurf`, `claude-desktop`, `all`)
+        /// Target agent (`status`, `snippet`, `claude-code`, `codex`, `kimi-code`, `grok`, `opencode`, `cc-switch`, `cursor`, `windsurf`, `claude-desktop`, `antigravity`, `openclaw`, `all`)
         #[arg(default_value = "status")]
         target: String,
 
@@ -92,9 +95,9 @@ enum Commands {
         dry_run: bool,
     },
 
-    /// Launch an Android package, URL, Settings alias (`settings`, `wifi`, `display`, `about`), or app keyword
+    /// Launch an Android package, component, URL, Settings alias (`settings`, `wifi`, `display`, `about`), or app keyword
     Open {
-        /// URL (`https://...`), Settings alias, package name (`com.android.chrome`), or app keyword
+        /// URL (`https://...`), Settings alias, package name (`com.android.chrome`), component, or app keyword
         target: String,
 
         /// Pointer intent label shown in visual mode
@@ -104,13 +107,21 @@ enum Commands {
 
     /// Pause agent execution and hand control to the human operator
     Handoff {
-        /// Message displayed in the bottom control bar (e.g. CAPTCHA / 2FA / Payment)
+        /// Message displayed to the human operator (e.g. CAPTCHA / 2FA / Payment)
         #[arg(default_value = "Manual verification needed - click Resume when done")]
         reason: String,
 
         /// Optional overlay port override
         #[arg(long)]
         port: Option<u16>,
+
+        /// Block until the human operator resumes agent control
+        #[arg(long)]
+        wait: bool,
+
+        /// Maximum wait time in seconds when `--wait` is set (clamped to 5..=1800)
+        #[arg(long, default_value_t = 300)]
+        timeout: u64,
     },
 
     /// Resume agent execution after human takeover or handoff
@@ -124,7 +135,7 @@ enum Commands {
         port: Option<u16>,
     },
 
-    /// Inspect Android 16/17 framework capabilities, ROM security flags, multi-display IDs, and optionally apply fleet tuning
+    /// Inspect Android 10-17 framework capabilities, ROM security flags, multi-display IDs, and optionally apply fleet tuning
     Doctor {
         /// Apply non-destructive OEM & Android 12-17 PhantomProcessKiller tuning (requires Root)
         #[arg(long)]
@@ -153,7 +164,7 @@ enum Commands {
         #[arg(long)]
         include_ime: bool,
 
-        /// Output raw JSON from on-device agent
+        /// Output raw JSON from on-device agent (still refreshes the CLI @ref cache)
         #[arg(long)]
         raw_json: bool,
     },
@@ -164,7 +175,7 @@ enum Commands {
         action: WebviewCmd,
     },
 
-    /// Parallel multi-device Android 14-17 fleet orchestration & compatibility matrix tools
+    /// Parallel multi-device Android fleet orchestration & compatibility matrix tools
     Fleet {
         #[command(subcommand)]
         action: FleetCmd,
@@ -178,31 +189,37 @@ enum Commands {
         target: String,
         #[arg(long)]
         long: bool,
-        /// Intent badge shown next to the AI comet pointer in Visual mode
+        /// Intent badge shown next to the AI pointer in Visual mode
         #[arg(long)]
         label: Option<String>,
     },
 
-    /// Inject instant UTF-8 text into any @ref input (Native, Compose, Flutter, or React/Vue WebView)
+    /// Inject instant UTF-8 text (preserving newlines) into any @ref input
     Type {
         target: String,
         text: String,
-        /// Intent badge shown next to the AI comet pointer in Visual mode
+        /// Clear existing text before inserting
+        #[arg(long)]
+        clear: bool,
+        /// Send Enter key after inserting text
+        #[arg(long)]
+        submit: bool,
+        /// Intent badge shown next to the AI pointer in Visual mode
         #[arg(long)]
         label: Option<String>,
     },
 
-    /// Scroll a scrollable @ref container (`forward` or `backward`)
+    /// Scroll a scrollable @ref container (`down`, `up`, `left`, `right`, `forward`, or `backward`)
     Scroll {
         target: String,
-        #[arg(default_value = "forward")]
+        #[arg(default_value = "down")]
         direction: String,
-        /// Intent badge shown next to the AI comet pointer in Visual mode
+        /// Intent badge shown next to the AI pointer in Visual mode
         #[arg(long)]
         label: Option<String>,
     },
 
-    /// Tap screen coordinates directly
+    /// Tap raw physical screen pixel coordinates directly
     Tap {
         x: f32,
         y: f32,
@@ -210,7 +227,7 @@ enum Commands {
         label: Option<String>,
     },
 
-    /// Perform smooth ease-out swipe gesture
+    /// Perform smooth swipe gesture in raw physical pixel coordinates (duration clamped 30..=5000ms)
     Swipe {
         x1: f32,
         y1: f32,
@@ -222,9 +239,9 @@ enum Commands {
         label: Option<String>,
     },
 
-    /// Send Android KeyEvent keycode (4=BACK, 3=HOME, 66=ENTER, 187=RECENTS)
+    /// Send Android KeyEvent integer or named key (`enter`, `back`, `home`, `recents`, `del`, `esc`, `tab`, `space`, `up`, `down`, `left`, `right`)
     Key {
-        keycode: i32,
+        keycode: String,
         #[arg(long)]
         label: Option<String>,
     },
@@ -233,12 +250,16 @@ enum Commands {
     Bench {
         #[arg(short, long, default_value_t = 5)]
         iterations: usize,
+
+        /// Allow stopping the resident daemon even if a Live Deck or handoff session is active
+        #[arg(long)]
+        force: bool,
     },
 
     /// Stop the resident on-device daemon, close any background Visual Mirror, and clean up ADB forwards
     Stop,
 
-    /// Capture instant in-memory SurfaceFlinger screenshot (~40ms, for Canvas games, CAPTCHAs, maps, QR codes, or non-DOM views)
+    /// Capture instant in-memory SurfaceFlinger screenshot (~40ms, reports physical/image/scale/rotation metadata)
     Screenshot {
         /// Optional output path (.jpg or .png); defaults to temp file
         output: Option<PathBuf>,
@@ -284,7 +305,11 @@ enum Commands {
     },
 
     /// Start Model Context Protocol (MCP) JSON-RPC 2.0 server over stdio (supports `--headless` or `--visual`)
-    Mcp,
+    Mcp {
+        /// Optional fixed overlay port override (default: 0 = isolated per-device ephemeral port)
+        #[arg(long)]
+        port: Option<u16>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -312,9 +337,9 @@ enum AppCmd {
     Info { pkg: String },
     /// Force-stop a running or frozen application (`am force-stop`)
     Stop { pkg: String },
-    /// Clear application data and cache (`pm clear`)
+    /// Wipe ALL application data, logins, and local storage (`pm clear`)
     Clear { pkg: String },
-    /// Install an APK (`adb install -r -g` with auto-granted runtime permissions)
+    /// Install an APK (`adb install -r -g`)
     Install { apk_path: String },
     /// Uninstall a package
     Uninstall {
@@ -352,9 +377,9 @@ enum WifiCmd {
         #[arg(long, default_value_t = 5555)]
         port: u16,
     },
-    /// Pair Android 11+ Wireless Debugging (`ip:port` + 6-digit pairing code)
+    /// Pair Android 11+ Wireless Debugging (use the PAIRING `ip:port` + 6-digit code shown in "Pair device with pairing code", then run `wifi connect` with the main Wireless Debugging `ip:port`)
     Pair { host_port: String, code: String },
-    /// Connect to wireless ADB endpoint (`ip:port`)
+    /// Connect to wireless ADB endpoint (use the main Wireless Debugging `ip:port`, which differs from the pairing port)
     Connect { host_port: String },
     /// Disconnect wireless ADB endpoint
     Disconnect { host_port: Option<String> },
@@ -392,17 +417,18 @@ enum ModeCmd {
     /// Pure Headless Agent Mode: stops any background Visual Mirror (0% video/GPU cost) while keeping <15ms DOM daemon hot
     Headless,
 
-    /// Visual Agent Mode: spawns detached 60fps Neural Live Mirror so every subsequent CLI/MCP call animates live
+    /// Visual Agent Mode: spawns detached 60fps desktop mirror so every subsequent CLI/MCP call animates live
     Visual {
-        #[arg(long, default_value_t = live::DEFAULT_LIVE_UI_PORT)]
+        /// Local HTTP/WebSocket port (0 = isolated per-device ephemeral port)
+        #[arg(long, default_value_t = 0)]
         port: u16,
 
-        /// Start the background visual server without popping open a browser window
+        /// Start the background visual server without popping open a window
         #[arg(long)]
         no_open: bool,
     },
 
-    /// Show current session mode (`HEADLESS` vs `VISUAL`) and connected device status
+    /// Show current session mode (`HEADLESS` vs `VISUAL`), control gate state, and warm ping RTT
     Status,
 }
 
@@ -427,6 +453,9 @@ enum FleetCmd {
     List {
         #[arg(long)]
         fix_oem: bool,
+        /// Emit machine-readable JSON array of device statuses
+        #[arg(long)]
+        json: bool,
     },
     StopAll,
     CompatReport {
@@ -435,13 +464,26 @@ enum FleetCmd {
     },
 }
 
-fn resolve_ui_mode(cli: &Cli) -> UiMode {
+fn resolve_ui_mode(cli: &Cli) -> Result<UiMode, String> {
+    if cli.visual && cli.headless {
+        return Err("Contradictory flags: cannot combine `--visual` and `--headless`.".into());
+    }
+    if cli.visual && cli.mode == UiMode::Headless {
+        return Err(
+            "Contradictory flags: cannot combine `--visual` with `--mode headless`.".into(),
+        );
+    }
+    if cli.headless && cli.mode == UiMode::Visual {
+        return Err(
+            "Contradictory flags: cannot combine `--headless` with `--mode visual`.".into(),
+        );
+    }
     if cli.visual {
-        UiMode::Visual
+        Ok(UiMode::Visual)
     } else if cli.headless {
-        UiMode::Headless
+        Ok(UiMode::Headless)
     } else {
-        cli.mode
+        Ok(cli.mode)
     }
 }
 
@@ -451,32 +493,26 @@ fn prepare_ui_gate(
     ui_mode: UiMode,
     check_gate: bool,
 ) -> Result<(), String> {
-    match ui_mode {
-        UiMode::Headless => {
-            if check_gate {
-                live::enforce_live_control_gate(serial)?;
-            }
-            Ok(())
-        }
-        UiMode::Visual => {
-            let _ = live::ensure_background_visual_deck(
-                Some(serial),
-                privilege,
-                live::DEFAULT_LIVE_UI_PORT,
-                true,
-            )?;
-            if check_gate {
-                live::enforce_live_control_gate(serial)?;
-            }
-            Ok(())
-        }
-        UiMode::Auto => {
-            if check_gate {
-                live::enforce_live_control_gate(serial)?;
-            }
-            Ok(())
-        }
+    if ui_mode == UiMode::Visual
+        && let Err(err) = live::ensure_background_visual_deck_with_parent(
+            Some(serial),
+            privilege,
+            0,
+            true,
+            None,
+            false,
+        )
+        && !err.to_ascii_lowercase().contains("dismissed")
+    {
+        eprintln!(
+            "[DroidDOM] Visual Deck unavailable for {} ({}); continuing headless.",
+            serial, err
+        );
     }
+    if check_gate {
+        live::enforce_live_control_gate(serial)?;
+    }
+    Ok(())
 }
 
 fn dispatch_telemetry(serial: &str, ui_mode: UiMode, event: Value) {
@@ -500,7 +536,7 @@ fn parse_ref_id(s: &str) -> Result<usize, String> {
 }
 
 fn load_cached_state(serial: &str) -> Result<PersistedSessionState, String> {
-    let p = state_cache_path(serial);
+    let p = state_cache_path_for_scope(serial, "cli");
     let raw = fs::read_to_string(&p)
         .map_err(|_| "No snapshot cached yet. Run `droiddom snapshot` first.".to_string())?;
     serde_json::from_str(&raw).map_err(|e| format!("Corrupt state cache: {}", e))
@@ -515,6 +551,33 @@ fn short_el_desc(prefix: &str, ref_id: usize, raw_label: &str) -> String {
     }
 }
 
+fn check_cdp_response_ok(resp: &str) -> Result<String, String> {
+    if resp.trim_start().starts_with('{')
+        && let Ok(v) = serde_json::from_str::<Value>(resp)
+        && v.get("ok").and_then(|b| b.as_bool()) == Some(false)
+    {
+        let err = v
+            .get("error")
+            .or_else(|| v.get("err"))
+            .and_then(|s| s.as_str())
+            .unwrap_or("CDP action failed");
+        return Err(err.to_string());
+    }
+    Ok(resp.to_string())
+}
+
+fn has_human_delivery_channel(resp_json: &str) -> bool {
+    let Ok(val) = serde_json::from_str::<Value>(resp_json) else {
+        return false;
+    };
+    let Some(arr) = val.get("delivered_via").and_then(|v| v.as_array()) else {
+        return false;
+    };
+    arr.iter()
+        .filter_map(|v| v.as_str())
+        .any(|ch| !ch.trim().is_empty() && !ch.eq_ignore_ascii_case("none"))
+}
+
 fn main() {
     if let Err(err) = run() {
         eprintln!("[DroidDOM Error] {}", err);
@@ -524,7 +587,7 @@ fn main() {
 
 fn run() -> Result<(), String> {
     let cli = Cli::parse();
-    let ui_mode = resolve_ui_mode(&cli);
+    let ui_mode = resolve_ui_mode(&cli)?;
 
     match cli.command {
         Commands::Mode { action } => match action {
@@ -547,14 +610,17 @@ fn run() -> Result<(), String> {
             }
             ModeCmd::Visual { port, no_open } => {
                 let serial = resolve_serial(cli.serial.as_deref())?;
-                let active_port = live::ensure_background_visual_deck(
+                live::clear_user_dismissed_flag(&serial);
+                let active_port = live::ensure_background_visual_deck_with_parent(
                     Some(&serial),
                     cli.privilege,
                     port,
                     !no_open,
+                    None,
+                    true,
                 )?;
                 println!(
-                    "[DroidDOM Mode] Switched {} -> VISUAL (60fps Neural Live Mirror active at http://127.0.0.1:{})",
+                    "[DroidDOM Mode] Switched {} -> VISUAL (60fps Live Mirror active at http://127.0.0.1:{})",
                     serial, active_port
                 );
             }
@@ -564,14 +630,19 @@ fn run() -> Result<(), String> {
                 let t0 = Instant::now();
                 client.ping()?;
                 let ping_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                let ctrl = live::get_live_control_state(&serial);
                 match live::query_visual_deck_url(&serial) {
                     Some(url) => println!(
-                        "[DroidDOM Status] Device={} | Mode=VISUAL | Mirror={} | WarmPing={:.2}ms",
-                        serial, url, ping_ms
+                        "[DroidDOM Status] Device={} | Mode=VISUAL | Mirror={} | Control={} | WarmPing={:.2}ms",
+                        serial, url, ctrl.mode, ping_ms
+                    ),
+                    None if live::is_user_dismissed(&serial) => println!(
+                        "[DroidDOM Status] Device={} | Mode=HEADLESS | Mirror=DISMISSED (run `droiddom mode visual` to reopen) | Control={} | WarmPing={:.2}ms",
+                        serial, ctrl.mode, ping_ms
                     ),
                     None => println!(
-                        "[DroidDOM Status] Device={} | Mode=HEADLESS (Zero-UI) | WarmPing={:.2}ms",
-                        serial, ping_ms
+                        "[DroidDOM Status] Device={} | Mode=HEADLESS (Zero-UI) | Control={} | WarmPing={:.2}ms",
+                        serial, ctrl.mode, ping_ms
                     ),
                 }
             }
@@ -581,13 +652,15 @@ fn run() -> Result<(), String> {
             port,
             no_open,
             no_wake,
+            parent_pid,
         } => {
-            live::run_live_server(
+            live::run_live_server_with_parent(
                 cli.serial.as_deref(),
                 cli.privilege,
                 port,
                 !no_open,
                 !no_wake,
+                parent_pid,
             )?;
         }
 
@@ -604,9 +677,31 @@ fn run() -> Result<(), String> {
                 connect::print_connect_snippets(use_visual);
             } else {
                 let agent = connect::AgentTarget::from_str(&lower)?;
-                let results = connect::connect_agent(agent, use_visual, dry_run)?;
-                for line in results {
-                    println!("[DroidDOM Connect] ✓ {}", line);
+                let outcomes = connect::connect_agent_detailed(agent, use_visual, dry_run)?;
+                let mut failed = Vec::new();
+                for o in &outcomes {
+                    for msg in &o.messages {
+                        println!("{}", connect::format_connect_message_line(o.target, msg));
+                    }
+                    if !o.ok {
+                        let err = o.error.as_deref().unwrap_or("unknown error");
+                        eprintln!("[DroidDOM Connect] ✗ [{}] {}", o.target, err);
+                        failed.push(format!("{}: {}", o.target, err));
+                    }
+                }
+                if outcomes.is_empty() {
+                    println!(
+                        "[DroidDOM Connect] No matching agent directories detected. Supported targets: {}",
+                        connect::SUPPORTED_TARGETS_LIST
+                    );
+                }
+                if !failed.is_empty() {
+                    return Err(format!(
+                        "{} of {} target(s) failed: {}",
+                        failed.len(),
+                        outcomes.len(),
+                        failed.join(" | ")
+                    ));
                 }
             }
         }
@@ -630,40 +725,67 @@ fn run() -> Result<(), String> {
             println!("{}", out);
         }
 
-        Commands::Handoff { reason, port } => {
+        Commands::Handoff {
+            reason,
+            port,
+            wait,
+            timeout,
+        } => {
             let serial = resolve_serial(cli.serial.as_deref())?;
             if ui_mode == UiMode::Visual {
-                let _ = live::ensure_background_visual_deck(
+                let _ = live::ensure_background_visual_deck_with_parent(
                     Some(&serial),
                     cli.privilege,
-                    port.unwrap_or(live::DEFAULT_LIVE_UI_PORT),
+                    port.unwrap_or(0),
                     true,
+                    None,
+                    false,
                 );
             }
             let resp = live::set_live_control_state(Some(&serial), port, "handoff", &reason)?;
+            if !has_human_delivery_channel(&resp) {
+                return Err(format!(
+                    "Handoff gate set on {}, but no human notification channel (Visual Deck overlay or Android notification) could be reached. Open the overlay (`droiddom -s {} mode visual`) or notify the user directly to run `droiddom -s {} resume`. Raw status: {}",
+                    serial, serial, serial, resp
+                ));
+            }
             println!(
-                "[DroidDOM Handoff] Waiting for human operator: {} | {}",
-                reason, resp
+                "[DroidDOM Handoff] Waiting for human operator on {}: {} | {}",
+                serial, reason, resp
             );
+            if wait {
+                let clamped = timeout.clamp(5, 1800);
+                let resumed = live::wait_for_handoff_resume(&serial, clamped)?;
+                println!(
+                    "[DroidDOM Handoff] Resumed on {}: mode={} reason={}",
+                    serial, resumed.mode, resumed.reason
+                );
+            }
         }
 
         Commands::Resume { reason, port } => {
-            let resp = live::set_live_control_state(cli.serial.as_deref(), port, "agent", &reason)?;
-            println!("[DroidDOM Resume] AI Agent control restored: {}", resp);
+            let serial = resolve_serial(cli.serial.as_deref())?;
+            let resp = live::set_live_control_state(Some(&serial), port, "agent", &reason)?;
+            println!(
+                "[DroidDOM Resume] AI Agent control restored on {}: {}",
+                serial, resp
+            );
         }
 
         Commands::Stop => {
-            let _ = live::stop_background_visual_deck(cli.serial.as_deref());
-            let s = stop_daemon(cli.serial.as_deref())?;
+            let serial = resolve_serial(cli.serial.as_deref())?;
+            let _ = live::stop_background_visual_deck(Some(&serial));
+            let s = stop_daemon(Some(&serial))?;
             println!(
                 "[DroidDOM] Stopped resident daemon and visual mirror on {}",
                 s
             );
         }
 
-        Commands::Mcp => {
-            mcp::run_mcp_stdio_server(cli.serial, cli.privilege, ui_mode)?;
-        }
+        Commands::Mcp { port } => match port {
+            Some(p) => mcp::run_mcp_stdio_server_with_port(cli.serial, cli.privilege, ui_mode, p)?,
+            None => mcp::run_mcp_stdio_server(cli.serial, cli.privilege, ui_mode)?,
+        },
 
         Commands::Screenshot {
             output,
@@ -671,158 +793,209 @@ fn run() -> Result<(), String> {
             quality,
             png,
         } => {
+            let serial = resolve_serial(cli.serial.as_deref())?;
+            prepare_ui_gate(&serial, cli.privilege, ui_mode, true)?;
             let shot = adb_ops::capture_screenshot(
-                cli.serial.as_deref(),
+                Some(&serial),
                 cli.privilege,
                 output.as_deref(),
                 max_width,
                 quality,
                 png,
             )?;
+            let phys_w = if shot.phys_w > 0 {
+                shot.phys_w as i64
+            } else {
+                shot.orig_width
+            };
+            let phys_h = if shot.phys_h > 0 {
+                shot.phys_h as i64
+            } else {
+                shot.orig_height
+            };
+            let scale = if phys_w > 0 && shot.width > 0 {
+                shot.width as f64 / phys_w as f64
+            } else {
+                1.0
+            };
             println!(
-                "[DroidDOM Screenshot] Saved {} ({}x{} from {}x{}, {:.1} ms)",
+                "[DroidDOM Screenshot] Saved {} | physical: {}x{}, image: {}x{}, scale: {:.3}, rotation: {}, {:.1} ms",
                 shot.path.display(),
+                phys_w,
+                phys_h,
                 shot.width,
                 shot.height,
-                shot.orig_width,
-                shot.orig_height,
+                scale,
+                shot.rotation,
                 shot.elapsed_ms
             );
         }
 
-        Commands::Clipboard { action } => match action {
-            ClipboardCmd::Get => {
-                println!(
-                    "{}",
-                    adb_ops::clipboard_get(cli.serial.as_deref(), cli.privilege)?
-                );
+        Commands::Clipboard { action } => {
+            let serial = resolve_serial(cli.serial.as_deref())?;
+            prepare_ui_gate(&serial, cli.privilege, ui_mode, true)?;
+            match action {
+                ClipboardCmd::Get => {
+                    println!("{}", adb_ops::clipboard_get(Some(&serial), cli.privilege)?);
+                }
+                ClipboardCmd::Set { text } => {
+                    println!(
+                        "{}",
+                        adb_ops::clipboard_set(Some(&serial), cli.privilege, &text)?
+                    );
+                }
             }
-            ClipboardCmd::Set { text } => {
-                println!(
-                    "{}",
-                    adb_ops::clipboard_set(cli.serial.as_deref(), cli.privilege, &text)?
-                );
-            }
-        },
+        }
 
-        Commands::App { action } => match action {
-            AppCmd::List {
-                filter,
-                all,
-                system,
-            } => {
-                let scope = if all {
-                    "all"
-                } else if system {
-                    "system"
-                } else {
-                    "third-party"
-                };
-                println!(
-                    "{}",
-                    adb_ops::app_list(cli.serial.as_deref(), scope, filter.as_deref())?
-                );
+        Commands::App { action } => {
+            let serial = resolve_serial(cli.serial.as_deref())?;
+            match action {
+                AppCmd::List {
+                    filter,
+                    all,
+                    system,
+                } => {
+                    let scope = if all {
+                        "all"
+                    } else if system {
+                        "system"
+                    } else {
+                        "third-party"
+                    };
+                    println!(
+                        "{}",
+                        adb_ops::app_list(Some(&serial), scope, filter.as_deref())?
+                    );
+                }
+                AppCmd::Current => println!("{}", adb_ops::app_current(Some(&serial))?),
+                AppCmd::Info { pkg } => println!("{}", adb_ops::app_info(Some(&serial), &pkg)?),
+                AppCmd::Stop { pkg } => {
+                    prepare_ui_gate(&serial, cli.privilege, ui_mode, true)?;
+                    println!("{}", adb_ops::app_stop(Some(&serial), &pkg)?);
+                }
+                AppCmd::Clear { pkg } => {
+                    prepare_ui_gate(&serial, cli.privilege, ui_mode, true)?;
+                    println!("{}", adb_ops::app_clear(Some(&serial), &pkg)?);
+                }
+                AppCmd::Install { apk_path } => {
+                    prepare_ui_gate(&serial, cli.privilege, ui_mode, true)?;
+                    println!("{}", adb_ops::app_install(Some(&serial), &apk_path)?);
+                }
+                AppCmd::Uninstall { pkg, keep_data } => {
+                    prepare_ui_gate(&serial, cli.privilege, ui_mode, true)?;
+                    println!(
+                        "{}",
+                        adb_ops::app_uninstall(Some(&serial), &pkg, keep_data)?
+                    );
+                }
             }
-            AppCmd::Current => println!("{}", adb_ops::app_current(cli.serial.as_deref())?),
-            AppCmd::Info { pkg } => println!("{}", adb_ops::app_info(cli.serial.as_deref(), &pkg)?),
-            AppCmd::Stop { pkg } => println!("{}", adb_ops::app_stop(cli.serial.as_deref(), &pkg)?),
-            AppCmd::Clear { pkg } => {
-                println!("{}", adb_ops::app_clear(cli.serial.as_deref(), &pkg)?)
-            }
-            AppCmd::Install { apk_path } => {
-                println!(
-                    "{}",
-                    adb_ops::app_install(cli.serial.as_deref(), &apk_path)?
-                )
-            }
-            AppCmd::Uninstall { pkg, keep_data } => {
-                println!(
-                    "{}",
-                    adb_ops::app_uninstall(cli.serial.as_deref(), &pkg, keep_data)?
-                )
-            }
-        },
+        }
 
-        Commands::File { action } => match action {
-            FileCmd::Push { local, remote } => {
-                println!(
-                    "{}",
-                    adb_ops::file_push(cli.serial.as_deref(), &local, remote.as_deref())?
-                );
+        Commands::File { action } => {
+            let serial = resolve_serial(cli.serial.as_deref())?;
+            match action {
+                FileCmd::Push { local, remote } => {
+                    prepare_ui_gate(&serial, cli.privilege, ui_mode, true)?;
+                    println!(
+                        "{}",
+                        adb_ops::file_push(Some(&serial), &local, remote.as_deref())?
+                    );
+                }
+                FileCmd::Pull { remote, local } => {
+                    prepare_ui_gate(&serial, cli.privilege, ui_mode, true)?;
+                    println!(
+                        "{}",
+                        adb_ops::file_pull(Some(&serial), &remote, local.as_deref())?
+                    );
+                }
+                FileCmd::Ls { remote_dir } => {
+                    println!("{}", adb_ops::file_ls(Some(&serial), &remote_dir)?);
+                }
+                FileCmd::Rm { remote_path } => {
+                    prepare_ui_gate(&serial, cli.privilege, ui_mode, true)?;
+                    println!("{}", adb_ops::file_rm(Some(&serial), &remote_path)?);
+                }
             }
-            FileCmd::Pull { remote, local } => {
-                println!(
-                    "{}",
-                    adb_ops::file_pull(cli.serial.as_deref(), &remote, local.as_deref())?
-                );
-            }
-            FileCmd::Ls { remote_dir } => {
-                println!("{}", adb_ops::file_ls(cli.serial.as_deref(), &remote_dir)?);
-            }
-            FileCmd::Rm { remote_path } => {
-                println!("{}", adb_ops::file_rm(cli.serial.as_deref(), &remote_path)?);
-            }
-        },
+        }
 
         Commands::Wifi { action } => match action {
             WifiCmd::Enable { port } => {
-                println!(
-                    "{}",
-                    adb_ops::wifi_enable_and_connect(cli.serial.as_deref(), port)?
-                );
+                if port == 0 {
+                    return Err("Invalid Wi-Fi ADB port 0: must be 1..=65535".into());
+                }
+                let serial = resolve_serial(cli.serial.as_deref())?;
+                prepare_ui_gate(&serial, cli.privilege, ui_mode, true)?;
+                println!("{}", adb_ops::wifi_enable_and_connect(Some(&serial), port)?);
             }
             WifiCmd::Pair { host_port, code } => {
+                if let Some(s) = cli.serial.as_deref().or(Some(host_port.as_str()))
+                    && validate_serial(s).is_ok()
+                {
+                    live::enforce_live_control_gate(s)?;
+                }
                 println!("{}", adb_ops::wifi_pair(&host_port, &code)?);
             }
             WifiCmd::Connect { host_port } => {
+                if let Some(s) = cli.serial.as_deref().or(Some(host_port.as_str()))
+                    && validate_serial(s).is_ok()
+                {
+                    live::enforce_live_control_gate(s)?;
+                }
                 println!("{}", adb_ops::wifi_connect(&host_port)?);
             }
             WifiCmd::Disconnect { host_port } => {
+                if let Some(s) = cli.serial.as_deref().or(host_port.as_deref())
+                    && validate_serial(s).is_ok()
+                {
+                    live::enforce_live_control_gate(s)?;
+                } else if let Ok(s) = resolve_serial(cli.serial.as_deref()) {
+                    live::enforce_live_control_gate(&s)?;
+                }
                 println!("{}", adb_ops::wifi_disconnect(host_port.as_deref())?);
             }
             WifiCmd::Ip => {
                 let serial = resolve_serial(cli.serial.as_deref())?;
+                prepare_ui_gate(&serial, cli.privilege, ui_mode, true)?;
                 println!("{}", adb_ops::get_device_wifi_ip(&serial)?);
             }
         },
 
-        Commands::Sys { action } => match action {
-            SysCmd::Notifications => {
-                println!(
-                    "{}",
-                    adb_ops::sys_statusbar(cli.serial.as_deref(), "notifications")?
-                );
+        Commands::Sys { action } => {
+            let serial = resolve_serial(cli.serial.as_deref())?;
+            match action {
+                SysCmd::Notifications => {
+                    prepare_ui_gate(&serial, cli.privilege, ui_mode, true)?;
+                    println!(
+                        "{}",
+                        adb_ops::sys_statusbar(Some(&serial), "notifications")?
+                    );
+                }
+                SysCmd::QuickSettings => {
+                    prepare_ui_gate(&serial, cli.privilege, ui_mode, true)?;
+                    println!(
+                        "{}",
+                        adb_ops::sys_statusbar(Some(&serial), "quick-settings")?
+                    );
+                }
+                SysCmd::Collapse => {
+                    prepare_ui_gate(&serial, cli.privilege, ui_mode, true)?;
+                    println!("{}", adb_ops::sys_statusbar(Some(&serial), "collapse")?);
+                }
+                SysCmd::Logcat { lines, crash, pkg } => {
+                    println!(
+                        "{}",
+                        adb_ops::sys_logcat(Some(&serial), lines, crash, pkg.as_deref())?
+                    );
+                }
+                SysCmd::Prop { key } => {
+                    println!("{}", adb_ops::sys_prop(Some(&serial), key.as_deref())?);
+                }
+                SysCmd::Shell { command } => {
+                    prepare_ui_gate(&serial, cli.privilege, ui_mode, true)?;
+                    println!("{}", adb_ops::sys_shell(Some(&serial), &command)?);
+                }
             }
-            SysCmd::QuickSettings => {
-                println!(
-                    "{}",
-                    adb_ops::sys_statusbar(cli.serial.as_deref(), "quick-settings")?
-                );
-            }
-            SysCmd::Collapse => {
-                println!(
-                    "{}",
-                    adb_ops::sys_statusbar(cli.serial.as_deref(), "collapse")?
-                );
-            }
-            SysCmd::Logcat { lines, crash, pkg } => {
-                println!(
-                    "{}",
-                    adb_ops::sys_logcat(cli.serial.as_deref(), lines, crash, pkg.as_deref())?
-                );
-            }
-            SysCmd::Prop { key } => {
-                println!(
-                    "{}",
-                    adb_ops::sys_prop(cli.serial.as_deref(), key.as_deref())?
-                );
-            }
-            SysCmd::Shell { command } => {
-                let serial = resolve_serial(cli.serial.as_deref())?;
-                prepare_ui_gate(&serial, cli.privilege, ui_mode, true)?;
-                println!("{}", adb_ops::sys_shell(Some(&serial), &command)?);
-            }
-        },
+        }
 
         Commands::Doctor { fix_oem } => {
             let serial = resolve_serial(cli.serial.as_deref())?;
@@ -836,20 +1009,22 @@ fn run() -> Result<(), String> {
             let t0 = Instant::now();
             let mut client = DaemonClient::connect_or_spawn(Some(&serial), cli.privilege)?;
             let info_json = client.request("info")?;
+            mcp::check_daemon_action_ok(&info_json, "cli")?;
             let connect_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
             let t_warm = Instant::now();
             client.ping()?;
             let warm_ping_ms = t_warm.elapsed().as_secs_f64() * 1000.0;
             let active_mode = if live::query_visual_deck_url(&serial).is_some() {
-                "VISUAL (60fps Neural Mirror Active)"
+                "VISUAL (60fps Live Mirror Active)"
             } else {
                 "HEADLESS (Zero-UI Sub-10ms Bridge)"
             };
+            let ctrl = live::get_live_control_state(&serial);
 
-            println!("=== DroidDOM v0.3 Android 16/17 & Multi-ROM Doctor ===");
+            println!("=== DroidDOM v0.3 Android 10-17 & Multi-ROM Doctor ===");
             println!("Device Serial   : {}", serial);
-            println!("Session Mode    : {}", active_mode);
+            println!("Session Mode    : {} | Control: {}", active_mode, ctrl.mode);
             println!("Privilege Flavor: {}", client.flavor.label());
             println!(
                 "Forwarded Port  : 127.0.0.1:{} -> device 127.0.0.1:27918 (+27919 H.264)",
@@ -864,7 +1039,10 @@ fn run() -> Result<(), String> {
 
         Commands::Wake => {
             let mut client = DaemonClient::connect_or_spawn(cli.serial.as_deref(), cli.privilege)?;
-            println!("{}", client.request("wake")?);
+            prepare_ui_gate(&client.serial, cli.privilege, ui_mode, true)?;
+            let resp = client.request("wake")?;
+            mcp::check_daemon_action_ok(&resp, "cli")?;
+            println!("{}", resp);
         }
 
         Commands::Snapshot {
@@ -880,15 +1058,12 @@ fn run() -> Result<(), String> {
             prepare_ui_gate(&client.serial, cli.privilege, ui_mode, false)?;
 
             let disp_val = display.unwrap_or(-1);
-            let wake_val = if wake { 1 } else { 0 };
+            let allow_wake = wake && live::get_live_control_state(&client.serial).mode == "agent";
+            let wake_val = if allow_wake { 1 } else { 0 };
             let cmd = format!("snapshot\t{}\t{}", disp_val, wake_val);
             let resp = client.request(&cmd)?;
             let host_rtt_ms = t0.elapsed().as_secs_f64() * 1000.0;
-
-            if raw_json {
-                println!("{}", resp);
-                return Ok(());
-            }
+            mcp::check_daemon_action_ok(&resp, "cli")?;
 
             let snap: RawSnapshot = serde_json::from_str(&resp)
                 .map_err(|e| format!("Failed parsing agent JSON: {} | raw={}", e, resp))?;
@@ -918,11 +1093,23 @@ fn run() -> Result<(), String> {
                     "op": "snapshot",
                     "latency_ms": host_rtt_ms,
                     "refs_count": refs_count,
+                    "screenW": snap.screen_w,
+                    "screenH": snap.screen_h,
+                    "rotation": snap.rotation,
+                    "epoch": snap.epoch,
                     "label": format!("Captured {} semantic @refs ({})", refs_count, compiled.state.active_pkg)
                 }),
             );
 
-            let cache_path = state_cache_path(&client.serial);
+            let cache_path = state_cache_path_for_scope(&client.serial, "cli");
+
+            if raw_json {
+                if let Ok(serialized) = serde_json::to_string(&compiled.state) {
+                    let _ = atomic_write_file(&cache_path, serialized.as_bytes());
+                }
+                println!("{}", resp);
+                return Ok(());
+            }
 
             if diff
                 && cache_path.exists()
@@ -934,19 +1121,15 @@ fn run() -> Result<(), String> {
                     compute_diff(&prev_state.compact_lines, &compiled.state.compact_lines),
                     host_rtt_ms
                 );
-                fs::write(
-                    &cache_path,
-                    serde_json::to_string(&compiled.state).unwrap_or_default(),
-                )
-                .ok();
+                if let Ok(serialized) = serde_json::to_string(&compiled.state) {
+                    let _ = atomic_write_file(&cache_path, serialized.as_bytes());
+                }
                 return Ok(());
             }
 
-            fs::write(
-                &cache_path,
-                serde_json::to_string(&compiled.state).unwrap_or_default(),
-            )
-            .ok();
+            if let Ok(serialized) = serde_json::to_string(&compiled.state) {
+                let _ = atomic_write_file(&cache_path, serialized.as_bytes());
+            }
             println!("{}", compiled.compact_text);
             println!(
                 "[Stats: host_rtt={:.2}ms | est_tokens=~{}]",
@@ -959,8 +1142,7 @@ fn run() -> Result<(), String> {
             match action {
                 WebviewCmd::List => {
                     let raw = client.request("webviews")?;
-                    let v: serde_json::Value =
-                        serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+                    let v = mcp::check_daemon_action_ok(&raw, "cli")?;
                     let eps: Vec<cdp::WebViewSocketEndpoint> = serde_json::from_value(
                         v.get("endpoints")
                             .cloned()
@@ -1010,6 +1192,7 @@ fn run() -> Result<(), String> {
                     expression,
                     page,
                 } => {
+                    prepare_ui_gate(&client.serial, cli.privilege, ui_mode, true)?;
                     let val = cdp::evaluate_in_webview(&client.serial, &socket, page, &expression)?;
                     println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default());
                 }
@@ -1017,48 +1200,96 @@ fn run() -> Result<(), String> {
         }
 
         Commands::Fleet { action } => match action {
-            FleetCmd::List { fix_oem } => {
+            FleetCmd::List {
+                fix_oem,
+                json: as_json,
+            } => {
                 let rows = fleet::inspect_fleet_parallel(cli.privilege, fix_oem)?;
-                if rows.is_empty() {
+                let failed_count = rows.iter().filter(|r| !r.ok).count();
+                if as_json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&rows).map_err(|e| e.to_string())?
+                    );
+                } else if rows.is_empty() {
                     println!("No online ADB devices found.");
                     return Ok(());
-                }
-                println!(
-                    "| {:<18} | {:<18} | {:<20} | {:<28} | {:<28} | {:<10} | {:>9} | {:<18} |",
-                    "Serial",
-                    "Device",
-                    "Android / SDK",
-                    "ROM",
-                    "Privilege",
-                    "Screen",
-                    "Warm Ping",
-                    "Notes"
-                );
-                println!(
-                    "|{:-<20}|{:-<20}|{:-<22}|{:-<30}|{:-<30}|{:-<12}|{:-<11}|{:-<20}|",
-                    "", "", "", "", "", "", "", ""
-                );
-                for r in rows {
+                } else {
                     println!(
-                        "| {:<18} | {:<18} | {:<20} | {:<28} | {:<28} | {:<10} | {:>6.2} ms | {:<18} |",
-                        r.serial,
-                        r.model,
-                        r.android_sdk,
-                        r.rom,
-                        r.privilege,
-                        r.screen,
-                        r.warm_rtt_ms,
-                        r.note
+                        "| {:<18} | {:<6} | {:<18} | {:<20} | {:<24} | {:<24} | {:<10} | {:>9} | {:<20} |",
+                        "Serial",
+                        "Status",
+                        "Device",
+                        "Android / SDK",
+                        "ROM",
+                        "Privilege",
+                        "Screen",
+                        "Warm Ping",
+                        "Notes"
                     );
+                    println!(
+                        "|{:-<20}|{:-<8}|{:-<20}|{:-<22}|{:-<26}|{:-<26}|{:-<12}|{:-<11}|{:-<22}|",
+                        "", "", "", "", "", "", "", "", ""
+                    );
+                    for r in &rows {
+                        println!(
+                            "| {:<18} | {:<6} | {:<18} | {:<20} | {:<24} | {:<24} | {:<10} | {:>6.2} ms | {:<20} |",
+                            r.serial,
+                            if r.ok { "OK" } else { "FAIL" },
+                            r.model,
+                            r.android_sdk,
+                            r.rom,
+                            r.privilege,
+                            r.screen,
+                            r.warm_rtt_ms,
+                            r.note
+                        );
+                    }
+                }
+                if failed_count > 0 {
+                    return Err(format!(
+                        "{} of {} fleet device(s) failed readiness check",
+                        failed_count,
+                        rows.len()
+                    ));
                 }
             }
             FleetCmd::StopAll => {
-                let stopped = fleet::stop_all_fleet()?;
-                println!(
-                    "[DroidDOM Fleet] Stopped daemons on {} devices: {:?}",
-                    stopped.len(),
-                    stopped
-                );
+                if let Some(ref s) = cli.serial {
+                    return Err(format!(
+                        "`fleet stop-all` applies to all online devices and cannot be used with `-s {}`. Run `droiddom -s {} stop` to stop a single device.",
+                        s, s
+                    ));
+                }
+                let outcomes = fleet::stop_all_fleet_detailed()?;
+                if outcomes.is_empty() {
+                    println!("[DroidDOM Fleet] No online ADB devices found.");
+                    return Ok(());
+                }
+                let mut failures = Vec::new();
+                for o in &outcomes {
+                    if o.ok {
+                        match o.stopped_visual_port {
+                            Some(p) => println!(
+                                "[DroidDOM Fleet] ✓ Stopped daemon & visual mirror (:{}) on {}",
+                                p, o.serial
+                            ),
+                            None => println!("[DroidDOM Fleet] ✓ Stopped daemon on {}", o.serial),
+                        }
+                    } else {
+                        let msg = o.error.as_deref().unwrap_or("unknown error");
+                        eprintln!("[DroidDOM Fleet] ✗ {} failed: {}", o.serial, msg);
+                        failures.push(format!("{}: {}", o.serial, msg));
+                    }
+                }
+                if !failures.is_empty() {
+                    return Err(format!(
+                        "Failed stopping {} of {} device(s): {}",
+                        failures.len(),
+                        outcomes.len(),
+                        failures.join(" | ")
+                    ));
+                }
             }
             FleetCmd::CompatReport { dir } => {
                 let out = fleet::generate_compat_matrix_markdown(&dir)?;
@@ -1085,14 +1316,27 @@ fn run() -> Result<(), String> {
             });
             let t0 = Instant::now();
             let out_str = if let (Some(sock), Some(sel)) = (&el.cdp_socket, &el.cdp_selector) {
-                cdp::click_css_selector(&client.serial, sock, 0, sel)?.to_string()
+                let raw = cdp::click_css_selector_in_target(
+                    &client.serial,
+                    sock,
+                    el.target_id.as_deref(),
+                    sel,
+                )?;
+                check_cdp_response_ok(&raw)?
             } else {
                 let op = if long {
                     "long_click_node"
                 } else {
                     "click_node"
                 };
-                client.request(&format!("{}\t{}", op, el.raw_id))?
+                let cmd = if state.snapshot_epoch > 0 {
+                    format!("{}\t{}\t{}", op, el.raw_id, state.snapshot_epoch)
+                } else {
+                    format!("{}\t{}", op, el.raw_id)
+                };
+                let raw = client.request(&cmd)?;
+                mcp::check_daemon_action_ok(&raw, "cli")?;
+                raw
             };
             let rtt_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
@@ -1115,6 +1359,8 @@ fn run() -> Result<(), String> {
         Commands::Type {
             target,
             text,
+            clear,
+            submit,
             label,
         } => {
             let mut client = DaemonClient::connect_or_spawn(cli.serial.as_deref(), cli.privilege)?;
@@ -1126,16 +1372,58 @@ fn run() -> Result<(), String> {
                 .get(&ref_id)
                 .ok_or_else(|| format!("@{} not found in latest snapshot", ref_id))?;
 
-            let clean = text.replace(['\t', '\r', '\n'], " ");
-            let preview: String = clean.chars().take(20).collect();
+            let preview: String = text
+                .replace(['\t', '\r', '\n'], " ")
+                .chars()
+                .take(20)
+                .collect();
             let badge = label.unwrap_or_else(|| format!("Type \"{}\" -> @{}", preview, ref_id));
 
             let t0 = Instant::now();
             let out_str = if let (Some(sock), Some(sel)) = (&el.cdp_socket, &el.cdp_selector) {
-                cdp::fill_css_selector(&client.serial, sock, 0, sel, &clean)?.to_string()
+                if clear && !text.is_empty() {
+                    let clr = cdp::fill_css_selector_in_target(
+                        &client.serial,
+                        sock,
+                        el.target_id.as_deref(),
+                        sel,
+                        "",
+                    )?;
+                    check_cdp_response_ok(&clr)?;
+                }
+                let raw = cdp::fill_css_selector_in_target(
+                    &client.serial,
+                    sock,
+                    el.target_id.as_deref(),
+                    sel,
+                    &text,
+                )?;
+                check_cdp_response_ok(&raw)?
             } else {
-                client.request(&format!("set_text\t{}\t{}", el.raw_id, clean))?
+                if clear && !text.is_empty() {
+                    let clr_cmd = if state.snapshot_epoch > 0 {
+                        format!("set_text\t{}\t\t{}", el.raw_id, state.snapshot_epoch)
+                    } else {
+                        format!("set_text\t{}\t", el.raw_id)
+                    };
+                    let clr_raw = client.request(&clr_cmd)?;
+                    mcp::check_daemon_action_ok(&clr_raw, "cli")?;
+                }
+                let b64 = adb_ops::base64_encode(text.as_bytes());
+                let cmd = if state.snapshot_epoch > 0 {
+                    format!("set_text\t{}\t{}\t{}", el.raw_id, b64, state.snapshot_epoch)
+                } else {
+                    format!("set_text\t{}\t{}", el.raw_id, b64)
+                };
+                let raw = client.request(&cmd)?;
+                mcp::check_daemon_action_ok(&raw, "cli")?;
+                raw
             };
+
+            if submit {
+                let sub_raw = client.request("key\t66")?;
+                mcp::check_daemon_action_ok(&sub_raw, "cli")?;
+            }
             let rtt_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
             dispatch_telemetry(
@@ -1159,6 +1447,7 @@ fn run() -> Result<(), String> {
             direction,
             label,
         } => {
+            let dir = mcp::validate_scroll_direction(&direction)?;
             let mut client = DaemonClient::connect_or_spawn(cli.serial.as_deref(), cli.privilege)?;
             prepare_ui_gate(&client.serial, cli.privilege, ui_mode, true)?;
             let ref_id = parse_ref_id(&target)?;
@@ -1168,9 +1457,18 @@ fn run() -> Result<(), String> {
                 .get(&ref_id)
                 .ok_or_else(|| format!("@{} not found in latest snapshot", ref_id))?;
 
-            let badge = label.unwrap_or_else(|| format!("Scroll {} @{}", direction, ref_id));
+            let badge = label.unwrap_or_else(|| format!("Scroll {} @{}", dir, ref_id));
             let t0 = Instant::now();
-            let out_str = client.request(&format!("scroll_node\t{}\t{}", el.raw_id, direction))?;
+            let cmd = if state.snapshot_epoch > 0 {
+                format!(
+                    "scroll_node\t{}\t{}\t{}",
+                    el.raw_id, dir, state.snapshot_epoch
+                )
+            } else {
+                format!("scroll_node\t{}\t{}", el.raw_id, dir)
+            };
+            let out_str = client.request(&cmd)?;
+            mcp::check_daemon_action_ok(&out_str, "cli")?;
             let rtt_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
             dispatch_telemetry(
@@ -1190,10 +1488,14 @@ fn run() -> Result<(), String> {
         }
 
         Commands::Tap { x, y, label } => {
+            if !x.is_finite() || !y.is_finite() {
+                return Err("Coordinates x and y must be finite numbers".into());
+            }
             let mut client = DaemonClient::connect_or_spawn(cli.serial.as_deref(), cli.privilege)?;
             prepare_ui_gate(&client.serial, cli.privilege, ui_mode, true)?;
             let t0 = Instant::now();
             let out_str = client.request(&format!("tap\t{}\t{}", x, y))?;
+            mcp::check_daemon_action_ok(&out_str, "cli")?;
             let rtt_ms = t0.elapsed().as_secs_f64() * 1000.0;
             dispatch_telemetry(
                 &client.serial,
@@ -1217,13 +1519,16 @@ fn run() -> Result<(), String> {
             duration_ms,
             label,
         } => {
+            if ![x1, y1, x2, y2].iter().all(|v| v.is_finite()) {
+                return Err("Swipe coordinates must be finite numbers".into());
+            }
+            let clamped_ms = (duration_ms as u64).clamp(30, 5000);
             let mut client = DaemonClient::connect_or_spawn(cli.serial.as_deref(), cli.privilege)?;
             prepare_ui_gate(&client.serial, cli.privilege, ui_mode, true)?;
             let t0 = Instant::now();
-            let out_str = client.request(&format!(
-                "swipe\t{}\t{}\t{}\t{}\t{}",
-                x1, y1, x2, y2, duration_ms
-            ))?;
+            let cmd = format!("swipe\t{}\t{}\t{}\t{}\t{}", x1, y1, x2, y2, clamped_ms);
+            let out_str = client.request_with_timeout(&cmd, clamped_ms.saturating_add(5000))?;
+            mcp::check_daemon_action_ok(&out_str, "cli")?;
             let rtt_ms = t0.elapsed().as_secs_f64() * 1000.0;
             dispatch_telemetry(
                 &client.serial,
@@ -1240,15 +1545,19 @@ fn run() -> Result<(), String> {
         }
 
         Commands::Key { keycode, label } => {
+            let code = mcp::parse_android_keycode_str(&keycode)?;
             let mut client = DaemonClient::connect_or_spawn(cli.serial.as_deref(), cli.privilege)?;
             prepare_ui_gate(&client.serial, cli.privilege, ui_mode, true)?;
             let t0 = Instant::now();
-            let out_str = client.request(&format!("key\t{}", keycode))?;
+            let out_str = client.request(&format!("key\t{}", code))?;
+            mcp::check_daemon_action_ok(&out_str, "cli")?;
             let rtt_ms = t0.elapsed().as_secs_f64() * 1000.0;
-            let key_name = match keycode {
+            let key_name = match code {
                 3 => "HOME",
                 4 => "BACK",
                 66 => "ENTER",
+                67 => "DEL",
+                111 => "ESC",
                 187 => "RECENTS",
                 _ => "KEY",
             };
@@ -1257,15 +1566,25 @@ fn run() -> Result<(), String> {
                 ui_mode,
                 json!({
                     "op": "key",
-                    "label": label.unwrap_or_else(|| format!("Key {} ({})", key_name, keycode)),
+                    "label": label.unwrap_or_else(|| format!("Key {} ({})", key_name, code)),
                     "latency_ms": rtt_ms
                 }),
             );
             println!("{}", out_str);
         }
 
-        Commands::Bench { iterations } => {
+        Commands::Bench { iterations, force } => {
             let serial = resolve_serial(cli.serial.as_deref())?;
+            let iterations = iterations.max(1);
+            let deck_active = live::query_visual_deck_url(&serial).is_some();
+            let ctrl = live::get_live_control_state(&serial);
+            if !force && (deck_active || ctrl.mode != "agent") {
+                return Err(format!(
+                    "Refusing to run `bench` on {} while a Visual Deck (active={}) or human control gate (mode={}) is active, because `bench` stops the resident daemon to measure legacy `uiautomator dump`. Switch to headless / resume first, or pass `droiddom bench --force`.",
+                    serial, deck_active, ctrl.mode
+                ));
+            }
+
             println!(
                 "=== DroidDOM v0.3 Live Hardware Benchmark on {} ({} warm runs) ===",
                 serial, iterations
@@ -1283,6 +1602,7 @@ fn run() -> Result<(), String> {
                 let t0 = Instant::now();
                 let resp = client.request("snapshot")?;
                 let rtt = t0.elapsed().as_secs_f64() * 1000.0;
+                mcp::check_daemon_action_ok(&resp, "cli")?;
                 let snap: RawSnapshot = serde_json::from_str(&resp).map_err(|e| e.to_string())?;
                 let compiled = compile_semantic_dom(&serial, &snap, &[], false);
                 droid_rtts.push(rtt);
@@ -1291,20 +1611,23 @@ fn run() -> Result<(), String> {
                 droid_bytes = compiled.compact_text.len();
             }
 
+            eprintln!(
+                "[DroidDOM Bench] Temporarily stopping resident daemon on {} for legacy uiautomator A/B measurement...",
+                serial
+            );
             stop_daemon(Some(&serial))?;
 
             let t_legacy = Instant::now();
-            let dump_out = Command::new("adb")
-                .args([
+            let legacy_xml = adb_ops::run_adb_timeout(
+                &[
                     "-s",
                     &serial,
                     "shell",
                     "uiautomator dump --windows /data/local/tmp/bench_dump.xml >/dev/null 2>&1 && cat /data/local/tmp/bench_dump.xml || true",
-                ])
-                .output()
-                .map_err(|e| e.to_string())?;
+                ],
+                20_000,
+            )?;
             let legacy_ms = t_legacy.elapsed().as_secs_f64() * 1000.0;
-            let legacy_xml = String::from_utf8_lossy(&dump_out.stdout);
             let legacy_bytes = legacy_xml.len();
             let legacy_tokens = (legacy_xml.chars().count() as f64 / 3.2).ceil() as usize;
 

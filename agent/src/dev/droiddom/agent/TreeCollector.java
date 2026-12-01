@@ -14,17 +14,40 @@ import java.util.Comparator;
 import java.util.List;
 
 /**
- * Multi-window semantic tree collector with automatic lazy-hydration awakening
- * for Flutter (SemanticsOwner) and WebView/XWeb (Chromium AXTree) containers.
+ * Multi-window semantic tree collector with monotonic snapshot epochs, non-mutating readOnly X-Ray mode,
+ * recursion depth capping (<= 52 so JSON nesting stays well below serde_json's 128 limit),
+ * and automatic lazy-hydration awakening for Flutter / WebView / XWeb containers.
  */
 public final class TreeCollector {
+    public static final int MAX_RECURSION_DEPTH = 52;
+
     private final CompatBridge bridge;
     private final SparseArray<AccessibilityNodeInfo> liveNodes = new SparseArray<>(1024);
     private int nextRawId = 1;
     private int hydratedContainersCount = 0;
+    private volatile long snapshotEpoch = initialEpochBase();
 
     public TreeCollector(CompatBridge bridge) {
         this.bridge = bridge;
+    }
+
+    /**
+     * Generates an instance-unique positive non-zero epoch base so that after an idle daemon exit
+     * and respawn, new snapshot epochs never restart at 1 and collide with stale cached refs.
+     * Kept within 52 bits (< JS Number.MAX_SAFE_INTEGER and positive signed 64-bit long).
+     */
+    private static long initialEpochBase() {
+        long timePart = (System.currentTimeMillis() & 0xFFFFFFFFL) << 20;
+        long pidPart = (Process.myPid() & 0xFFL) << 12;
+        long base = timePart | pidPart;
+        if (base <= 0L) {
+            base = (1L << 20) | pidPart;
+        }
+        return base;
+    }
+
+    public long getSnapshotEpoch() {
+        return this.snapshotEpoch;
     }
 
     public synchronized void clearLiveNodes() {
@@ -38,10 +61,30 @@ public final class TreeCollector {
     }
 
     public synchronized String captureSnapshotJson(int requestedDisplayId, boolean wakeIfNeeded) {
-        long t0 = SystemClock.elapsedRealtimeNanos();
-        clearLiveNodes();
+        return collectSnapshotJson(requestedDisplayId, wakeIfNeeded, false);
+    }
 
-        if (wakeIfNeeded) {
+    public synchronized String collectSnapshotJson(int requestedDisplayId, boolean readOnly) {
+        return collectSnapshotJson(requestedDisplayId, false, readOnly);
+    }
+
+    public synchronized String collectSnapshotJson(int requestedDisplayId, boolean wakeIfNeeded, boolean readOnly) {
+        long t0 = SystemClock.elapsedRealtimeNanos();
+        long currentEpoch;
+        int[] idCounter;
+        int localHydratedCount = 0;
+
+        if (!readOnly) {
+            clearLiveNodes();
+            currentEpoch = ++this.snapshotEpoch;
+            idCounter = new int[]{1};
+        } else {
+            // Read-only X-Ray scan: do NOT mutate liveNodes or increment snapshotEpoch!
+            currentEpoch = this.snapshotEpoch;
+            idCounter = new int[]{1};
+        }
+
+        if (wakeIfNeeded && !readOnly) {
             bridge.wakeAndDismissIfPossible();
         }
 
@@ -53,19 +96,28 @@ public final class TreeCollector {
         int displayState = metrics[3];
         String screenState = CompatBridge.getScreenLockState(displayState);
 
-        List<AccessibilityWindowInfo> windows = bridge.getInteractiveWindows(
-                requestedDisplayId >= 0 ? displayId : -1
-        );
+        // Scope windows to the resolved displayId so multi-display bounds match screenW x screenH
+        List<AccessibilityWindowInfo> windows = bridge.getInteractiveWindows(displayId, true);
+        if (windows.isEmpty() && requestedDisplayId < 0) {
+            windows = bridge.getInteractiveWindows(-1, false);
+        }
 
-        // Check if any top-level application window contains an unhydrated FlutterView or WebView
-        if (awakenUnhydratedHybridViews(windows, screenW, screenH)) {
-            hydratedContainersCount++;
+        // Only poke unhydrated Flutter/WebView containers on mutating agent snapshots (skip on readOnly X-Ray)
+        if (!readOnly && awakenUnhydratedHybridViews(windows, screenW, screenH)) {
+            localHydratedCount++;
+            this.hydratedContainersCount = localHydratedCount;
             // Poll up to 3 short VSync intervals (max ~66ms) until Dart SemanticsOwner / Chromium AXTree commits
             for (int attempt = 0; attempt < 3; attempt++) {
                 try {
                     Thread.sleep(22);
-                } catch (InterruptedException ignored) {}
-                windows = bridge.getInteractiveWindows(requestedDisplayId >= 0 ? displayId : -1);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    break;
+                }
+                windows = bridge.getInteractiveWindows(displayId, true);
+                if (windows.isEmpty() && requestedDisplayId < 0) {
+                    windows = bridge.getInteractiveWindows(-1, false);
+                }
                 if (!awakenUnhydratedHybridViews(windows, screenW, screenH)) {
                     break;
                 }
@@ -79,9 +131,12 @@ public final class TreeCollector {
             }
         });
 
+        boolean[] truncated = new boolean[]{false};
+
         JsonWriter jw = new JsonWriter(49152);
         jw.beginObj();
         jw.kv("ok", true);
+        jw.kv("epoch", currentEpoch);
         jw.kv("sdk", Build.VERSION.SDK_INT);
         jw.kv("uid", Process.myUid());
         jw.kv("displayId", displayId);
@@ -90,8 +145,11 @@ public final class TreeCollector {
         jw.kv("screenW", screenW);
         jw.kv("screenH", screenH);
         jw.kv("rotation", rotation);
-        if (hydratedContainersCount > 0) {
-            jw.kv("hydratedHybrid", hydratedContainersCount);
+        if (readOnly) {
+            jw.kv("readOnly", true);
+        }
+        if (localHydratedCount > 0) {
+            jw.kv("hydratedHybrid", localHydratedCount);
         }
 
         List<CompatBridge.WebViewEndpoint> endpoints = CompatBridge.discoverWebViewEndpoints();
@@ -126,7 +184,7 @@ public final class TreeCollector {
                 jw.kvTrue("focused", win.isFocused());
                 jw.intArr4("bounds", winBounds.left, winBounds.top, winBounds.right, winBounds.bottom);
                 jw.key("root");
-                serializeNode(root, jw, 0);
+                serializeNode(root, jw, 0, readOnly, idCounter, truncated);
                 jw.comma();
                 jw.endObj().comma();
             }
@@ -141,22 +199,26 @@ public final class TreeCollector {
                 jw.kvTrue("active", true);
                 jw.intArr4("bounds", 0, 0, screenW, screenH);
                 jw.key("root");
-                serializeNode(root, jw, 0);
+                serializeNode(root, jw, 0, readOnly, idCounter, truncated);
                 jw.comma();
                 jw.endObj().comma();
             }
         }
 
         jw.endArr().comma();
+        if (!readOnly) {
+            this.nextRawId = idCounter[0];
+        }
         long elapsedUs = (SystemClock.elapsedRealtimeNanos() - t0) / 1000L;
+        jw.kv("trunc", truncated[0]);
         jw.kv("agentLatencyUs", elapsedUs);
-        jw.kv("rawNodeCount", nextRawId - 1);
+        jw.kv("rawNodeCount", idCounter[0] - 1);
         jw.endObj();
         return jw.toString();
     }
 
     /**
-     * Scans shallow levels (depth <= 6) for unhydrated FlutterView / WebView / XWeb containers
+     * Scans shallow levels (depth <= 7) for unhydrated FlutterView / WebView / XWeb containers
      * that lazily initialize their AccessibilityNodeProvider on first focus/refresh request.
      */
     private boolean awakenUnhydratedHybridViews(List<AccessibilityWindowInfo> windows, int screenW, int screenH) {
@@ -247,9 +309,18 @@ public final class TreeCollector {
         return any;
     }
 
-    private void serializeNode(AccessibilityNodeInfo node, JsonWriter jw, int depth) {
-        int id = nextRawId++;
-        liveNodes.put(id, node);
+    private void serializeNode(
+            AccessibilityNodeInfo node,
+            JsonWriter jw,
+            int depth,
+            boolean readOnly,
+            int[] idCounter,
+            boolean[] truncated
+    ) {
+        int id = idCounter[0]++;
+        if (!readOnly) {
+            liveNodes.put(id, node);
+        }
 
         Rect b = new Rect();
         node.getBoundsInScreen(b);
@@ -305,9 +376,11 @@ public final class TreeCollector {
 
         jw.intArr4("b", b.left, b.top, b.right, b.bottom);
 
-        if (depth < 64) {
-            int childCount = node.getChildCount();
-            if (childCount > 0) {
+        int childCount = node.getChildCount();
+        if (childCount > 0) {
+            if (depth >= MAX_RECURSION_DEPTH) {
+                truncated[0] = true;
+            } else {
                 List<AccessibilityNodeInfo> visibleChildren = new ArrayList<>(childCount);
                 for (int i = 0; i < childCount; i++) {
                     AccessibilityNodeInfo child = node.getChild(i);
@@ -319,7 +392,7 @@ public final class TreeCollector {
                 if (!visibleChildren.isEmpty()) {
                     jw.key("c").beginArr();
                     for (AccessibilityNodeInfo child : visibleChildren) {
-                        serializeNode(child, jw, depth + 1);
+                        serializeNode(child, jw, depth + 1, readOnly, idCounter, truncated);
                         jw.comma();
                     }
                     jw.endArr().comma();

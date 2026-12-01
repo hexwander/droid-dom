@@ -1,34 +1,102 @@
 package dev.droiddom.agent;
 
+import android.graphics.Rect;
+import android.hardware.display.DisplayManager;
 import android.hardware.display.VirtualDisplay;
 import android.media.MediaCodec;
 import android.media.MediaCodecInfo;
 import android.media.MediaFormat;
+import android.os.Binder;
+import android.os.Build;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.IBinder;
+import android.os.Parcel;
+import android.os.Process;
+import android.os.RemoteException;
+import android.os.SystemClock;
 import android.view.Surface;
 
+import java.io.BufferedOutputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.DataOutputStream;
-import java.io.OutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.lang.reflect.InvocationHandler;
+import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
+import java.lang.reflect.Proxy;
 import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.util.Locale;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * On-demand zero-copy 60fps H.264 screen streamer over 127.0.0.1:27919.
- * Uses DisplayManager.createVirtualDisplay(..., Surface) -> MediaCodec("video/avc").
- * Consumes 0 CPU/GPU when no Live Deck client is connected.
+ * Features:
+ * - True 0fps static-screen idle (no KEY_REPEAT_PREVIOUS_FRAME_AFTER) + peer-EOF watcher
+ * - Single active session enforcement + optional DROIDDOM_TOKEN authentication
+ * - Tri-layer rotation & display-change watcher (IWindowManager.watchRotation, DisplayListener, 250ms poll)
+ * - Dual-path display mirroring: API 34+ DisplayManager.createVirtualDisplay + API 29-33 SurfaceControl fallback
+ * - In-band reconfig frames (type 2), real presentation timestamps (pts_us), authoritative SPS/PPS
  */
 public final class ScreenStreamer {
     public static final int DEFAULT_VIDEO_PORT = 27919;
+
+    private static final int PKT_DELTA = 0;
+    private static final int PKT_KEYFRAME = 1;
+    private static final int PKT_RECONFIG = 2;
+    private static final int PKT_ERROR = 3;
+
+    private static final int MAX_EDGE = 1280;
+    private static final int BIT_RATE = 2_800_000;
+    private static final int FRAME_RATE = 60;
+    private static final int I_FRAME_INTERVAL_SEC = 5;
+    private static final long DEQUEUE_TIMEOUT_US = 100_000L;
+    private static final long POLL_INTERVAL_MS = 250L;
+    private static final long DELAYED_SYNC_MS = 120L;
+
     private final CompatBridge bridge;
     private final int videoPort;
+    private final String authToken;
+
+    private final Object sessionLock = new Object();
+    private volatile ActiveSession currentSession;
+    private final AtomicInteger activeSessionCount = new AtomicInteger(0);
+    private final AtomicBoolean serverStopped = new AtomicBoolean(false);
+    private volatile ServerSocket serverSocket;
 
     public ScreenStreamer(CompatBridge bridge, int videoPort) {
         this.bridge = bridge;
         this.videoPort = videoPort;
+        String tok = System.getenv("DROIDDOM_TOKEN");
+        this.authToken = (tok != null && !tok.isEmpty()) ? tok : null;
+    }
+
+    public boolean hasActiveSession() {
+        return activeSessionCount.get() > 0;
+    }
+
+    public void shutdown() {
+        serverStopped.set(true);
+        ServerSocket ss = this.serverSocket;
+        if (ss != null) {
+            try {
+                ss.close();
+            } catch (Throwable ignored) {}
+        }
+        ActiveSession cur = this.currentSession;
+        if (cur != null) {
+            cur.requestStop();
+        }
     }
 
     public void startBackgroundAcceptLoop() {
@@ -45,177 +113,1060 @@ public final class ScreenStreamer {
     private void runServer() {
         try (ServerSocket server = new ServerSocket(videoPort, 4, InetAddress.getByName("127.0.0.1"))) {
             server.setReuseAddress(true);
-            while (true) {
-                Socket client = server.accept();
+            this.serverSocket = server;
+            while (!serverStopped.get()) {
+                final Socket client = server.accept();
                 client.setTcpNoDelay(true);
-                // Stream to client on dedicated worker thread
-                final Socket c = client;
                 Thread worker = new Thread(new Runnable() {
                     @Override
                     public void run() {
-                        streamToClient(c);
+                        handleIncomingClient(client);
                     }
                 }, "DroidDomVideoWorker");
                 worker.setDaemon(true);
                 worker.start();
             }
-        } catch (Throwable ignored) {}
+        } catch (Throwable ignored) {
+        } finally {
+            this.serverSocket = null;
+        }
     }
 
-    private void streamToClient(Socket socket) {
-        MediaCodec codec = null;
-        Surface inputSurface = null;
-        VirtualDisplay virtualDisplay = null;
+    private void handleIncomingClient(Socket socket) {
+        // Authenticate BEFORE displacing any active streaming session
+        if (authToken != null) {
+            if (!authenticateSocket(socket, authToken)) {
+                try {
+                    socket.close();
+                } catch (Throwable ignored) {}
+                return;
+            }
+        }
 
-        try (Socket s = socket) {
-            OutputStream rawOut = s.getOutputStream();
-            DataOutputStream out = new DataOutputStream(rawOut);
+        ActiveSession mine = new ActiveSession(socket);
+        ActiveSession prev;
+        synchronized (sessionLock) {
+            if (serverStopped.get()) {
+                try {
+                    socket.close();
+                } catch (Throwable ignored) {}
+                return;
+            }
+            prev = currentSession;
+            currentSession = mine;
+        }
+
+        if (prev != null) {
+            prev.requestStop();
+            try {
+                prev.exited.await(2000L, TimeUnit.MILLISECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        }
+
+        activeSessionCount.incrementAndGet();
+        Main.touchActivity();
+        try {
+            streamToClient(mine);
+        } finally {
+            synchronized (sessionLock) {
+                if (currentSession == mine) {
+                    currentSession = null;
+                }
+            }
+            activeSessionCount.decrementAndGet();
+            mine.requestStop();
+            mine.exited.countDown();
+        }
+    }
+
+    private static boolean authenticateSocket(Socket s, String expectedToken) {
+        try {
+            s.setSoTimeout(3000);
+            InputStream in = s.getInputStream();
+            ByteArrayOutputStream lineBuf = new ByteArrayOutputStream(128);
+            int b;
+            while ((b = in.read()) != -1) {
+                if (b == '\n') break;
+                if (b != '\r') {
+                    lineBuf.write(b);
+                    if (lineBuf.size() > 512) return false;
+                }
+            }
+            if (b == -1 && lineBuf.size() == 0) return false;
+            String line = new String(lineBuf.toByteArray(), StandardCharsets.UTF_8);
+            String provided = null;
+            if (line.startsWith("auth ")) {
+                provided = line.substring(5);
+            } else if (line.startsWith("auth\t")) {
+                provided = line.substring(5);
+            }
+            if (provided == null || !constantTimeEquals(provided, expectedToken)) {
+                return false;
+            }
+            s.setSoTimeout(0);
+            return true;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    static boolean constantTimeEquals(String a, String b) {
+        if (a == null || b == null) return false;
+        byte[] ab = a.getBytes(StandardCharsets.UTF_8);
+        byte[] bb = b.getBytes(StandardCharsets.UTF_8);
+        if (ab.length != bb.length) return false;
+        int diff = 0;
+        for (int i = 0; i < ab.length; i++) {
+            diff |= (ab[i] ^ bb[i]);
+        }
+        return diff == 0;
+    }
+
+    private void streamToClient(final ActiveSession session) {
+        final Socket s = session.socket;
+        final AtomicBoolean displayChanged = new AtomicBoolean(false);
+        final AtomicBoolean idrRequested = new AtomicBoolean(false);
+        final AtomicReference<EncoderPipeline> activePipelineRef = new AtomicReference<>(null);
+        DisplayWatchers watchers = null;
+        EncoderPipeline pipeline = null;
+        boolean greetingSent = false;
+
+        try {
+            final DataOutputStream out = new DataOutputStream(new BufferedOutputStream(s.getOutputStream(), 65536));
+
+            // Peer-EOF & on-demand IDR ('R' / 0x52) reader thread so idle disconnects immediately
+            // release encoder & capture display while 'R' triggers an instant sync frame without closing.
+            Thread eofWatcher = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        InputStream in = s.getInputStream();
+                        byte[] drain = new byte[64];
+                        while (!session.stopped.get() && !s.isClosed()) {
+                            int r = in.read(drain);
+                            if (r < 0) break;
+                            boolean wantIdr = false;
+                            for (int i = 0; i < r; i++) {
+                                if (drain[i] == (byte) 'R') {
+                                    wantIdr = true;
+                                }
+                            }
+                            if (wantIdr) {
+                                EncoderPipeline cur = activePipelineRef.get();
+                                if (cur == null || !cur.requestSyncFrame()) {
+                                    idrRequested.set(true);
+                                }
+                                Main.touchActivity();
+                            }
+                        }
+                    } catch (Throwable ignored) {
+                    } finally {
+                        session.requestStop();
+                    }
+                }
+            }, "DroidDomVideoPeerWatch");
+            eofWatcher.setDaemon(true);
+            eofWatcher.start();
 
             int dispId = bridge.resolveActiveDisplayId(-1);
+            watchers = DisplayWatchers.register(bridge, dispId, displayChanged);
+
             int[] metrics = bridge.getDisplayMetrics(dispId);
-            int physW = metrics[0];
-            int physH = metrics[1];
+            int curPhysW = metrics[0];
+            int curPhysH = metrics[1];
+            int curRot = metrics[2];
+            int curLayerStack = metrics.length > 4 ? metrics[4] : 0;
 
-            // Scale to max 1280 on longest edge, aligned to 16px macroblocks for universal HW AVC support
-            int maxEdge = 1280;
-            float scale = Math.min(1.0f, (float) maxEdge / (float) Math.max(physW, physH));
-            int encW = Math.max(256, ((int) (physW * scale) / 16) * 16);
-            int encH = Math.max(256, ((int) (physH * scale) / 16) * 16);
+            int gen = 1;
+            int[] encSize = computeEncodedSize(curPhysW, curPhysH, MAX_EDGE);
+            int encW = encSize[0];
+            int encH = encSize[1];
 
-            MediaFormat format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, encW, encH);
-            format.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
-            format.setInteger(MediaFormat.KEY_BIT_RATE, 4_000_000);
-            format.setInteger(MediaFormat.KEY_FRAME_RATE, 60);
-            format.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1);
-            // Ensure static screens still emit an initial/refresh frame within 80ms!
-            format.setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 80_000L);
-
-            codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC);
-            codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
-            inputSurface = codec.createInputSurface();
-
-            virtualDisplay = createMirrorVirtualDisplay(encW, encH, dispId, inputSurface);
-            codec.start();
-
-            // Request immediate IDR sync frame
-            Bundle syncReq = new Bundle();
-            syncReq.putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0);
-            codec.setParameters(syncReq);
+            try {
+                pipeline = EncoderPipeline.start(encW, encH, curPhysW, curPhysH, dispId, curLayerStack);
+                activePipelineRef.set(pipeline);
+            } catch (Throwable t) {
+                sendInitialError(out, "CAPTURE_FAILED", describeThrowable(t));
+                return;
+            }
 
             MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
-            byte[] configBytes = null;
-            boolean headerSent = false;
+            byte[] scratch = new byte[131072];
+            AvcConfigCache avcConfig = new AvcConfigCache();
+            boolean genHeaderSent = false;
+            boolean emittedFrameThisGen = false;
+            boolean sentDelayedSync = false;
+            long genStartMs = SystemClock.uptimeMillis();
+            long lastPollMs = genStartMs;
+            long lastPtsUs = -1L;
 
-            while (!s.isClosed()) {
-                int outIdx = codec.dequeueOutputBuffer(info, 250_000L);
+            while (!session.stopped.get() && !s.isClosed() && !serverStopped.get()) {
+                long nowMs = SystemClock.uptimeMillis();
+
+                // Tri-layer rotation / display-size change check (push flag OR 250ms safety-net poll)
+                if (displayChanged.getAndSet(false) || (nowMs - lastPollMs) >= POLL_INTERVAL_MS) {
+                    lastPollMs = nowMs;
+                    int[] latest = bridge.getDisplayMetrics(dispId);
+                    int newW = latest[0];
+                    int newH = latest[1];
+                    int newRot = latest[2];
+                    int newLayerStack = latest.length > 4 ? latest[4] : curLayerStack;
+
+                    // Guard race where rotation updates before DisplayManagerService commits swapped W/H
+                    if (((newRot % 2) != (curRot % 2)) && newW == curPhysW && newH == curPhysH) {
+                        for (int retry = 0; retry < 3 && !session.stopped.get(); retry++) {
+                            try {
+                                Thread.sleep(35L);
+                            } catch (InterruptedException ie) {
+                                Thread.currentThread().interrupt();
+                                break;
+                            }
+                            latest = bridge.getDisplayMetrics(dispId);
+                            newW = latest[0];
+                            newH = latest[1];
+                            newRot = latest[2];
+                            newLayerStack = latest.length > 4 ? latest[4] : curLayerStack;
+                            if (newW != curPhysW || newH != curPhysH) {
+                                break;
+                            }
+                        }
+                    }
+
+                    if (newW != curPhysW || newH != curPhysH || newRot != curRot) {
+                        curPhysW = newW;
+                        curPhysH = newH;
+                        curRot = newRot;
+                        curLayerStack = newLayerStack;
+                        encSize = computeEncodedSize(curPhysW, curPhysH, MAX_EDGE);
+                        encW = encSize[0];
+                        encH = encSize[1];
+
+                        activePipelineRef.set(null);
+                        pipeline.closeQuietly();
+                        pipeline = null;
+
+                        gen++;
+                        try {
+                            pipeline = EncoderPipeline.start(encW, encH, curPhysW, curPhysH, dispId, curLayerStack);
+                            activePipelineRef.set(pipeline);
+                        } catch (Throwable t) {
+                            if (!greetingSent) {
+                                sendInitialError(out, "CAPTURE_FAILED", describeThrowable(t));
+                            } else {
+                                sendErrorPacket(out, "CAPTURE_FAILED", describeThrowable(t));
+                            }
+                            return;
+                        }
+
+                        avcConfig.reset();
+                        genHeaderSent = false;
+                        emittedFrameThisGen = false;
+                        sentDelayedSync = false;
+                        genStartMs = SystemClock.uptimeMillis();
+                        lastPollMs = genStartMs;
+                        Main.touchActivity();
+                        continue;
+                    }
+                }
+
+                // Honor any on-demand IDR request ('R') that arrived during pipeline start/reconfig
+                if (idrRequested.getAndSet(false)) {
+                    pipeline.requestSyncFrame();
+                }
+
+                // Delayed IDR fallback (+120ms) if static screen hasn't produced its initial frame yet
+                if (!emittedFrameThisGen && !sentDelayedSync && (nowMs - genStartMs) >= DELAYED_SYNC_MS) {
+                    sentDelayedSync = true;
+                    pipeline.requestSyncFrame();
+                }
+
+                int outIdx = pipeline.codec.dequeueOutputBuffer(info, DEQUEUE_TIMEOUT_US);
                 if (outIdx == MediaCodec.INFO_TRY_AGAIN_LATER) {
-                    // Heartbeat check if client disconnected
                     continue;
-                } else if (outIdx >= 0) {
-                    ByteBuffer buf = codec.getOutputBuffer(outIdx);
+                } else if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                    try {
+                        MediaFormat outFmt = pipeline.codec.getOutputFormat();
+                        if (avcConfig.updateFromFormat(outFmt) && !genHeaderSent && avcConfig.hasSps()) {
+                            emitConfigHeader(out, greetingSent, gen, encW, encH, curPhysW, curPhysH, curRot,
+                                    avcConfig.getCodecString());
+                            genHeaderSent = true;
+                            greetingSent = true;
+                        }
+                    } catch (Throwable ignored) {}
+                    continue;
+                } else if (outIdx < 0) {
+                    continue;
+                }
+
+                try {
+                    ByteBuffer buf = pipeline.codec.getOutputBuffer(outIdx);
                     if (buf != null && info.size > 0) {
+                        int size = info.size;
+                        if (size > scratch.length) {
+                            scratch = new byte[Math.max(size, scratch.length * 2)];
+                        }
                         buf.position(info.offset);
-                        buf.limit(info.offset + info.size);
-                        byte[] chunk = new byte[info.size];
-                        buf.get(chunk);
+                        buf.limit(info.offset + size);
+                        buf.get(scratch, 0, size);
 
                         if ((info.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0) {
-                            configBytes = chunk;
-                            if (!headerSent) {
-                                String codecTag = extractAvcCodecString(configBytes);
-                                String hdr = "{\"w\":" + encW
-                                        + ",\"h\":" + encH
-                                        + ",\"physW\":" + physW
-                                        + ",\"physH\":" + physH
-                                        + ",\"codec\":\"" + codecTag + "\"}\n";
-                                out.write(hdr.getBytes(StandardCharsets.UTF_8));
-                                out.flush();
-                                headerSent = true;
+                            avcConfig.updateFromAnnexB(scratch, size);
+                            if (!genHeaderSent && avcConfig.hasSps()) {
+                                emitConfigHeader(out, greetingSent, gen, encW, encH, curPhysW, curPhysH, curRot,
+                                        avcConfig.getCodecString());
+                                genHeaderSent = true;
+                                greetingSent = true;
                             }
                         } else {
-                            if (!headerSent) {
-                                String hdr = "{\"w\":" + encW
-                                        + ",\"h\":" + encH
-                                        + ",\"physW\":" + physW
-                                        + ",\"physH\":" + physH
-                                        + ",\"codec\":\"avc1.42e01f\"}\n";
-                                out.write(hdr.getBytes(StandardCharsets.UTF_8));
-                                out.flush();
-                                headerSent = true;
+                            if (!genHeaderSent) {
+                                emitConfigHeader(out, greetingSent, gen, encW, encH, curPhysW, curPhysH, curRot,
+                                        avcConfig.getCodecString());
+                                genHeaderSent = true;
+                                greetingSent = true;
                             }
 
                             boolean isKey = (info.flags & MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0;
-                            if (isKey && configBytes != null) {
-                                // Prepend Annex-B SPS+PPS before IDR slice so WebCodecs decodes immediately
-                                int totalLen = configBytes.length + chunk.length;
-                                out.writeByte(1);
-                                out.writeInt(totalLen);
-                                out.write(configBytes);
-                                out.write(chunk);
-                            } else {
-                                out.writeByte(isKey ? 1 : 0);
-                                out.writeInt(chunk.length);
-                                out.write(chunk);
+                            byte[] configBytes = isKey ? avcConfig.getCombinedAnnexB() : null;
+                            boolean prependCfg = isKey && configBytes != null && !containsSpsNearStart(scratch, size);
+                            int h264Len = (prependCfg ? configBytes.length : 0) + size;
+                            int payloadLen = 8 + h264Len;
+
+                            long ptsUs = info.presentationTimeUs >= 0L
+                                    ? info.presentationTimeUs
+                                    : (SystemClock.elapsedRealtimeNanos() / 1000L);
+                            if (ptsUs <= lastPtsUs) {
+                                ptsUs = lastPtsUs + 1L;
                             }
+                            lastPtsUs = ptsUs;
+
+                            out.writeByte(isKey ? PKT_KEYFRAME : PKT_DELTA);
+                            out.writeInt(payloadLen);
+                            out.writeLong(ptsUs);
+                            if (prependCfg) {
+                                out.write(configBytes);
+                            }
+                            out.write(scratch, 0, size);
                             out.flush();
+
+                            emittedFrameThisGen = true;
+                            Main.touchActivity();
                         }
                     }
-                    codec.releaseOutputBuffer(outIdx, false);
+                } finally {
+                    pipeline.codec.releaseOutputBuffer(outIdx, false);
                 }
             }
-        } catch (java.io.IOException ignored) {
-            // Normal disconnect when Live Deck browser tab closes
+        } catch (IOException ignored) {
+            // Normal disconnect when Live Deck closes
         } catch (Throwable t) {
             t.printStackTrace(System.err);
         } finally {
+            activePipelineRef.set(null);
+            if (watchers != null) {
+                watchers.unregisterQuietly();
+            }
+            if (pipeline != null) {
+                pipeline.closeQuietly();
+            }
+            try {
+                s.close();
+            } catch (Throwable ignored) {}
+        }
+    }
+
+    private static String buildConfigJson(int encW, int encH, int physW, int physH, int rot, String codecTag, int gen) {
+        return new JsonWriter(160)
+                .beginObj()
+                .kv("w", encW)
+                .kv("h", encH)
+                .kv("physW", physW)
+                .kv("physH", physH)
+                .kv("rotation", rot)
+                .kvAlways("codec", codecTag)
+                .kv("gen", gen)
+                .endObj()
+                .toString();
+    }
+
+    private static void emitConfigHeader(
+            DataOutputStream out,
+            boolean greetingSent,
+            int gen,
+            int encW,
+            int encH,
+            int physW,
+            int physH,
+            int rot,
+            String codecTag
+    ) throws IOException {
+        String json = buildConfigJson(encW, encH, physW, physH, rot, codecTag, gen);
+        if (!greetingSent) {
+            // Always send Line-1 newline-terminated JSON greeting first, even if early rotation bumped gen > 1
+            out.write((json + "\n").getBytes(StandardCharsets.UTF_8));
+            out.flush();
+        } else {
+            byte[] payload = json.getBytes(StandardCharsets.UTF_8);
+            out.writeByte(PKT_RECONFIG);
+            out.writeInt(payload.length);
+            out.write(payload);
+            out.flush();
+        }
+    }
+
+    private static void sendInitialError(DataOutputStream out, String code, String msg) {
+        try {
+            String json = new JsonWriter(192)
+                    .beginObj()
+                    .kvAlways("error", code)
+                    .kvAlways("message", msg)
+                    .endObj()
+                    .toString();
+            out.write((json + "\n").getBytes(StandardCharsets.UTF_8));
+            out.flush();
+        } catch (Throwable ignored) {}
+    }
+
+    private static void sendErrorPacket(DataOutputStream out, String code, String msg) {
+        try {
+            String json = new JsonWriter(192)
+                    .beginObj()
+                    .kvAlways("error", code)
+                    .kvAlways("message", msg)
+                    .endObj()
+                    .toString();
+            byte[] payload = json.getBytes(StandardCharsets.UTF_8);
+            out.writeByte(PKT_ERROR);
+            out.writeInt(payload.length);
+            out.write(payload);
+            out.flush();
+        } catch (Throwable ignored) {}
+    }
+
+    /**
+     * Computes 16px-aligned encoder dimensions preserving physical aspect ratio closely (min 16, longest <= maxEdge).
+     */
+    static int[] computeEncodedSize(int physW, int physH, int maxEdge) {
+        int safeW = Math.max(16, physW);
+        int safeH = Math.max(16, physH);
+        int longest = Math.max(safeW, safeH);
+        double scale = longest > maxEdge ? ((double) maxEdge / (double) longest) : 1.0;
+        int encW = Math.max(16, ((int) Math.round((safeW * scale) / 16.0)) * 16);
+        int encH = Math.max(16, ((int) Math.round((safeH * scale) / 16.0)) * 16);
+        int maxAligned = (maxEdge / 16) * 16;
+        if (encW > maxAligned) encW = maxAligned;
+        if (encH > maxAligned) encH = maxAligned;
+        return new int[]{encW, encH};
+    }
+
+    private static boolean containsSpsNearStart(byte[] data, int len) {
+        int limit = Math.min(len, 256);
+        for (int i = 0; i + 3 < limit; i++) {
+            if (data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1 && (data[i + 3] & 0x1F) == 7) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Tracks H.264 Annex-B SPS (NAL type 7) and PPS (NAL type 8) independently so a standalone
+     * repeat PPS buffer never overwrites or erases the cached SPS.
+     */
+    private static final class AvcConfigCache {
+        private byte[] cachedSps;
+        private byte[] cachedPps;
+        private byte[] fallbackConfig;
+
+        void reset() {
+            cachedSps = null;
+            cachedPps = null;
+            fallbackConfig = null;
+        }
+
+        boolean hasSps() {
+            return cachedSps != null;
+        }
+
+        boolean updateFromFormat(MediaFormat fmt) {
+            if (fmt == null) return false;
+            boolean updated = false;
+            ByteBuffer csd0 = fmt.getByteBuffer("csd-0");
+            ByteBuffer csd1 = fmt.getByteBuffer("csd-1");
+            if (csd0 != null) {
+                updated |= updateFromByteBuffer(csd0);
+            }
+            if (csd1 != null) {
+                updated |= updateFromByteBuffer(csd1);
+            }
+            return updated;
+        }
+
+        private boolean updateFromByteBuffer(ByteBuffer src) {
+            ByteBuffer dup = src.duplicate();
+            int rem = dup.remaining();
+            if (rem <= 0) return false;
+            byte[] tmp = new byte[rem];
+            dup.get(tmp);
+            return updateFromAnnexB(tmp, tmp.length);
+        }
+
+        boolean updateFromAnnexB(byte[] data, int len) {
+            if (data == null || len <= 0) return false;
+            boolean foundStartCode = false;
+            int prevNalStart = -1;
+            boolean updated = false;
+
+            int i = 0;
+            while (i < len) {
+                int scLen = 0;
+                if (i + 3 < len && data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 0 && data[i + 3] == 1) {
+                    scLen = 4;
+                } else if (i + 2 < len && data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1) {
+                    scLen = 3;
+                }
+                if (scLen > 0) {
+                    foundStartCode = true;
+                    if (prevNalStart >= 0 && i > prevNalStart) {
+                        updated |= ingestSingleNal(data, prevNalStart, i - prevNalStart);
+                    }
+                    prevNalStart = i + scLen;
+                    i = prevNalStart;
+                } else {
+                    i++;
+                }
+            }
+
+            if (foundStartCode) {
+                if (prevNalStart >= 0 && len > prevNalStart) {
+                    updated |= ingestSingleNal(data, prevNalStart, len - prevNalStart);
+                }
+            } else {
+                // Raw single NAL without Annex-B start code
+                updated |= ingestSingleNal(data, 0, len);
+            }
+            return updated;
+        }
+
+        private boolean ingestSingleNal(byte[] data, int offset, int nalLen) {
+            if (nalLen <= 0) return false;
+            int nalType = data[offset] & 0x1F;
+            byte[] prefixed = new byte[4 + nalLen];
+            prefixed[0] = 0;
+            prefixed[1] = 0;
+            prefixed[2] = 0;
+            prefixed[3] = 1;
+            System.arraycopy(data, offset, prefixed, 4, nalLen);
+
+            if (nalType == 7) {
+                cachedSps = prefixed;
+                return true;
+            } else if (nalType == 8) {
+                cachedPps = prefixed;
+                return true;
+            } else if (cachedSps == null && cachedPps == null) {
+                fallbackConfig = prefixed;
+                return true;
+            }
+            return false;
+        }
+
+        byte[] getCombinedAnnexB() {
+            if (cachedSps != null && cachedPps != null) {
+                byte[] out = new byte[cachedSps.length + cachedPps.length];
+                System.arraycopy(cachedSps, 0, out, 0, cachedSps.length);
+                System.arraycopy(cachedPps, 0, out, cachedSps.length, cachedPps.length);
+                return out;
+            }
+            if (cachedSps != null) return cachedSps;
+            if (cachedPps != null) return cachedPps;
+            return fallbackConfig;
+        }
+
+        String getCodecString() {
+            // cachedSps layout: [00, 00, 00, 01, nalHeader(0x67), profile_idc, constraint_flags, level_idc, ...]
+            if (cachedSps != null && cachedSps.length >= 8) {
+                int p = cachedSps[5] & 0xFF;
+                int c = cachedSps[6] & 0xFF;
+                int l = cachedSps[7] & 0xFF;
+                return String.format(Locale.ROOT, "avc1.%02x%02x%02x", p, c, l);
+            }
+            return "avc1.640028";
+        }
+    }
+
+    private static String describeThrowable(Throwable t) {
+        Throwable root = (t instanceof InvocationTargetException && t.getCause() != null)
+                ? t.getCause()
+                : t;
+        String msg = root.getMessage();
+        return root.getClass().getSimpleName() + (msg != null && !msg.isEmpty() ? ": " + msg : "");
+    }
+
+    private static final class ActiveSession {
+        final Socket socket;
+        final AtomicBoolean stopped = new AtomicBoolean(false);
+        final CountDownLatch exited = new CountDownLatch(1);
+
+        ActiveSession(Socket socket) {
+            this.socket = socket;
+        }
+
+        void requestStop() {
+            stopped.set(true);
+            try {
+                socket.close();
+            } catch (Throwable ignored) {}
+        }
+    }
+
+    /**
+     * Owns one generation of MediaCodec + InputSurface + CaptureDisplay (DisplayManager or SurfaceControl).
+     */
+    private static final class EncoderPipeline {
+        final MediaCodec codec;
+        final Surface inputSurface;
+        final CaptureDisplay captureDisplay;
+        private boolean closed = false;
+
+        private EncoderPipeline(MediaCodec codec, Surface inputSurface, CaptureDisplay captureDisplay) {
+            this.codec = codec;
+            this.inputSurface = inputSurface;
+            this.captureDisplay = captureDisplay;
+        }
+
+        static EncoderPipeline start(
+                int encW,
+                int encH,
+                int physW,
+                int physH,
+                int dispId,
+                int layerStack
+        ) throws Exception {
+            MediaCodec codec = null;
+            Surface surface = null;
+            CaptureDisplay capture = null;
+            try {
+                codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC);
+                MediaFormat format = buildEncoderFormat(encW, encH, true);
+                try {
+                    codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
+                } catch (Throwable firstErr) {
+                    // Retry without vendor-optional max-fps-to-encoder key if rejected
+                    codec.reset();
+                    MediaFormat fallbackFmt = buildEncoderFormat(encW, encH, false);
+                    codec.configure(fallbackFmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
+                }
+                surface = codec.createInputSurface();
+                capture = CaptureDisplay.create(encW, encH, physW, physH, dispId, layerStack, surface);
+                codec.start();
+
+                EncoderPipeline pipe = new EncoderPipeline(codec, surface, capture);
+                pipe.requestSyncFrame();
+                return pipe;
+            } catch (Exception e) {
+                if (capture != null) capture.closeQuietly();
+                if (codec != null) {
+                    try { codec.stop(); } catch (Throwable ignored) {}
+                    try { codec.release(); } catch (Throwable ignored) {}
+                }
+                if (surface != null) {
+                    try { surface.release(); } catch (Throwable ignored) {}
+                }
+                throw e;
+            }
+        }
+
+        private static MediaFormat buildEncoderFormat(int encW, int encH, boolean includeMaxFps) {
+            MediaFormat format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, encW, encH);
+            format.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
+            format.setInteger(MediaFormat.KEY_BIT_RATE, BIT_RATE);
+            format.setInteger(MediaFormat.KEY_FRAME_RATE, FRAME_RATE);
+            format.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, I_FRAME_INTERVAL_SEC);
+            // Intentionally omit KEY_REPEAT_PREVIOUS_FRAME_AFTER for true 0fps static-screen idle!
+            if (includeMaxFps) {
+                try {
+                    format.setFloat("max-fps-to-encoder", (float) FRAME_RATE);
+                } catch (Throwable ignored) {}
+            }
+            return format;
+        }
+
+        synchronized boolean requestSyncFrame() {
+            if (closed || codec == null) return false;
+            try {
+                Bundle syncReq = new Bundle();
+                syncReq.putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0);
+                codec.setParameters(syncReq);
+                return true;
+            } catch (Throwable ignored) {
+                return false;
+            }
+        }
+
+        synchronized void closeQuietly() {
+            if (closed) return;
+            closed = true;
+            if (captureDisplay != null) {
+                captureDisplay.closeQuietly();
+            }
+            if (codec != null) {
+                try { codec.stop(); } catch (Throwable ignored) {}
+                try { codec.release(); } catch (Throwable ignored) {}
+            }
+            if (inputSurface != null) {
+                try { inputSurface.release(); } catch (Throwable ignored) {}
+            }
+        }
+    }
+
+    /**
+     * Dual-path display mirror:
+     * - API 34+: DisplayManager.createVirtualDisplay(String, int, int, int, Surface)
+     * - API 29-33 fallback: SurfaceControl.createDisplay + transaction projection + destroyDisplay
+     */
+    private static final class CaptureDisplay {
+        private final VirtualDisplay virtualDisplay;
+        private final IBinder surfaceControlToken;
+
+        private CaptureDisplay(VirtualDisplay virtualDisplay, IBinder surfaceControlToken) {
+            this.virtualDisplay = virtualDisplay;
+            this.surfaceControlToken = surfaceControlToken;
+        }
+
+        static CaptureDisplay create(
+                int encW,
+                int encH,
+                int physW,
+                int physH,
+                int displayId,
+                int layerStack,
+                Surface surface
+        ) throws Exception {
+            Throwable dmError = null;
+
+            // Path 1: API 34+ DisplayManager.createVirtualDisplay(String, int, int, int, Surface)
+            if (Build.VERSION.SDK_INT >= 34) {
+                try {
+                    VirtualDisplay vd = createDisplayManagerMirror(encW, encH, displayId, surface);
+                    if (vd != null) {
+                        return new CaptureDisplay(vd, null);
+                    }
+                } catch (Throwable t) {
+                    dmError = t;
+                }
+            }
+
+            // Path 2: API 29-33 (or fallback) SurfaceControl virtual display
+            try {
+                IBinder token = createSurfaceControlMirror(encW, encH, physW, physH, layerStack, surface);
+                if (token != null) {
+                    return new CaptureDisplay(null, token);
+                }
+            } catch (Throwable scError) {
+                // On pre-34 OEM builds that backported DisplayManager.createVirtualDisplay, try it last
+                if (Build.VERSION.SDK_INT < 34) {
+                    try {
+                        VirtualDisplay vd = createDisplayManagerMirror(encW, encH, displayId, surface);
+                        if (vd != null) {
+                            return new CaptureDisplay(vd, null);
+                        }
+                    } catch (Throwable ignored) {}
+                }
+                String detail = "SurfaceControl=" + describeThrowable(scError);
+                if (dmError != null) {
+                    detail = "DisplayManager=" + describeThrowable(dmError) + "; " + detail;
+                }
+                throw new IllegalStateException("Mirror capture unavailable (" + detail + ")", scError);
+            }
+
+            throw new IllegalStateException("Mirror capture returned null handle");
+        }
+
+        private static VirtualDisplay createDisplayManagerMirror(
+                int encW, int encH, int displayId, Surface surface
+        ) throws Exception {
+            Class<?> dmCls = Class.forName("android.hardware.display.DisplayManager");
+            Method m = dmCls.getDeclaredMethod(
+                    "createVirtualDisplay",
+                    String.class,
+                    int.class,
+                    int.class,
+                    int.class,
+                    Surface.class
+            );
+            m.setAccessible(true);
+            return (VirtualDisplay) m.invoke(null, "droiddom-live", encW, encH, displayId, surface);
+        }
+
+        private static IBinder createSurfaceControlMirror(
+                int encW,
+                int encH,
+                int physW,
+                int physH,
+                int layerStack,
+                Surface surface
+        ) throws Exception {
+            Class<?> scCls = Class.forName("android.view.SurfaceControl");
+            Method createDisplay = scCls.getMethod("createDisplay", String.class, boolean.class);
+
+            IBinder token = null;
+            boolean wantSecure = (Process.myUid() == 0);
+            if (wantSecure) {
+                try {
+                    token = (IBinder) createDisplay.invoke(null, "droiddom-live", true);
+                } catch (Throwable ignored) {
+                    token = null;
+                }
+            }
+            if (token == null) {
+                token = (IBinder) createDisplay.invoke(null, "droiddom-live", false);
+            }
+            if (token == null) {
+                throw new IllegalStateException("SurfaceControl.createDisplay returned null");
+            }
+
+            try {
+                Method openTx = scCls.getMethod("openTransaction");
+                Method closeTx = scCls.getMethod("closeTransaction");
+                Method setSurface = scCls.getMethod("setDisplaySurface", IBinder.class, Surface.class);
+                Method setProjection = scCls.getMethod(
+                        "setDisplayProjection", IBinder.class, int.class, Rect.class, Rect.class);
+                Method setLayerStack = scCls.getMethod("setDisplayLayerStack", IBinder.class, int.class);
+
+                Rect physRect = new Rect(0, 0, Math.max(1, physW), Math.max(1, physH));
+                Rect encRect = new Rect(0, 0, Math.max(1, encW), Math.max(1, encH));
+
+                openTx.invoke(null);
+                try {
+                    setSurface.invoke(null, token, surface);
+                    setProjection.invoke(null, token, Surface.ROTATION_0, physRect, encRect);
+                    setLayerStack.invoke(null, token, layerStack);
+                } finally {
+                    closeTx.invoke(null);
+                }
+                return token;
+            } catch (Throwable t) {
+                destroySurfaceControlDisplay(token);
+                if (t instanceof Exception) throw (Exception) t;
+                throw new RuntimeException(t);
+            }
+        }
+
+        private static void destroySurfaceControlDisplay(IBinder token) {
+            if (token == null) return;
+            try {
+                Class<?> scCls = Class.forName("android.view.SurfaceControl");
+                scCls.getMethod("destroyDisplay", IBinder.class).invoke(null, token);
+            } catch (Throwable ignored) {}
+        }
+
+        void closeQuietly() {
             if (virtualDisplay != null) {
                 try {
                     virtualDisplay.release();
                 } catch (Throwable ignored) {}
             }
-            if (codec != null) {
-                try {
-                    codec.stop();
-                } catch (Throwable ignored) {}
-                try {
-                    codec.release();
-                } catch (Throwable ignored) {}
-            }
-            if (inputSurface != null) {
-                try {
-                    inputSurface.release();
-                } catch (Throwable ignored) {}
+            if (surfaceControlToken != null) {
+                destroySurfaceControlDisplay(surfaceControlToken);
             }
         }
-    }
-
-    private static VirtualDisplay createMirrorVirtualDisplay(int w, int h, int displayId, Surface surface) throws Exception {
-        Class<?> dmCls = Class.forName("android.hardware.display.DisplayManager");
-        Method m = dmCls.getDeclaredMethod(
-                "createVirtualDisplay",
-                String.class,
-                int.class,
-                int.class,
-                int.class,
-                Surface.class
-        );
-        m.setAccessible(true);
-        return (VirtualDisplay) m.invoke(null, "droiddom-live", w, h, displayId, surface);
     }
 
     /**
-     * Parses Annex-B SPS NAL unit (0x67) to construct exact RFC 6381 `avc1.PPCCLL` codec string.
+     * Layers 1 & 2 of the tri-layer rotation/display watcher:
+     * 1. IWindowManager.watchRotation via Proxy + Binder.onTransact (instant <5ms rotation push)
+     * 2. DisplayManagerGlobal.registerDisplayListener on CompatBridge's live HandlerThread (foldables/resize)
      */
-    private static String extractAvcCodecString(byte[] annexB) {
-        for (int i = 0; i + 6 < annexB.length; i++) {
-            // Match 00 00 01 67 or 00 00 00 01 67
-            if (annexB[i] == 0 && annexB[i + 1] == 0 && annexB[i + 2] == 1 && (annexB[i + 3] & 0x1F) == 7) {
-                int p = annexB[i + 4] & 0xFF;
-                int c = annexB[i + 5] & 0xFF;
-                int l = annexB[i + 6] & 0xFF;
-                return String.format("avc1.%02x%02x%02x", p, c, l);
+    private static final class DisplayWatchers {
+        private final Object windowManager;
+        private final Class<?> rotationWatcherIface;
+        private final Object rotationWatcherProxy;
+
+        private final Object displayManagerGlobal;
+        private final DisplayManager.DisplayListener displayListener;
+
+        private DisplayWatchers(
+                Object windowManager,
+                Class<?> rotationWatcherIface,
+                Object rotationWatcherProxy,
+                Object displayManagerGlobal,
+                DisplayManager.DisplayListener displayListener
+        ) {
+            this.windowManager = windowManager;
+            this.rotationWatcherIface = rotationWatcherIface;
+            this.rotationWatcherProxy = rotationWatcherProxy;
+            this.displayManagerGlobal = displayManagerGlobal;
+            this.displayListener = displayListener;
+        }
+
+        static DisplayWatchers register(CompatBridge bridge, final int dispId, final AtomicBoolean displayChanged) {
+            Object wm = CompatBridge.getWindowManagerService();
+            Class<?> rwIface = null;
+            Object rwProxy = null;
+
+            // Layer 1: IWindowManager.watchRotation
+            if (wm != null) {
+                try {
+                    final String descriptor = "android.view.IRotationWatcher";
+                    final Binder binder = new Binder() {
+                        @Override
+                        protected boolean onTransact(int code, Parcel data, Parcel reply, int flags)
+                                throws RemoteException {
+                            if (code == INTERFACE_TRANSACTION) {
+                                if (reply != null) {
+                                    reply.writeString(descriptor);
+                                }
+                                return true;
+                            }
+                            if (code == FIRST_CALL_TRANSACTION) {
+                                try {
+                                    data.enforceInterface(descriptor);
+                                    data.readInt(); // new rotation
+                                } catch (Throwable ignored) {}
+                                displayChanged.set(true);
+                                return true;
+                            }
+                            return super.onTransact(code, data, reply, flags);
+                        }
+                    };
+
+                    rwIface = Class.forName(descriptor);
+                    Object proxy = Proxy.newProxyInstance(
+                            rwIface.getClassLoader(),
+                            new Class<?>[]{rwIface},
+                            new InvocationHandler() {
+                                @Override
+                                public Object invoke(Object p, Method method, Object[] args) {
+                                    String name = method.getName();
+                                    if ("asBinder".equals(name)) return binder;
+                                    if ("onRotationChanged".equals(name)) {
+                                        displayChanged.set(true);
+                                        return null;
+                                    }
+                                    if ("toString".equals(name)) return "DroidDomRotationWatcher";
+                                    if ("hashCode".equals(name)) return System.identityHashCode(p);
+                                    if ("equals".equals(name)) return args != null && args.length == 1 && args[0] == p;
+                                    return null;
+                                }
+                            }
+                    );
+
+                    boolean registered = false;
+                    try {
+                        Method watch2 = wm.getClass().getMethod("watchRotation", rwIface, int.class);
+                        watch2.invoke(wm, proxy, dispId);
+                        registered = true;
+                    } catch (NoSuchMethodException ignored) {
+                        Method watch1 = wm.getClass().getMethod("watchRotation", rwIface);
+                        watch1.invoke(wm, proxy);
+                        registered = true;
+                    }
+                    if (registered) {
+                        rwProxy = proxy;
+                    }
+                } catch (Throwable ignored) {
+                    rwProxy = null;
+                }
+            }
+
+            // Layer 2: DisplayManagerGlobal.registerDisplayListener (probes Handler & Executor overloads)
+            Object dmg = CompatBridge.getDisplayManagerGlobal();
+            DisplayManager.DisplayListener registeredListener = null;
+            if (dmg != null) {
+                try {
+                    final Handler handler = bridge.getBinderHandler();
+                    final Executor executor = new Executor() {
+                        @Override
+                        public void execute(Runnable command) {
+                            handler.post(command);
+                        }
+                    };
+                    DisplayManager.DisplayListener listener = new DisplayManager.DisplayListener() {
+                        @Override
+                        public void onDisplayAdded(int id) {
+                            if (id == dispId) displayChanged.set(true);
+                        }
+
+                        @Override
+                        public void onDisplayRemoved(int id) {
+                            if (id == dispId) displayChanged.set(true);
+                        }
+
+                        @Override
+                        public void onDisplayChanged(int id) {
+                            if (id == dispId) displayChanged.set(true);
+                        }
+                    };
+
+                    if (invokeRegisterDisplayListener(dmg, listener, handler, executor)) {
+                        registeredListener = listener;
+                    }
+                } catch (Throwable ignored) {
+                    registeredListener = null;
+                }
+            }
+
+            return new DisplayWatchers(wm, rwIface, rwProxy, dmg, registeredListener);
+        }
+
+        private static boolean invokeRegisterDisplayListener(
+                Object dmg,
+                DisplayManager.DisplayListener listener,
+                Handler handler,
+                Executor executor
+        ) {
+            // EVENT_FLAG_DISPLAY_ADDED (1) | REMOVED (2) | CHANGED (4) = 7L
+            long eventsMask = 7L;
+            Method[] methods = dmg.getClass().getMethods();
+            for (Method m : methods) {
+                if (!"registerDisplayListener".equals(m.getName())) continue;
+                Class<?>[] pts = m.getParameterTypes();
+                if (pts.length < 2 || pts[0] != DisplayManager.DisplayListener.class) continue;
+                Object[] args = new Object[pts.length];
+                args[0] = listener;
+                boolean matched = true;
+                for (int i = 1; i < pts.length; i++) {
+                    Class<?> t = pts[i];
+                    if (t == Handler.class) {
+                        args[i] = handler;
+                    } else if (t == Executor.class) {
+                        args[i] = executor;
+                    } else if (t == long.class) {
+                        args[i] = eventsMask;
+                    } else if (t == String.class) {
+                        args[i] = "com.android.shell";
+                    } else if (t == boolean.class) {
+                        args[i] = false;
+                    } else {
+                        matched = false;
+                        break;
+                    }
+                }
+                if (!matched) continue;
+                try {
+                    m.invoke(dmg, args);
+                    return true;
+                } catch (Throwable ignored) {}
+            }
+            return false;
+        }
+
+        void unregisterQuietly() {
+            if (windowManager != null && rotationWatcherIface != null && rotationWatcherProxy != null) {
+                try {
+                    Method rm = windowManager.getClass().getMethod("removeRotationWatcher", rotationWatcherIface);
+                    rm.invoke(windowManager, rotationWatcherProxy);
+                } catch (Throwable ignored) {}
+            }
+            if (displayManagerGlobal != null && displayListener != null) {
+                try {
+                    Method unreg = displayManagerGlobal.getClass().getMethod(
+                            "unregisterDisplayListener", DisplayManager.DisplayListener.class);
+                    unreg.invoke(displayManagerGlobal, displayListener);
+                } catch (Throwable ignored) {}
             }
         }
-        return "avc1.640028";
     }
 }

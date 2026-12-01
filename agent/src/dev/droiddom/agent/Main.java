@@ -3,6 +3,8 @@ package dev.droiddom.agent;
 import android.graphics.Rect;
 import android.os.Build;
 import android.os.Process;
+import android.os.SystemClock;
+import android.util.Base64;
 import android.view.accessibility.AccessibilityNodeInfo;
 
 import java.io.BufferedReader;
@@ -13,6 +15,8 @@ import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
+import java.util.Locale;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Resident multi-display, Flutter & WebView-aware Android UI automation server.
@@ -20,7 +24,18 @@ import java.util.List;
  * strict SELinux Enforcing boundaries even when the daemon runs under KernelSU 4.x / APatch (u:r:su:s0).
  */
 public final class Main {
+    public static final String AGENT_VERSION = "0.4.0";
     private static final int DEFAULT_PORT = 27918;
+    private static final long DEFAULT_IDLE_TIMEOUT_SEC = 1800L;
+
+    // Separate input-injection lock so long gestures never starve `ping`, `info`, or `snapshot`
+    private static final Object INPUT_LOCK = new Object();
+    private static final AtomicBoolean SHUTTING_DOWN = new AtomicBoolean(false);
+    private static volatile long sLastActivityMs = SystemClock.elapsedRealtime();
+
+    static void touchActivity() {
+        sLastActivityMs = SystemClock.elapsedRealtime();
+    }
 
     public static void main(String[] args) {
         boolean oneshot = false;
@@ -34,7 +49,7 @@ public final class Main {
                 System.out.print(CompatBridge.getClipboardText());
                 return;
             } else if ("--clip-set".equals(a) && i + 1 < args.length) {
-                byte[] decoded = android.util.Base64.decode(args[++i], android.util.Base64.DEFAULT);
+                byte[] decoded = Base64.decode(args[++i], Base64.DEFAULT);
                 boolean ok = CompatBridge.setClipboardText(new String(decoded, StandardCharsets.UTF_8));
                 System.out.print(ok ? "OK" : "ERR");
                 return;
@@ -49,8 +64,15 @@ public final class Main {
             }
         }
 
+        final String envTok = System.getenv("DROIDDOM_TOKEN");
+        final String authToken = (envTok != null && !envTok.isEmpty()) ? envTok : null;
+        final long idleTimeoutSec = parseIdleTimeoutSec();
+
         CompatBridge bridge = null;
+        ScreenStreamer streamer = null;
+        ServerSocket server = null;
         try {
+            touchActivity();
             bridge = new CompatBridge(nonTool);
             TreeCollector collector = new TreeCollector(bridge);
 
@@ -59,71 +81,258 @@ public final class Main {
                 return;
             }
 
-            ScreenStreamer streamer = new ScreenStreamer(bridge, port + 1);
+            streamer = new ScreenStreamer(bridge, port + 1);
             streamer.startBackgroundAcceptLoop();
 
-            try (ServerSocket server = new ServerSocket(port, 32, InetAddress.getByName("127.0.0.1"))) {
-                server.setReuseAddress(true);
-                System.out.println("DROIDDOM_READY port=" + port + " " + CompatBridge.getCapabilitySummary());
-                System.out.flush();
+            server = new ServerSocket(port, 32, InetAddress.getByName("127.0.0.1"));
+            server.setReuseAddress(true);
 
-                while (true) {
-                    final Socket client = server.accept();
-                    client.setTcpNoDelay(true);
-                    final CompatBridge b = bridge;
-                    final TreeCollector col = collector;
-                    Thread worker = new Thread(new Runnable() {
-                        @Override
-                        public void run() {
-                            handleClient(client, b, col);
-                        }
-                    }, "DroidDomCmdWorker");
-                    worker.setDaemon(true);
-                    worker.start();
+            final CompatBridge fBridge = bridge;
+            final ScreenStreamer fStreamer = streamer;
+            final ServerSocket fServer = server;
+            final TreeCollector fCollector = collector;
+
+            if (idleTimeoutSec > 0L) {
+                startIdleWatchdog(idleTimeoutSec, fBridge, fStreamer, fServer);
+            }
+
+            System.out.println("DROIDDOM_READY port=" + port
+                    + " version=" + AGENT_VERSION
+                    + " auth=" + (authToken != null)
+                    + " " + CompatBridge.getCapabilitySummary());
+            System.out.flush();
+
+            while (!SHUTTING_DOWN.get() && !server.isClosed()) {
+                final Socket client;
+                try {
+                    client = server.accept();
+                } catch (Throwable acceptErr) {
+                    if (SHUTTING_DOWN.get() || server.isClosed()) {
+                        break;
+                    }
+                    continue;
                 }
+                client.setTcpNoDelay(true);
+                Thread worker = new Thread(new Runnable() {
+                    @Override
+                    public void run() {
+                        handleClient(client, fBridge, fCollector, fStreamer, fServer, authToken);
+                    }
+                }, "DroidDomCmdWorker");
+                worker.setDaemon(true);
+                worker.start();
             }
         } catch (Throwable t) {
-            t.printStackTrace(System.err);
-            System.exit(1);
+            if (!SHUTTING_DOWN.get()) {
+                t.printStackTrace(System.err);
+                System.exit(1);
+            }
         } finally {
+            if (streamer != null) {
+                streamer.shutdown();
+            }
+            if (server != null) {
+                try {
+                    server.close();
+                } catch (Throwable ignored) {}
+            }
             if (bridge != null) {
                 bridge.close();
             }
         }
     }
 
-    private static void handleClient(Socket client, CompatBridge bridge, TreeCollector collector) {
+    private static long parseIdleTimeoutSec() {
+        String raw = System.getenv("DROIDDOM_IDLE_TIMEOUT_SEC");
+        if (raw == null || raw.trim().isEmpty()) {
+            return DEFAULT_IDLE_TIMEOUT_SEC;
+        }
+        try {
+            return Long.parseLong(raw.trim());
+        } catch (NumberFormatException ignored) {
+            return DEFAULT_IDLE_TIMEOUT_SEC;
+        }
+    }
+
+    private static void startIdleWatchdog(
+            final long timeoutSec,
+            final CompatBridge bridge,
+            final ScreenStreamer streamer,
+            final ServerSocket server
+    ) {
+        final long timeoutMs = timeoutSec * 1000L;
+        final long checkIntervalMs = Math.max(1000L, Math.min(15_000L, timeoutMs / 4L));
+        Thread watchdog = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                while (!SHUTTING_DOWN.get()) {
+                    try {
+                        Thread.sleep(checkIntervalMs);
+                    } catch (InterruptedException e) {
+                        return;
+                    }
+                    if (streamer.hasActiveSession()) {
+                        touchActivity();
+                        continue;
+                    }
+                    long idleMs = SystemClock.elapsedRealtime() - sLastActivityMs;
+                    if (idleMs >= timeoutMs) {
+                        initiateCleanShutdown(bridge, streamer, server);
+                        return;
+                    }
+                }
+            }
+        }, "DroidDomIdleWatchdog");
+        watchdog.setDaemon(true);
+        watchdog.start();
+    }
+
+    private static void initiateCleanShutdown(
+            CompatBridge bridge,
+            ScreenStreamer streamer,
+            ServerSocket server
+    ) {
+        if (!SHUTTING_DOWN.compareAndSet(false, true)) {
+            return;
+        }
+        try {
+            if (streamer != null) streamer.shutdown();
+        } catch (Throwable ignored) {}
+        try {
+            if (server != null) server.close();
+        } catch (Throwable ignored) {}
+        try {
+            if (bridge != null) bridge.close();
+        } catch (Throwable ignored) {}
+        System.exit(0);
+    }
+
+    private static void handleClient(
+            Socket client,
+            CompatBridge bridge,
+            TreeCollector collector,
+            ScreenStreamer streamer,
+            ServerSocket server,
+            String authToken
+    ) {
         try (
             Socket c = client;
             BufferedReader in = new BufferedReader(new InputStreamReader(c.getInputStream(), StandardCharsets.UTF_8));
             OutputStreamWriter out = new OutputStreamWriter(c.getOutputStream(), StandardCharsets.UTF_8)
         ) {
+            boolean authenticated = (authToken == null);
             String line;
             while ((line = in.readLine()) != null) {
-                line = line.trim();
-                if (line.isEmpty()) continue;
-                String resp;
-                synchronized (collector) {
-                    resp = dispatchCommand(line, bridge, collector);
+                line = stripCrLf(line);
+                if (line.trim().isEmpty()) continue;
+
+                if (!authenticated) {
+                    String provided = extractAuthToken(line);
+                    if (provided != null && ScreenStreamer.constantTimeEquals(provided, authToken)) {
+                        authenticated = true;
+                        touchActivity();
+                        out.write("{\"ok\":true,\"auth\":true}\n");
+                        out.flush();
+                        continue;
+                    } else {
+                        out.write("{\"ok\":false,\"err\":\"AUTH_REQUIRED\"}\n");
+                        out.flush();
+                        return;
+                    }
                 }
+
+                touchActivity();
+
+                // Allow harmless `auth <token>` even if daemon has no token configured
+                if (line.startsWith("auth ") || line.startsWith("auth\t")) {
+                    out.write("{\"ok\":true,\"auth\":true}\n");
+                    out.flush();
+                    continue;
+                }
+
+                if ("quit".equals(line)) {
+                    out.write("{\"ok\":true,\"bye\":true}\n");
+                    out.flush();
+                    initiateCleanShutdown(bridge, streamer, server);
+                    return;
+                }
+
+                String resp = dispatchCommand(line, bridge, collector);
                 out.write(resp);
                 out.write('\n');
                 out.flush();
-                if (line.startsWith("quit")) {
-                    System.exit(0);
-                }
             }
         } catch (Throwable ignored) {}
     }
 
+    private static String stripCrLf(String s) {
+        int end = s.length();
+        while (end > 0 && (s.charAt(end - 1) == '\r' || s.charAt(end - 1) == '\n')) {
+            end--;
+        }
+        return end == s.length() ? s : s.substring(0, end);
+    }
+
+    private static String extractAuthToken(String line) {
+        if (line.startsWith("auth ")) {
+            return line.substring(5).trim();
+        }
+        if (line.startsWith("auth\t")) {
+            return line.substring(5).trim();
+        }
+        return null;
+    }
+
+    private static String[] splitCommand(String cmdLine) {
+        if (cmdLine.indexOf('\t') >= 0) {
+            return cmdLine.split("\t", -1);
+        }
+        return cmdLine.trim().split("\\s+");
+    }
+
+    private static long parseOptionalEpoch(String[] parts, int idx) {
+        if (parts.length <= idx || parts[idx] == null || parts[idx].trim().isEmpty()) {
+            return 0L;
+        }
+        return Long.parseLong(parts[idx].trim());
+    }
+
+    private static String decodeBase64Utf8(String b64) {
+        if (b64 == null || b64.isEmpty()) return "";
+        byte[] decoded = Base64.decode(b64, Base64.DEFAULT);
+        return new String(decoded, StandardCharsets.UTF_8);
+    }
+
+    private static String staleRefJson(long expectedEpoch, long gotEpoch) {
+        return new JsonWriter(128)
+                .beginObj()
+                .kv("ok", false)
+                .kvAlways("err", "STALE_REF")
+                .kv("expectedEpoch", expectedEpoch)
+                .kv("gotEpoch", gotEpoch)
+                .endObj()
+                .toString();
+    }
+
     private static String dispatchCommand(String cmdLine, CompatBridge bridge, TreeCollector collector) {
         try {
-            String[] parts = cmdLine.split("\t", -1);
+            String[] parts = splitCommand(cmdLine);
+            if (parts.length == 0) return err("Empty command");
             String op = parts[0];
 
             switch (op) {
-                case "ping":
-                    return "{\"ok\":true,\"pong\":true}";
+                // Fast lock-free commands (OUTSIDE synchronized(collector) and INPUT_LOCK)
+                case "ping": {
+                    return new JsonWriter(192)
+                            .beginObj()
+                            .kv("ok", true)
+                            .kv("pong", true)
+                            .kvAlways("serial", CompatBridge.getSerialNo())
+                            .kvAlways("agentVersion", AGENT_VERSION)
+                            .kv("epoch", collector.getSnapshotEpoch())
+                            .endObj()
+                            .toString();
+                }
 
                 case "info": {
                     int activeDisp = bridge.resolveActiveDisplayId(-1);
@@ -134,9 +343,12 @@ public final class Main {
                         if (i > 0) dispSb.append(',');
                         dispSb.append(allIds[i]);
                     }
-                    JsonWriter jw = new JsonWriter(512);
+                    JsonWriter jw = new JsonWriter(640);
                     jw.beginObj()
                             .kv("ok", true)
+                            .kvAlways("serial", CompatBridge.getSerialNo())
+                            .kvAlways("agentVersion", AGENT_VERSION)
+                            .kv("epoch", collector.getSnapshotEpoch())
                             .kv("sdk", Build.VERSION.SDK_INT)
                             .kv("release", Build.VERSION.RELEASE)
                             .kv("model", Build.MODEL)
@@ -158,11 +370,6 @@ public final class Main {
                     return jw.toString();
                 }
 
-                case "wake": {
-                    String afterState = bridge.wakeAndDismissIfPossible();
-                    return "{\"ok\":true,\"screenState\":\"" + afterState + "\"}";
-                }
-
                 case "webviews": {
                     List<CompatBridge.WebViewEndpoint> eps = CompatBridge.discoverWebViewEndpoints();
                     JsonWriter jw = new JsonWriter(512);
@@ -177,79 +384,6 @@ public final class Main {
                     }
                     jw.endArr().comma().endObj();
                     return jw.toString();
-                }
-
-                case "snapshot": {
-                    int reqDisp = parts.length > 1 && !parts[1].isEmpty() ? Integer.parseInt(parts[1]) : -1;
-                    boolean wake = parts.length > 2 && "1".equals(parts[2]);
-                    return collector.captureSnapshotJson(reqDisp, wake);
-                }
-
-                case "click_node": {
-                    int rawId = Integer.parseInt(parts[1]);
-                    AccessibilityNodeInfo node = collector.getNode(rawId);
-                    if (node == null) return err("Node not in live cache: " + rawId);
-                    boolean ok = findClickableSelfOrAncestor(node, false);
-                    String method = "performAction";
-                    if (!ok) {
-                        Rect r = new Rect();
-                        node.getBoundsInScreen(r);
-                        ok = bridge.injectTap(r.exactCenterX(), r.exactCenterY());
-                        method = "injectTapFallback";
-                    }
-                    return "{\"ok\":" + ok + ",\"method\":\"" + method + "\"}";
-                }
-
-                case "long_click_node": {
-                    int rawId = Integer.parseInt(parts[1]);
-                    AccessibilityNodeInfo node = collector.getNode(rawId);
-                    if (node == null) return err("Node not in live cache: " + rawId);
-                    boolean ok = findClickableSelfOrAncestor(node, true);
-                    return "{\"ok\":" + ok + "}";
-                }
-
-                case "set_text": {
-                    int rawId = Integer.parseInt(parts[1]);
-                    String text = parts.length > 2 ? parts[2] : "";
-                    AccessibilityNodeInfo node = collector.getNode(rawId);
-                    if (node == null) return err("Node not in live cache: " + rawId);
-                    boolean ok = bridge.setNodeTextSmart(node, text);
-                    return "{\"ok\":" + ok + "}";
-                }
-
-                case "scroll_node": {
-                    int rawId = Integer.parseInt(parts[1]);
-                    boolean forward = parts.length < 3 || !"backward".equalsIgnoreCase(parts[2]);
-                    AccessibilityNodeInfo node = collector.getNode(rawId);
-                    if (node == null) return err("Node not in live cache: " + rawId);
-                    int action = forward
-                            ? AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
-                            : AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD;
-                    boolean ok = performScrollSelfOrAncestor(node, action);
-                    return "{\"ok\":" + ok + "}";
-                }
-
-                case "tap": {
-                    float x = Float.parseFloat(parts[1]);
-                    float y = Float.parseFloat(parts[2]);
-                    boolean ok = bridge.injectTap(x, y);
-                    return "{\"ok\":" + ok + "}";
-                }
-
-                case "swipe": {
-                    float x1 = Float.parseFloat(parts[1]);
-                    float y1 = Float.parseFloat(parts[2]);
-                    float x2 = Float.parseFloat(parts[3]);
-                    float y2 = Float.parseFloat(parts[4]);
-                    int ms = parts.length > 5 ? Integer.parseInt(parts[5]) : 280;
-                    boolean ok = bridge.injectSwipe(x1, y1, x2, y2, ms);
-                    return "{\"ok\":" + ok + "}";
-                }
-
-                case "key": {
-                    int keyCode = Integer.parseInt(parts[1]);
-                    boolean ok = bridge.injectKeyCode(keyCode);
-                    return "{\"ok\":" + ok + "}";
                 }
 
                 case "screenshot": {
@@ -271,14 +405,208 @@ public final class Main {
 
                 case "clip_set": {
                     String b64 = parts.length > 1 ? parts[1] : "";
-                    byte[] decoded = android.util.Base64.decode(b64, android.util.Base64.DEFAULT);
-                    String txt = new String(decoded, StandardCharsets.UTF_8);
+                    String txt = decodeBase64Utf8(b64);
                     boolean ok = CompatBridge.setClipboardText(txt);
                     return "{\"ok\":" + ok + "}";
                 }
 
-                case "quit":
-                    return "{\"ok\":true,\"bye\":true}";
+                // Snapshot & node-table commands (synchronized on collector ONLY)
+                case "snapshot": {
+                    int reqDisp = parts.length > 1 && !parts[1].isEmpty() ? Integer.parseInt(parts[1]) : -1;
+                    boolean wake = parts.length > 2 && "1".equals(parts[2]);
+                    return collector.collectSnapshotJson(reqDisp, wake, false);
+                }
+
+                case "snapshot_readonly":
+                case "xray": {
+                    int reqDisp = parts.length > 1 && !parts[1].isEmpty() ? Integer.parseInt(parts[1]) : -1;
+                    return collector.collectSnapshotJson(reqDisp, false, true);
+                }
+
+                case "click_node": {
+                    int rawId = Integer.parseInt(parts[1]);
+                    long gotEpoch = parseOptionalEpoch(parts, 2);
+                    AccessibilityNodeInfo node;
+                    synchronized (collector) {
+                        long curEpoch = collector.getSnapshotEpoch();
+                        if (gotEpoch > 0L && gotEpoch != curEpoch) {
+                            return staleRefJson(curEpoch, gotEpoch);
+                        }
+                        node = collector.getNode(rawId);
+                    }
+                    if (node == null) return err("Node not in live cache: " + rawId);
+                    boolean ok = findClickableSelfOrAncestor(node, false);
+                    String method = "performAction";
+                    if (!ok) {
+                        Rect r = new Rect();
+                        node.getBoundsInScreen(r);
+                        synchronized (INPUT_LOCK) {
+                            ok = bridge.injectTap(r.exactCenterX(), r.exactCenterY());
+                        }
+                        method = "injectTapFallback";
+                    }
+                    return "{\"ok\":" + ok + ",\"method\":\"" + method + "\"}";
+                }
+
+                case "long_click_node": {
+                    int rawId = Integer.parseInt(parts[1]);
+                    long gotEpoch = parseOptionalEpoch(parts, 2);
+                    AccessibilityNodeInfo node;
+                    synchronized (collector) {
+                        long curEpoch = collector.getSnapshotEpoch();
+                        if (gotEpoch > 0L && gotEpoch != curEpoch) {
+                            return staleRefJson(curEpoch, gotEpoch);
+                        }
+                        node = collector.getNode(rawId);
+                    }
+                    if (node == null) return err("Node not in live cache: " + rawId);
+                    boolean ok = findClickableSelfOrAncestor(node, true);
+                    return "{\"ok\":" + ok + "}";
+                }
+
+                case "set_text": {
+                    int rawId = Integer.parseInt(parts[1]);
+                    String b64 = parts.length > 2 ? parts[2] : "";
+                    long gotEpoch = parseOptionalEpoch(parts, 3);
+                    String text = decodeBase64Utf8(b64);
+                    AccessibilityNodeInfo node;
+                    synchronized (collector) {
+                        long curEpoch = collector.getSnapshotEpoch();
+                        if (gotEpoch > 0L && gotEpoch != curEpoch) {
+                            return staleRefJson(curEpoch, gotEpoch);
+                        }
+                        node = collector.getNode(rawId);
+                    }
+                    if (node == null) return err("Node not in live cache: " + rawId);
+                    boolean ok = bridge.setNodeTextSmart(node, text);
+                    return "{\"ok\":" + ok + "}";
+                }
+
+                case "scroll_node": {
+                    int rawId = Integer.parseInt(parts[1]);
+                    String dir = (parts.length > 2 && !parts[2].isEmpty())
+                            ? parts[2].trim().toLowerCase(Locale.ROOT)
+                            : "forward";
+                    long gotEpoch = parseOptionalEpoch(parts, 3);
+
+                    int primaryAction;
+                    int fallbackAction;
+                    switch (dir) {
+                        case "down":
+                            primaryAction = AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_DOWN.getId();
+                            fallbackAction = AccessibilityNodeInfo.ACTION_SCROLL_FORWARD;
+                            break;
+                        case "up":
+                            primaryAction = AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_UP.getId();
+                            fallbackAction = AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD;
+                            break;
+                        case "right":
+                            primaryAction = AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_RIGHT.getId();
+                            fallbackAction = AccessibilityNodeInfo.ACTION_SCROLL_FORWARD;
+                            break;
+                        case "left":
+                            primaryAction = AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_LEFT.getId();
+                            fallbackAction = AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD;
+                            break;
+                        case "forward":
+                            primaryAction = AccessibilityNodeInfo.ACTION_SCROLL_FORWARD;
+                            fallbackAction = AccessibilityNodeInfo.ACTION_SCROLL_FORWARD;
+                            break;
+                        case "backward":
+                            primaryAction = AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD;
+                            fallbackAction = AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD;
+                            break;
+                        default:
+                            return err("Invalid scroll direction: " + dir);
+                    }
+
+                    AccessibilityNodeInfo node;
+                    synchronized (collector) {
+                        long curEpoch = collector.getSnapshotEpoch();
+                        if (gotEpoch > 0L && gotEpoch != curEpoch) {
+                            return staleRefJson(curEpoch, gotEpoch);
+                        }
+                        node = collector.getNode(rawId);
+                    }
+                    if (node == null) return err("Node not in live cache: " + rawId);
+                    boolean ok = performScrollSelfOrAncestor(node, primaryAction, fallbackAction);
+                    return "{\"ok\":" + ok + "}";
+                }
+
+                // Input-injection commands (serialized on INPUT_LOCK, independent of collector)
+                case "wake": {
+                    String afterState;
+                    synchronized (INPUT_LOCK) {
+                        afterState = bridge.wakeAndDismissIfPossible();
+                    }
+                    return "{\"ok\":true,\"screenState\":\"" + afterState + "\"}";
+                }
+
+                case "tap": {
+                    float x = Float.parseFloat(parts[1]);
+                    float y = Float.parseFloat(parts[2]);
+                    boolean ok;
+                    synchronized (INPUT_LOCK) {
+                        ok = bridge.injectTap(x, y);
+                    }
+                    return "{\"ok\":" + ok + "}";
+                }
+
+                case "long_press": {
+                    int x = Math.round(Float.parseFloat(parts[1]));
+                    int y = Math.round(Float.parseFloat(parts[2]));
+                    int rawMs = parts.length > 3 && !parts[3].isEmpty() ? Integer.parseInt(parts[3]) : 600;
+                    int ms = Math.max(100, Math.min(5000, rawMs));
+                    boolean ok;
+                    synchronized (INPUT_LOCK) {
+                        ok = bridge.injectLongPress(x, y, ms);
+                    }
+                    return "{\"ok\":" + ok + "}";
+                }
+
+                case "swipe": {
+                    float x1 = Float.parseFloat(parts[1]);
+                    float y1 = Float.parseFloat(parts[2]);
+                    float x2 = Float.parseFloat(parts[3]);
+                    float y2 = Float.parseFloat(parts[4]);
+                    int rawMs = parts.length > 5 && !parts[5].isEmpty() ? Integer.parseInt(parts[5]) : 280;
+                    int ms = Math.max(30, Math.min(5000, rawMs));
+                    boolean ok;
+                    synchronized (INPUT_LOCK) {
+                        ok = bridge.injectSwipe(x1, y1, x2, y2, ms);
+                    }
+                    return "{\"ok\":" + ok + "}";
+                }
+
+                case "touch": {
+                    String action = parts[1];
+                    int x = Math.round(Float.parseFloat(parts[2]));
+                    int y = Math.round(Float.parseFloat(parts[3]));
+                    boolean ok;
+                    synchronized (INPUT_LOCK) {
+                        ok = bridge.injectTouch(action, x, y);
+                    }
+                    return "{\"ok\":" + ok + "}";
+                }
+
+                case "key": {
+                    int keyCode = Integer.parseInt(parts[1]);
+                    boolean ok;
+                    synchronized (INPUT_LOCK) {
+                        ok = bridge.injectKeyCode(keyCode);
+                    }
+                    return "{\"ok\":" + ok + "}";
+                }
+
+                case "text": {
+                    String b64 = parts.length > 1 ? parts[1] : "";
+                    String txt = decodeBase64Utf8(b64);
+                    boolean ok;
+                    synchronized (INPUT_LOCK) {
+                        ok = bridge.injectTextAtFocus(txt);
+                    }
+                    return "{\"ok\":" + ok + "}";
+                }
 
                 default:
                     return err("Unknown command: " + op);
@@ -300,15 +628,21 @@ public final class Main {
         return start.performAction(action);
     }
 
-    private static boolean performScrollSelfOrAncestor(AccessibilityNodeInfo start, int scrollAction) {
+    private static boolean performScrollSelfOrAncestor(
+            AccessibilityNodeInfo start,
+            int primaryAction,
+            int fallbackAction
+    ) {
         AccessibilityNodeInfo cur = start;
         for (int depth = 0; cur != null && depth < 8; depth++) {
             if (cur.isScrollable()) {
-                if (cur.performAction(scrollAction)) return true;
+                if (cur.performAction(primaryAction)) return true;
+                if (fallbackAction != primaryAction && cur.performAction(fallbackAction)) return true;
             }
             cur = cur.getParent();
         }
-        return start.performAction(scrollAction);
+        if (start.performAction(primaryAction)) return true;
+        return fallbackAction != primaryAction && start.performAction(fallbackAction);
     }
 
     private static String err(String msg) {

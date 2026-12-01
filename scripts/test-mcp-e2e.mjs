@@ -59,8 +59,11 @@ async function testContentLengthFraming() {
 
   assert(responses.length === 3, `Expected 3 Content-Length responses, got ${responses.length}`);
   assert(responses[0].result?.serverInfo?.name === "droiddom", "initialize serverInfo mismatch");
-  assert(responses[2].result?.tools?.length === 18, `Expected 18 MCP tools, got ${responses[2].result?.tools?.length}`);
-  console.log("  ✓ Content-Length framing OK (initialize + ping + 18 tools)");
+  assert(responses[2].result?.tools?.length === 20, `Expected 20 MCP tools, got ${responses[2].result?.tools?.length}`);
+  const toolNames = new Set(responses[2].result.tools.map((t) => t.name));
+  assert(toolNames.has("android_control_status"), "Missing android_control_status tool");
+  assert(toolNames.has("android_wake"), "Missing android_wake tool");
+  console.log("  ✓ Content-Length framing OK (initialize + ping + 20 tools)");
 }
 
 async function testNewlineMcpLiveHardware() {

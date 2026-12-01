@@ -2,7 +2,7 @@
 
 # DroidDOM
 
-Low-latency semantic `@ref` DOM bridge, per-pixel transparent 60fps H.264 desktop overlay, and MCP server for physical Android devices.
+Low-latency semantic `@ref` DOM bridge, GPU-accelerated transparent 60fps H.264 desktop overlay, and MCP server for physical Android devices.
 
 [![Release](https://img.shields.io/badge/release-v0.3.0-00f0ff?style=flat-square&labelColor=0b0f19)](https://github.com/hexwander/droid-dom/releases)
 [![Android](https://img.shields.io/badge/Android-10%20--%2017%2B%20(API%2029--37)-34d399?style=flat-square&labelColor=0b0f19)](compat-matrix/COMPAT_MATRIX.md)
@@ -28,7 +28,7 @@ Most mobile automation setups for LLM agents rely on `adb shell screencap` + `ui
 2. **Missing hybrid subtrees**: Default XML dumps miss Jetpack Compose and Flutter virtual semantics (`SemanticsOwner`) as well as `WebView` link targets unless accessibility flags and hydration pulses are explicitly negotiated.
 3. **Blind execution**: Running an agent against a logged-in personal phone inside a terminal offers no live visual context and no immediate way to pause execution when 2FA, CAPTCHA, or payment confirmation screens appear.
 
-`droiddom` packages the host compiler, MCP server, ADB device toolkit, and native desktop overlay into a single `~1.5 MB` Rust executable that pushes a `22 KB` `app_process` micro-agent over loopback TCP—without installing an APK on the device.
+`droiddom` packages the host compiler, MCP server, ADB device toolkit, and native desktop overlay into a single `~1.5 MB` Rust executable that pushes a `22 KB` `app_process` micro-agent over token-authenticated loopback TCP—without installing an APK on the device.
 
 <div align="center">
   <img src="docs/assets/droiddom_benchmark.svg" alt="Snapshot RTT and context token comparison" width="100%" />
@@ -38,21 +38,27 @@ Most mobile automation setups for LLM agents rely on `adb shell screencap` + `ui
 | :--- | :--- | :--- | :--- |
 | **Warm Snapshot RTT** | `1,850 - 3,200 ms` | Video mirror only | **`10.1 - 14.2 ms`** (`20x - 188x` faster) |
 | **Context Size / Step** | `3,500 - 9,600 tokens` | N/A | **`~180 tokens`** (`~45` with `--diff`) |
-| **Desktop Presentation** | Terminal logs only | Standard window | **Frameless per-pixel transparent handset overlay** |
-| **Operating Modes** | Single loop | GUI only | **`headless` (`0%` GPU) and `visual` (`60fps` H.264)** |
-| **Human Override** | Kill process / unplug cable | Manual input | **`Take over` button & `handoff` gate (`[DROID_USER_IN_CONTROL]`)** |
+| **Desktop Presentation** | Terminal logs only | Standard window | **Frameless GPU-accelerated transparent overlay (portrait & landscape)** |
+| **Idle Power & Lifecycle** | Polling loops | Continuous stream | **0fps idle H.264 encode, demand-driven VFX, auto-teardown on MCP exit** |
+| **Human Override** | Kill process / unplug cable | Manual input | **Unified `Take over` + `handoff --wait` fail-closed gate (`[DROID_USER_IN_CONTROL]`)** |
 | **UI Frameworks** | Pixel OCR | Pixels only | **Native View, Compose, Flutter, Chromium/WebView (`AXTree` + `CDP`)** |
 
 ---
 
 ## Transparent Desktop Overlay (`visual` Mode)
 
-Running `droiddom live` or `droiddom mode visual` opens a frameless, alpha-transparent native window (`tao + wry`) backed by hardware `MediaCodec` H.264 streaming (`WebCodecs`). There is no browser chrome or rectangular backdrop; the handset frame, side strip, and control bar float directly over your workspace.
+Running `droiddom live` or `droiddom mode visual` opens a frameless, alpha-transparent native window (`tao + wry`) backed by hardware `MediaCodec` H.264 streaming (`DisplayManager` on Android 14–17+ and `SurfaceControl` fallback on Android 10–13) and GPU-accelerated `WebCodecs` (`hardwareAcceleration: "prefer-hardware"`) + GPU Canvas rendering.
 
-| Pointer Lock & Point-Cloud Sweep | `X-Ray @ref` Wireframe & `AGENT TRACE` | Human `Handoff` State |
+Key overlay capabilities:
+- **Zero-Idle Power Savings**: On-device H.264 encoding drops to `0 fps` on static screens, WebView2 animations are strictly demand-driven and suspend when minimized/hidden, and MCP-spawned overlays tear down automatically on MCP exit.
+- **Automatic Portrait ↔ Landscape Rotation**: Detects `0°/90°/180°/270°` orientation changes live, rebuilds the encoder/decoder cleanly without distortion, and dynamically resizes and clamps the native overlay within the active monitor work area (so the bottom Take Over / Resume bar stays visible even on 1080p@125% or 1366×768 laptops).
+- **Full Desktop Controls & Unified Takeover**: Supports primary-button click, long-press (`>450ms`), live drag (`touch down/move/up`), mouse wheel scrolling, zoom presets (`75%/100%/125%`), and focused desktop keyboard / IME typing + `Ctrl+V` paste in human control mode. Any human interaction atomically pauses the agent until **Resume**.
+- **Per-Serial Isolation & Local Security**: Each device binds an isolated ephemeral loopback port (`--port 0` by default) guarded by per-launch random token authentication, strict `Host`/`Origin` validation, and non-clobbering X-Ray (`snapshot_readonly`).
+
+| Pointer Lock & Action VFX | `X-Ray @ref` Wireframe & `AGENT TRACE` | Human `Handoff` State |
 | :---: | :---: | :---: |
-| <img src="docs/assets/droiddom_live_agent_aura.png" width="280" alt="Active agent pointer and point-cloud sweep" /> | <img src="docs/assets/droiddom_live_xray_hud.png" width="380" alt="X-Ray wireframe overlay and Agent Trace timeline" /> | <img src="docs/assets/droiddom_live_handoff.png" width="280" alt="Amber handoff state" /> |
-| Sobel-edge point-cloud sweep, curved pointer trail, and target bounds lock | `Tab` toggles interactive `@ref` wireframes; `I` opens the step-by-step trace timeline | `droiddom handoff` switches to amber and blocks agent input until **Resume** |
+| <img src="docs/assets/droiddom_live_agent_aura.png" width="280" alt="Active agent pointer and action VFX" /> | <img src="docs/assets/droiddom_live_xray_hud.png" width="380" alt="X-Ray wireframe overlay and Agent Trace timeline" /> | <img src="docs/assets/droiddom_live_handoff.png" width="280" alt="Amber handoff state" /> |
+| Demand-driven GPU aura, pointer trail, and target bounds highlight | `Ctrl+Shift+X` toggles non-clobbering `@ref` wireframes; `Ctrl+Shift+I` opens the step trace | `droiddom handoff` switches to amber and fails closed on agent mutations until **Resume** |
 
 ---
 
@@ -101,13 +107,13 @@ droiddom doctor
 `droiddom` supports both CLI + `SKILL.md` invocation (zero idle context tokens) and an embedded stdio `MCP` server (compatible with both newline-delimited `2025-03-26` JSON-RPC and `Content-Length` framing).
 
 ```bash
-# Check detected agent installations on the host
+# Check detected agent installations (verifies SKILL.md and MCP config independently)
 droiddom connect status
 
-# Configure all detected agents in visual overlay mode (backs up existing configs to *.droiddom.bak)
+# Configure all detected agents in visual overlay mode (preserves original config in *.droiddom.bak)
 droiddom --visual connect all
 
-# Or configure individual clients (omit --visual for headless mode):
+# Or configure individual clients (omit --visual for explicit --headless MCP mode):
 droiddom --visual connect claude-code
 droiddom --visual connect codex
 droiddom --visual connect cursor
@@ -140,14 +146,18 @@ args = ["mcp", "--visual"]
   }
 }
 ```
-*(Use `["mcp"]` or `["mcp", "--headless"]` for headless operation.)*
+*(Use `["mcp", "--headless"]` for strict zero-UI headless operation.)*
 
 </details>
 
-### Exposed MCP Tools (18)
+### Exposed MCP Tools (20)
 
-- **UI Perception & Input**: `android_list_devices`, `android_set_mode`, `android_open`, `android_snapshot`, `android_click`, `android_type`, `android_scroll`, `android_tap`, `android_swipe`, `android_key`, `android_handoff`, `android_webview_eval`
-- **Device & ADB Operations**: `android_screenshot` *(returns inline base64 image content)*, `android_clipboard` *(UTF-8 get/set)*, `android_app` *(list, current, info, stop, clear, install, uninstall)*, `android_file` *(push with `MEDIA_SCANNER` refresh, pull, ls, rm)*, `android_wifi_adb` *(USB-to-Wi-Fi switch, pair, connect)*, `android_system` *(notification shade, logcat, getprop, bounded shell)*
+- **UI Perception, Input & Control**: `android_list_devices`, `android_set_mode`, `android_control_status`, `android_open`, `android_snapshot`, `android_click`, `android_type` *(supports `clear` & `submit`)*, `android_scroll` *(`down`/`up`/`left`/`right`/`forward`/`backward`)*, `android_tap` *(physical display pixels)*, `android_swipe` *(physical display pixels)*, `android_key` *(integer or named keys like `enter`/`back`/`home`)*, `android_wake`, `android_handoff` *(supports `wait: true` & `timeout_s`)*, `android_webview_eval`
+- **Device & ADB Operations**: `android_screenshot` *(inline image + `physical`/`image`/`scale`/`rotation` metadata)*, `android_clipboard` *(UTF-8 get/set via resident daemon)*, `android_app` *(list, current, info, stop, `clear` [wipes all app data & logins], install, uninstall)*, `android_file` *(push with `MEDIA_SCANNER` refresh, pull, ls, rm)*, `android_wifi_adb` *(USB-to-Wi-Fi switch, pair, connect)*, `android_system` *(notification shade, logcat, getprop, bounded shell)*
+
+**Snapshot & Coordinate Conventions**:
+- Snapshot lines follow `@id [role:flags] "label" -> url #res (cx,cy)` and bind `@ref` IDs to a monotonic `snapshot_epoch` (returning `STALE_REF` instead of clicking the wrong element if the UI changed).
+- `android_tap` and `android_swipe` always accept **physical display pixel coordinates**; divide `android_screenshot` image coordinates by the reported `scale` factor when tapping from screenshots.
 
 ---
 
@@ -160,12 +170,12 @@ droiddom open calculator
 droiddom snapshot --wake
 droiddom click 24 --label "Digit 1"
 
-# Visual overlay mode (spawns transparent 60fps desktop mirror)
+# Visual overlay mode (spawns isolated per-device transparent 60fps desktop mirror)
 droiddom mode visual
 droiddom open display
 droiddom snapshot
 droiddom click 10 --label "Enable Dark Mode"
-droiddom handoff "Verify 2FA prompt on phone, then click Resume"
+droiddom handoff "Verify 2FA prompt on phone, then click Resume" --wait --timeout 300
 droiddom resume
 
 # Common ADB device operations
@@ -175,6 +185,9 @@ droiddom clipboard set "Verification code: 482910"
 droiddom clipboard get
 droiddom file push ./photo.jpg
 droiddom wifi enable
+# Android 11+ Wireless Debugging uses separate pairing and connect ports:
+# droiddom wifi pair <pairing_ip:port> <6-digit-code> && droiddom wifi connect <device_ip:port>
+droiddom fleet list --json
 droiddom sys logcat --crash -n 60
 ```
 
@@ -190,7 +203,7 @@ When automating web pages on Android (for example `https://news.ycombinator.com`
 How `droiddom` handles this:
 1. **Browser selection on `open`**: `droiddom open <http/https URL>` (and `android_open`) checks installed packages and explicitly launches a Chromium or System-WebView browser (`Chrome`, `Edge`, `Brave`, `Via`, `Firefox`, `Samsung Internet`) rather than letting the default OS intent fall into a stripped vendor browser.
 2. **Diagnostic hint**: If a user manually opens a stripped OEM browser and `snapshot` observes zero `[virt]` or `[cdp]` web nodes, `droiddom` appends a `[Hint]` line explaining why the document body is absent.
-3. **In-memory screenshot fallback**: For surfaces that genuinely have no accessibility tree—such as OpenGL/Vulkan games, HTML5 `<canvas>`, maps, image CAPTCHAs, or locked-down custom kernels—use `droiddom screenshot` (or MCP `android_screenshot`) to capture the SurfaceFlinger buffer directly in memory.
+3. **In-memory screenshot fallback**: For surfaces that genuinely have no accessibility tree—such as OpenGL/Vulkan games, HTML5 `<canvas>`, maps, image CAPTCHAs, or locked-down custom kernels—use `droiddom screenshot` (or MCP `android_screenshot`) to capture the SurfaceFlinger buffer directly in memory with explicit `physical`/`image`/`scale`/`rotation` metadata.
 
 ---
 

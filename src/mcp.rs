@@ -1,4 +1,7 @@
-use crate::adb::{DaemonClient, PrivilegeMode, resolve_serial, state_cache_path};
+use crate::adb::{
+    DaemonClient, PrivilegeMode, atomic_write_file, check_agent_ok, resolve_serial,
+    state_cache_path_for_scope,
+};
 use crate::adb_ops;
 use crate::cdp;
 use crate::compiler::{
@@ -8,9 +11,16 @@ use crate::connect;
 use crate::fleet;
 use crate::live::{self, UiMode};
 use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::env;
 use std::fs;
 use std::io::{self, BufRead, BufReader, Write};
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+const MAX_RPC_CONTENT_LENGTH: usize = 16 * 1024 * 1024; // 16 MiB
+const VISUAL_BACKOFF_SECS: u64 = 60;
+const DEFAULT_HANDOFF_WAIT_TIMEOUT_S: u64 = 45;
+const MAX_HANDOFF_WAIT_TIMEOUT_S: u64 = 300;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RpcFraming {
@@ -18,13 +28,125 @@ enum RpcFraming {
     ContentLength,
 }
 
-fn read_rpc_message<R: BufRead>(reader: &mut R) -> io::Result<Option<(Value, RpcFraming)>> {
+#[derive(Debug)]
+enum RpcReadEvent {
+    Message(Value, RpcFraming),
+    ParseError(RpcFraming, String),
+    InvalidRequest(RpcFraming, String),
+    OversizedFrame(RpcFraming, String),
+    Eof,
+}
+
+struct McpSession {
+    default_serial: Option<String>,
+    privilege: PrivilegeMode,
+    ui_mode: UiMode,
+    ui_port: u16,
+    /// Only Visual Decks actually spawned by THIS MCP session (`serial -> instance_id`).
+    /// Adopted CLI/user Live Decks are intentionally NOT tracked here so MCP EOF never kills them.
+    owned_visual_decks: BTreeMap<String, String>,
+    visual_failure_backoff: HashMap<String, Instant>,
+    dismissal_notified_serials: BTreeSet<String>,
+    pending_dismissal_notice: Option<String>,
+}
+
+impl McpSession {
+    fn new(
+        default_serial: Option<String>,
+        privilege: PrivilegeMode,
+        ui_mode: UiMode,
+        ui_port: u16,
+    ) -> Self {
+        Self {
+            default_serial,
+            privilege,
+            ui_mode,
+            ui_port,
+            owned_visual_decks: BTreeMap::new(),
+            visual_failure_backoff: HashMap::new(),
+            dismissal_notified_serials: BTreeSet::new(),
+            pending_dismissal_notice: None,
+        }
+    }
+
+    fn record_dismissal_notice_once(&mut self, serial: &str) {
+        if self.dismissal_notified_serials.insert(serial.to_string()) {
+            let notice = format!(
+                "Visual mirror for {} was dismissed by user; call android_set_mode(mode='visual') to reopen.",
+                serial
+            );
+            eprintln!("[DroidDOM MCP] {}", notice);
+            self.pending_dismissal_notice = Some(notice);
+        }
+    }
+
+    fn take_pending_dismissal_notice(&mut self) -> Option<String> {
+        self.pending_dismissal_notice.take()
+    }
+
+    fn ensure_visual_deck_best_effort(&mut self, serial: &str) {
+        if live::is_user_dismissed(serial) {
+            self.record_dismissal_notice_once(serial);
+            return;
+        }
+        if let Some(failed_at) = self.visual_failure_backoff.get(serial)
+            && failed_at.elapsed() < Duration::from_secs(VISUAL_BACKOFF_SECS)
+        {
+            return;
+        }
+        match live::ensure_background_visual_deck_detailed(
+            Some(serial),
+            self.privilege,
+            self.ui_port,
+            true,
+            Some(std::process::id()),
+            false,
+        ) {
+            Ok(outcome) => {
+                self.visual_failure_backoff.remove(serial);
+                self.dismissal_notified_serials.remove(serial);
+                if outcome.spawned_by_caller {
+                    self.owned_visual_decks
+                        .insert(serial.to_string(), outcome.instance_id);
+                }
+            }
+            Err(err) => {
+                let lower = err.to_ascii_lowercase();
+                if lower.contains("dismissed") {
+                    self.record_dismissal_notice_once(serial);
+                    return;
+                }
+                eprintln!(
+                    "[DroidDOM MCP] Visual Deck unavailable for {} ({}); continuing headless.",
+                    serial, err
+                );
+                self.visual_failure_backoff
+                    .insert(serial.to_string(), Instant::now());
+            }
+        }
+    }
+
+    fn shutdown_owned_visual_decks(&mut self) {
+        let owned = std::mem::take(&mut self.owned_visual_decks);
+        for (serial, instance_id) in owned {
+            let _ = live::stop_background_visual_deck_if_instance(&serial, &instance_id);
+        }
+    }
+}
+
+impl Drop for McpSession {
+    fn drop(&mut self) {
+        self.shutdown_owned_visual_decks();
+    }
+}
+
+fn read_rpc_message<R: BufRead>(reader: &mut R) -> io::Result<RpcReadEvent> {
     let mut line = String::new();
     loop {
         line.clear();
         let n = reader.read_line(&mut line)?;
         if n == 0 {
-            return Ok(None);
+            return Ok(RpcReadEvent::Eof);
         }
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -32,20 +154,20 @@ fn read_rpc_message<R: BufRead>(reader: &mut R) -> io::Result<Option<(Value, Rpc
         }
 
         // 1. Standard MCP 2024-11-05 / 2025-03-26 stdio framing: newline-delimited JSON
-        if trimmed.starts_with('{') {
-            if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
-                return Ok(Some((val, RpcFraming::Newline)));
-            }
-            continue;
+        if trimmed.starts_with('{') || trimmed.starts_with('[') {
+            return match serde_json::from_str::<Value>(trimmed) {
+                Ok(val) => Ok(RpcReadEvent::Message(val, RpcFraming::Newline)),
+                Err(e) => Ok(RpcReadEvent::ParseError(
+                    RpcFraming::Newline,
+                    format!("Malformed JSON message: {}", e),
+                )),
+            };
         }
 
         // 2. Legacy LSP-style Content-Length header framing (used by older MCP/LSP hosts)
         let lower = trimmed.to_ascii_lowercase();
         if let Some(rest) = lower.strip_prefix("content-length:") {
-            let len: usize = rest
-                .trim()
-                .parse()
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            let len_res = rest.trim().parse::<usize>();
 
             // Consume remaining headers up to blank line
             loop {
@@ -56,12 +178,56 @@ fn read_rpc_message<R: BufRead>(reader: &mut R) -> io::Result<Option<(Value, Rpc
                 }
             }
 
+            let len = match len_res {
+                Ok(l) => l,
+                Err(e) => {
+                    return Ok(RpcReadEvent::InvalidRequest(
+                        RpcFraming::ContentLength,
+                        format!("Invalid Content-Length header: {}", e),
+                    ));
+                }
+            };
+
+            if len > MAX_RPC_CONTENT_LENGTH {
+                return Ok(RpcReadEvent::OversizedFrame(
+                    RpcFraming::ContentLength,
+                    format!(
+                        "Content-Length {} exceeds maximum allowed {} bytes",
+                        len, MAX_RPC_CONTENT_LENGTH
+                    ),
+                ));
+            }
+
             let mut buf = vec![0u8; len];
-            reader.read_exact(&mut buf)?;
-            let val = serde_json::from_slice::<Value>(&buf)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-            return Ok(Some((val, RpcFraming::ContentLength)));
+            match reader.read_exact(&mut buf) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
+                    return Ok(RpcReadEvent::Eof);
+                }
+                Err(e) => return Err(e),
+            }
+
+            return match serde_json::from_slice::<Value>(&buf) {
+                Ok(val) => Ok(RpcReadEvent::Message(val, RpcFraming::ContentLength)),
+                Err(e) => Ok(RpcReadEvent::ParseError(
+                    RpcFraming::ContentLength,
+                    format!("Malformed JSON body: {}", e),
+                )),
+            };
         }
+
+        // Ignore auxiliary MIME headers (e.g. Content-Type before Content-Length)
+        if lower.starts_with("content-type:") {
+            continue;
+        }
+
+        return Ok(RpcReadEvent::ParseError(
+            RpcFraming::Newline,
+            format!(
+                "Unrecognized framing line: {}",
+                trimmed.chars().take(64).collect::<String>()
+            ),
+        ));
     }
 }
 
@@ -87,12 +253,25 @@ fn write_rpc_message<W: Write>(
     writer.flush()
 }
 
+fn jsonrpc_error(id: Value, code: i64, message: impl Into<String>) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": {
+            "code": code,
+            "message": message.into()
+        }
+    })
+}
+
 fn parse_flexible_ref(val: Option<&Value>) -> Result<usize, String> {
     match val {
-        Some(Value::Number(n)) => n
-            .as_u64()
-            .map(|v| v as usize)
-            .ok_or_else(|| "Invalid numeric ref_id".to_string()),
+        Some(Value::Number(n)) => {
+            let v = n.as_u64().ok_or_else(|| {
+                "Invalid numeric ref_id (expected non-negative integer)".to_string()
+            })?;
+            usize::try_from(v).map_err(|_| "ref_id out of range".to_string())
+        }
         Some(Value::String(s)) => s
             .trim()
             .trim_start_matches('@')
@@ -104,185 +283,535 @@ fn parse_flexible_ref(val: Option<&Value>) -> Result<usize, String> {
     }
 }
 
+pub(crate) fn validate_scroll_direction(dir: &str) -> Result<&'static str, String> {
+    match dir.trim().to_ascii_lowercase().as_str() {
+        "down" => Ok("down"),
+        "up" => Ok("up"),
+        "left" => Ok("left"),
+        "right" => Ok("right"),
+        "forward" => Ok("forward"),
+        "backward" => Ok("backward"),
+        other => Err(format!(
+            "Invalid scroll direction '{}'. Expected one of: down, up, left, right, forward, backward.",
+            other
+        )),
+    }
+}
+
+pub(crate) fn parse_android_keycode_str(raw: &str) -> Result<i32, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Keycode cannot be empty".into());
+    }
+    if let Ok(code) = trimmed.parse::<i32>() {
+        if (0..=1024).contains(&code) {
+            return Ok(code);
+        }
+        return Err(format!("Keycode {} out of valid range (0..=1024)", code));
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "home" => Ok(3),
+        "back" => Ok(4),
+        "up" | "dpad_up" => Ok(19),
+        "down" | "dpad_down" => Ok(20),
+        "left" | "dpad_left" => Ok(21),
+        "right" | "dpad_right" => Ok(22),
+        "center" | "dpad_center" => Ok(23),
+        "vol_up" | "volume_up" => Ok(24),
+        "vol_down" | "volume_down" => Ok(25),
+        "power" => Ok(26),
+        "tab" => Ok(61),
+        "space" => Ok(62),
+        "enter" | "return" => Ok(66),
+        "del" | "backspace" => Ok(67),
+        "esc" | "escape" => Ok(111),
+        "forward_del" | "delete" => Ok(112),
+        "recents" | "overview" | "app_switch" => Ok(187),
+        "paste" => Ok(279),
+        other => Err(format!(
+            "Unknown key '{}'. Pass an Android KeyEvent integer or name (enter, back, home, recents, del, esc, tab, space, up, down, left, right).",
+            other
+        )),
+    }
+}
+
+fn parse_mcp_keycode(val: Option<&Value>) -> Result<i32, String> {
+    match val {
+        Some(Value::Number(n)) => {
+            let raw = n
+                .as_i64()
+                .ok_or_else(|| "Invalid numeric keycode".to_string())?;
+            let code = i32::try_from(raw)
+                .map_err(|_| format!("Keycode {} out of i32 range", raw))?;
+            if (0..=1024).contains(&code) {
+                Ok(code)
+            } else {
+                Err(format!("Keycode {} out of valid range (0..=1024)", code))
+            }
+        }
+        Some(Value::String(s)) => parse_android_keycode_str(s),
+        _ => Err("Missing required parameter `keycode` (integer or named key e.g. 'enter', 'back', 'home')".into()),
+    }
+}
+
+pub(crate) fn validate_port_u64(raw: u64) -> Result<u16, String> {
+    let port = u16::try_from(raw)
+        .map_err(|_| format!("Invalid port {}: must be between 1 and 65535", raw))?;
+    if port == 0 {
+        return Err("Invalid port 0: must be between 1 and 65535".into());
+    }
+    Ok(port)
+}
+
+pub(crate) fn check_daemon_action_ok(resp_json: &str, surface: &str) -> Result<Value, String> {
+    match check_agent_ok(resp_json) {
+        Ok(val) => Ok(val),
+        Err(err_msg) => {
+            if let Ok(v) = serde_json::from_str::<Value>(resp_json) {
+                let code = v
+                    .get("err")
+                    .or_else(|| v.get("error"))
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("");
+                if code == "STALE_REF" || err_msg.contains("STALE_REF") {
+                    let expected = v.get("expectedEpoch").and_then(|x| x.as_u64());
+                    let got = v.get("gotEpoch").and_then(|x| x.as_u64());
+                    let refresh_hint = if surface == "mcp" {
+                        "Call `android_snapshot` again to refresh @ref IDs."
+                    } else {
+                        "Run `droiddom snapshot` again to refresh @ref IDs."
+                    };
+                    return Err(match (expected, got) {
+                        (Some(exp), Some(g)) => format!(
+                            "STALE_REF: UI changed since cached snapshot (expected epoch {}, got {}). {}",
+                            exp, g, refresh_hint
+                        ),
+                        _ => format!(
+                            "STALE_REF: cached @ref is stale because the UI updated. {}",
+                            refresh_hint
+                        ),
+                    });
+                }
+            }
+            Err(err_msg)
+        }
+    }
+}
+
+fn check_cdp_action_ok(resp: &str) -> Result<String, String> {
+    if resp.trim_start().starts_with('{')
+        && let Ok(v) = serde_json::from_str::<Value>(resp)
+        && v.get("ok").and_then(|b| b.as_bool()) == Some(false)
+    {
+        let err = v
+            .get("error")
+            .or_else(|| v.get("err"))
+            .and_then(|s| s.as_str())
+            .unwrap_or("CDP action failed");
+        return Err(err.to_string());
+    }
+    Ok(resp.to_string())
+}
+
+fn has_human_delivery_channel(resp_json: &str) -> bool {
+    let Ok(val) = serde_json::from_str::<Value>(resp_json) else {
+        return false;
+    };
+    let Some(arr) = val.get("delivered_via").and_then(|v| v.as_array()) else {
+        return false;
+    };
+    arr.iter()
+        .filter_map(|v| v.as_str())
+        .any(|ch| !ch.trim().is_empty() && !ch.eq_ignore_ascii_case("none"))
+}
+
+fn default_mcp_ui_port() -> u16 {
+    env::var("DROIDDOM_LIVE_PORT")
+        .ok()
+        .and_then(|s| s.trim().parse::<u16>().ok())
+        .unwrap_or(0)
+}
+
 pub fn run_mcp_stdio_server(
     default_serial: Option<String>,
     mode: PrivilegeMode,
-    mut ui_mode: UiMode,
+    ui_mode: UiMode,
 ) -> Result<(), String> {
-    if ui_mode == UiMode::Visual {
-        let _ = live::ensure_background_visual_deck(
-            default_serial.as_deref(),
-            mode,
-            live::DEFAULT_LIVE_UI_PORT,
-            true,
-        );
+    run_mcp_stdio_server_with_port(default_serial, mode, ui_mode, default_mcp_ui_port())
+}
+
+pub fn run_mcp_stdio_server_with_port(
+    default_serial: Option<String>,
+    mode: PrivilegeMode,
+    ui_mode: UiMode,
+    ui_port: u16,
+) -> Result<(), String> {
+    let mut session = McpSession::new(default_serial, mode, ui_mode, ui_port);
+
+    if session.ui_mode == UiMode::Visual
+        && let Ok(serial) = resolve_serial(session.default_serial.as_deref())
+    {
+        session.ensure_visual_deck_best_effort(&serial);
     }
 
     let stdin = io::stdin();
     let mut reader = BufReader::new(stdin.lock());
     let mut stdout = io::stdout();
 
-    while let Some((req, framing)) = read_rpc_message(&mut reader).map_err(|e| e.to_string())? {
-        let id = req.get("id").cloned().filter(|v| !v.is_null());
-        let method = req.get("method").and_then(|m| m.as_str()).unwrap_or("");
-
-        // JSON-RPC notifications (e.g. `notifications/initialized`, `notifications/cancelled`) have no `id`
-        let Some(req_id) = id else {
-            continue;
-        };
-
-        let response = match method {
-            "initialize" => {
-                let client_proto = req
-                    .pointer("/params/protocolVersion")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("2024-11-05");
-                let negotiated = match client_proto {
-                    "2025-03-26" | "2025-06-18" => client_proto,
-                    _ => "2024-11-05",
-                };
-                json!({
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "result": {
-                        "protocolVersion": negotiated,
-                        "capabilities": { "tools": {} },
-                        "instructions": "Use `android_snapshot` first to inspect live @ref elements (<15ms), `android_open` to launch apps/URLs/Settings directly, `android_click`/`android_type`/`android_scroll` with concise `label` descriptions, and `android_handoff` on CAPTCHA/2FA/payment screens.",
-                        "serverInfo": {
-                            "name": "droiddom",
-                            "version": "0.3.0"
-                        }
-                    }
-                })
+    loop {
+        match read_rpc_message(&mut reader) {
+            Ok(RpcReadEvent::Eof) => break,
+            Ok(RpcReadEvent::ParseError(framing, msg)) => {
+                let err = jsonrpc_error(Value::Null, -32700, msg);
+                write_rpc_message(&mut stdout, &err, framing).map_err(|e| e.to_string())?;
             }
-            "ping" => json!({
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "result": {}
-            }),
-            "resources/list" => json!({
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "result": { "resources": [] }
-            }),
-            "prompts/list" => json!({
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "result": { "prompts": [] }
-            }),
-            "tools/list" => json!({
+            Ok(RpcReadEvent::InvalidRequest(framing, msg)) => {
+                let err = jsonrpc_error(Value::Null, -32600, msg);
+                write_rpc_message(&mut stdout, &err, framing).map_err(|e| e.to_string())?;
+            }
+            Ok(RpcReadEvent::OversizedFrame(framing, msg)) => {
+                let err = jsonrpc_error(Value::Null, -32600, msg);
+                let _ = write_rpc_message(&mut stdout, &err, framing);
+                break;
+            }
+            Ok(RpcReadEvent::Message(payload, framing)) => {
+                if let Some(response) = process_rpc_payload(&mut session, &payload) {
+                    write_rpc_message(&mut stdout, &response, framing)
+                        .map_err(|e| e.to_string())?;
+                }
+            }
+            Err(e) => {
+                session.shutdown_owned_visual_decks();
+                return Err(e.to_string());
+            }
+        }
+    }
+
+    session.shutdown_owned_visual_decks();
+    Ok(())
+}
+
+fn process_rpc_payload(session: &mut McpSession, payload: &Value) -> Option<Value> {
+    match payload {
+        Value::Array(items) => {
+            if items.is_empty() {
+                return Some(jsonrpc_error(
+                    Value::Null,
+                    -32600,
+                    "Invalid Request: empty JSON-RPC batch",
+                ));
+            }
+            let mut responses = Vec::new();
+            for item in items {
+                if let Some(resp) = process_single_rpc_request(session, item) {
+                    responses.push(resp);
+                }
+            }
+            if responses.is_empty() {
+                None
+            } else {
+                Some(Value::Array(responses))
+            }
+        }
+        Value::Object(_) => process_single_rpc_request(session, payload),
+        _ => Some(jsonrpc_error(
+            Value::Null,
+            -32600,
+            "Invalid Request: expected JSON object or batch array",
+        )),
+    }
+}
+
+fn process_single_rpc_request(session: &mut McpSession, req: &Value) -> Option<Value> {
+    let Some(obj) = req.as_object() else {
+        return Some(jsonrpc_error(
+            Value::Null,
+            -32600,
+            "Invalid Request: request entry must be a JSON object",
+        ));
+    };
+
+    // In JSON-RPC 2.0, notifications omit `id` completely; `"id": null` is NOT a notification.
+    let req_id = obj.get("id").cloned()?;
+    let Some(method) = obj.get("method").and_then(|m| m.as_str()) else {
+        return Some(jsonrpc_error(
+            req_id,
+            -32600,
+            "Invalid Request: missing string `method`",
+        ));
+    };
+
+    let response = match method {
+        "initialize" => {
+            let client_proto = req
+                .pointer("/params/protocolVersion")
+                .and_then(|v| v.as_str())
+                .unwrap_or("2024-11-05");
+            let negotiated = match client_proto {
+                "2025-03-26" | "2025-06-18" => client_proto,
+                _ => "2024-11-05",
+            };
+            json!({
                 "jsonrpc": "2.0",
                 "id": req_id,
                 "result": {
-                    "tools": mcp_tool_definitions()
-                }
-            }),
-            "tools/call" => {
-                let params = req.get("params").cloned().unwrap_or(json!({}));
-                let tool_name = params.get("name").and_then(|n| n.as_str()).unwrap_or("");
-                let args = params.get("arguments").cloned().unwrap_or(json!({}));
-
-                if tool_name == "android_screenshot" {
-                    let target_serial = args
-                        .get("serial")
-                        .and_then(|v| v.as_str())
-                        .or(default_serial.as_deref());
-                    let max_w = args
-                        .get("max_width")
-                        .and_then(|v| v.as_i64())
-                        .unwrap_or(720) as i32;
-                    let out_p = args
-                        .get("output_path")
-                        .and_then(|v| v.as_str())
-                        .map(std::path::PathBuf::from);
-                    match adb_ops::capture_screenshot(
-                        target_serial,
-                        mode,
-                        out_p.as_deref(),
-                        max_w,
-                        82,
-                        false,
-                    ) {
-                        Ok(shot) => json!({
-                            "jsonrpc": "2.0",
-                            "id": req_id,
-                            "result": {
-                                "content": [
-                                    {
-                                        "type": "text",
-                                        "text": format!(
-                                            "Captured {}x{} screenshot in {:.1}ms (saved to {})",
-                                            shot.width,
-                                            shot.height,
-                                            shot.elapsed_ms,
-                                            shot.path.display()
-                                        )
-                                    },
-                                    {
-                                        "type": "image",
-                                        "data": shot.base64_data,
-                                        "mimeType": shot.mime
-                                    }
-                                ]
-                            }
-                        }),
-                        Err(err_msg) => json!({
-                            "jsonrpc": "2.0",
-                            "id": req_id,
-                            "result": {
-                                "isError": true,
-                                "content": [{ "type": "text", "text": err_msg }]
-                            }
-                        }),
+                    "protocolVersion": negotiated,
+                    "capabilities": { "tools": {} },
+                    "instructions": MCP_SERVER_INSTRUCTIONS,
+                    "serverInfo": {
+                        "name": "droiddom",
+                        "version": "0.3.0"
                     }
-                } else {
-                    match handle_tool_call(
-                        default_serial.as_deref(),
-                        mode,
-                        &mut ui_mode,
-                        tool_name,
-                        &args,
-                    ) {
-                        Ok(text) => json!({
+                }
+            })
+        }
+        "ping" => json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {}
+        }),
+        "resources/list" => json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": { "resources": [] }
+        }),
+        "prompts/list" => json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": { "prompts": [] }
+        }),
+        "tools/list" => json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "tools": mcp_tool_definitions()
+            }
+        }),
+        "tools/call" => {
+            let params = req.get("params").cloned().unwrap_or(json!({}));
+            let Some(tool_name) = params.get("name").and_then(|n| n.as_str()) else {
+                return Some(jsonrpc_error(
+                    req_id,
+                    -32602,
+                    "Invalid params: missing tool `name`",
+                ));
+            };
+            if !is_known_tool(tool_name) {
+                return Some(jsonrpc_error(
+                    req_id,
+                    -32602,
+                    format!("Unknown tool: {}", tool_name),
+                ));
+            }
+            let args = params.get("arguments").cloned().unwrap_or(json!({}));
+            if !args.is_object() {
+                return Some(jsonrpc_error(
+                    req_id,
+                    -32602,
+                    "Invalid params: `arguments` must be a JSON object",
+                ));
+            }
+
+            if tool_name == "android_screenshot" {
+                handle_screenshot_tool(session, req_id, &args)
+            } else {
+                match handle_tool_call(session, tool_name, &args) {
+                    Ok(mut text) => {
+                        if let Some(notice) = session.take_pending_dismissal_notice() {
+                            text.push_str("\n[Note: ");
+                            text.push_str(&notice);
+                            text.push(']');
+                        }
+                        json!({
                             "jsonrpc": "2.0",
                             "id": req_id,
                             "result": {
                                 "content": [{ "type": "text", "text": text }]
                             }
-                        }),
-                        Err(err_msg) => json!({
-                            "jsonrpc": "2.0",
-                            "id": req_id,
-                            "result": {
-                                "isError": true,
-                                "content": [{ "type": "text", "text": err_msg }]
-                            }
-                        }),
+                        })
                     }
+                    Err(err_msg) => json!({
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {
+                            "isError": true,
+                            "content": [{ "type": "text", "text": err_msg }]
+                        }
+                    }),
                 }
             }
-            _ => json!({
+        }
+        _ => jsonrpc_error(req_id, -32601, format!("Method not found: {}", method)),
+    };
+
+    Some(response)
+}
+
+const MCP_SERVER_INSTRUCTIONS: &str = "\
+DroidDOM Android automation rules:
+1. Snapshot grammar: `@id [role:flags] \"label\" -> url #res (cx,cy)`. Header shows `screen=WxH rot=<deg> <portrait|landscape>` and `epoch`.
+2. `@ref` lifetime: every `@id` is bound to the latest snapshot epoch and expires on the next `android_snapshot` or screen change; if `STALE_REF` is returned, re-run `android_snapshot` before retrying.
+3. Coordinate space: `android_tap` and `android_swipe` ALWAYS take raw physical display pixels (matching `screen=WxH` in `android_snapshot` and `physical` in `android_screenshot`). When reading `android_screenshot` images, divide image coordinates by `scale` before calling `android_tap`/`android_swipe`.
+4. Human handoff: call `android_handoff` (pass `wait: true` to block until resumed) on CAPTCHA, 2FA, login, or payment screens; use `android_control_status` to inspect current control mode. All mutating and sensitive read tools fail with `[DROID_USER_IN_CONTROL]` while human control is active.";
+
+fn is_known_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "android_list_devices"
+            | "android_set_mode"
+            | "android_control_status"
+            | "android_open"
+            | "android_snapshot"
+            | "android_screenshot"
+            | "android_click"
+            | "android_type"
+            | "android_scroll"
+            | "android_tap"
+            | "android_swipe"
+            | "android_key"
+            | "android_wake"
+            | "android_handoff"
+            | "android_webview_eval"
+            | "android_clipboard"
+            | "android_app"
+            | "android_file"
+            | "android_wifi_adb"
+            | "android_system"
+    )
+}
+
+fn handle_screenshot_tool(session: &mut McpSession, req_id: Value, args: &Value) -> Value {
+    let target_serial = args
+        .get("serial")
+        .and_then(|v| v.as_str())
+        .or(session.default_serial.as_deref());
+    let serial = match resolve_serial(target_serial) {
+        Ok(s) => s,
+        Err(e) => {
+            return json!({
                 "jsonrpc": "2.0",
                 "id": req_id,
-                "error": { "code": -32601, "message": format!("Method not found: {}", method) }
-            }),
-        };
-
-        write_rpc_message(&mut stdout, &response, framing).map_err(|e| e.to_string())?;
+                "result": {
+                    "isError": true,
+                    "content": [{ "type": "text", "text": e }]
+                }
+            });
+        }
+    };
+    if let Err(e) = check_mcp_gate(&serial, session, true) {
+        return json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "isError": true,
+                "content": [{ "type": "text", "text": e }]
+            }
+        });
     }
-    Ok(())
+
+    let max_w_raw = args
+        .get("max_width")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(720);
+    let max_w = match i32::try_from(max_w_raw) {
+        Ok(v) if (0..=4096).contains(&v) => v,
+        _ => {
+            return json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "isError": true,
+                    "content": [{ "type": "text", "text": format!("Invalid max_width {}: expected 0..=4096", max_w_raw) }]
+                }
+            });
+        }
+    };
+
+    let out_p = args
+        .get("output_path")
+        .and_then(|v| v.as_str())
+        .map(std::path::PathBuf::from);
+
+    match adb_ops::capture_screenshot(
+        Some(&serial),
+        session.privilege,
+        out_p.as_deref(),
+        max_w,
+        82,
+        false,
+    ) {
+        Ok(shot) => {
+            let phys_w = if shot.phys_w > 0 {
+                shot.phys_w as i64
+            } else {
+                shot.orig_width
+            };
+            let phys_h = if shot.phys_h > 0 {
+                shot.phys_h as i64
+            } else {
+                shot.orig_height
+            };
+            let scale = if phys_w > 0 && shot.width > 0 {
+                shot.width as f64 / phys_w as f64
+            } else {
+                1.0
+            };
+            let mut caption = format!(
+                "Captured screenshot in {:.1}ms | physical: {}x{}, image: {}x{}, scale: {:.3}, rotation: {} | saved: {}",
+                shot.elapsed_ms,
+                phys_w,
+                phys_h,
+                shot.width,
+                shot.height,
+                scale,
+                shot.rotation,
+                shot.path.display()
+            );
+            if let Some(notice) = session.take_pending_dismissal_notice() {
+                caption.push_str("\n[Note: ");
+                caption.push_str(&notice);
+                caption.push(']');
+            }
+            json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": caption
+                        },
+                        {
+                            "type": "image",
+                            "data": shot.base64_data,
+                            "mimeType": shot.mime
+                        }
+                    ]
+                }
+            })
+        }
+        Err(err_msg) => json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "isError": true,
+                "content": [{ "type": "text", "text": err_msg }]
+            }
+        }),
+    }
 }
 
 fn mcp_tool_definitions() -> Value {
     json!([
         {
             "name": "android_list_devices",
-            "description": "List all connected Android 10-17+ fleet devices in parallel with ROM, SDK, Root status, Warm RTT, and live WebView sockets.",
+            "description": "List connected Android devices with model, SDK, ROM, privilege tier, screen size, warm ping RTT, and WebView sockets.",
+            "annotations": { "readOnlyHint": true },
             "inputSchema": { "type": "object", "properties": {} }
         },
         {
             "name": "android_set_mode",
-            "description": "Switch DroidDOM between pure zero-UI `headless` mode (0% video overhead) and `visual` mode (spawns the frameless transparent 60fps desktop phone mirror with 3D LiDAR Point-Cloud & Comet Pointer VFX).",
+            "description": "Switch a device between zero-UI `headless` mode and `visual` mode (opens per-device transparent 60fps desktop mirror).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -293,69 +822,96 @@ fn mcp_tool_definitions() -> Value {
             }
         },
         {
+            "name": "android_control_status",
+            "description": "Read current human/agent control gate state (`agent`, `user`, or `handoff`) and reason for a device.",
+            "annotations": { "readOnlyHint": true },
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "serial": { "type": "string" }
+                }
+            }
+        },
+        {
             "name": "android_open",
-            "description": "Launch any Android app, URL deep-link, or Settings screen directly in 1 step. Accepts URLs (`https://...`), Settings aliases (`settings`, `wifi`, `bluetooth`, `display`, `about`, `apps`, `developer`), package names (`com.android.chrome`, `com.taobao.idlefish`), or keywords (`calculator`, `camera`, `chrome`).",
+            "description": "Launch an Android app package, activity component, URL (prefers Chromium/WebView browser), Settings alias, or package keyword.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "serial": { "type": "string" },
-                    "target": { "type": "string", "description": "URL, settings alias, package name, or app keyword" },
-                    "label": { "type": "string", "description": "Optional intent badge shown in Visual Mode" }
+                    "target": { "type": "string", "description": "URL, settings alias, package, component, or keyword" },
+                    "label": { "type": "string", "description": "Short action label shown in Visual Mode" }
                 },
                 "required": ["target"]
             }
         },
         {
             "name": "android_snapshot",
-            "description": "Capture a <15ms Z-order-culled semantic @ref DOM (Native + Compose + Flutter Semantics + WebView AXTree + optional live CDP splicing).",
+            "description": "Capture a Z-order-culled semantic @ref UI tree (Native, Compose, Flutter, WebView AXTree, optional CDP) with epoch and screen metadata.",
+            "annotations": { "readOnlyHint": true },
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "serial": { "type": "string", "description": "Optional target device serial for multi-phone fleets" },
+                    "serial": { "type": "string" },
                     "display_id": { "type": "integer", "description": "Optional foldable/external display ID" },
-                    "wake_if_needed": { "type": "boolean", "description": "Auto-wake screen & dismiss swipe keyguard before capture (default: true)" },
-                    "cdp": { "type": "boolean", "description": "Also splice live WebView/Browser DOM over Chrome DevTools Protocol sockets" },
-                    "diff": { "type": "boolean", "description": "Return only semantic delta against previous snapshot" }
+                    "wake_if_needed": { "type": "boolean", "description": "Wake screen before capture when agent is in control (default: true)" },
+                    "cdp": { "type": "boolean", "description": "Splice live WebView DOM over Chrome DevTools Protocol" },
+                    "diff": { "type": "boolean", "description": "Return added/removed delta against previous snapshot" }
+                }
+            }
+        },
+        {
+            "name": "android_screenshot",
+            "description": "Capture an in-memory screenshot (inline image + physical/image/scale/rotation metadata) for canvas, games, maps, or non-DOM views.",
+            "annotations": { "readOnlyHint": true },
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "serial": { "type": "string" },
+                    "max_width": { "type": "integer", "default": 720, "description": "Max width in px (0 = full physical resolution)" },
+                    "output_path": { "type": "string", "description": "Optional local path to save the screenshot" }
                 }
             }
         },
         {
             "name": "android_click",
-            "description": "Click any @ref element (Native, Compose/Flutter virtual node, or CDP WebView CSS selector). Pass `ref_id` from the latest `android_snapshot`.",
+            "description": "Click or long-press an @ref element from the latest `android_snapshot` (epoch-checked for native/virtual nodes and target-scoped for CDP).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "serial": { "type": "string" },
-                    "ref_id": { "type": ["integer", "string"], "description": "Numeric @ref ID (e.g. 10)" },
+                    "ref_id": { "type": ["integer", "string"], "description": "@ref ID from latest android_snapshot" },
                     "long_press": { "type": "boolean" },
-                    "label": { "type": "string", "description": "Concise 3-6 word intent badge shown next to the AI pointer in Visual Mode" }
+                    "label": { "type": "string" }
                 },
                 "required": ["ref_id"]
             }
         },
         {
             "name": "android_type",
-            "description": "Inject full UTF-8 text (including Chinese/Emoji) into any @ref input (Native EditText, Compose, Flutter TextInputPlugin, or React/Vue WebView <input>).",
+            "description": "Type UTF-8 text (preserving newlines) into an @ref input, with optional `clear` before typing and `submit` (Enter) after.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "serial": { "type": "string" },
                     "ref_id": { "type": ["integer", "string"] },
                     "text": { "type": "string" },
-                    "label": { "type": "string", "description": "Concise intent badge shown in Visual Mode" }
+                    "clear": { "type": "boolean", "default": false, "description": "Clear existing text before inserting" },
+                    "submit": { "type": "boolean", "default": false, "description": "Send Enter key after typing" },
+                    "label": { "type": "string" }
                 },
                 "required": ["ref_id", "text"]
             }
         },
         {
             "name": "android_scroll",
-            "description": "Scroll a scrollable @ref container forward or backward.",
+            "description": "Scroll a scrollable @ref container in a validated direction (`down`, `up`, `left`, `right`, `forward`, or `backward`).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "serial": { "type": "string" },
                     "ref_id": { "type": ["integer", "string"] },
-                    "direction": { "type": "string", "enum": ["forward", "backward"] },
+                    "direction": { "type": "string", "enum": ["down", "up", "left", "right", "forward", "backward"], "default": "down" },
                     "label": { "type": "string" }
                 },
                 "required": ["ref_id"]
@@ -363,13 +919,13 @@ fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "android_tap",
-            "description": "Tap raw screen coordinates (x, y) directly (for canvases, games, or custom surfaces).",
+            "description": "Tap raw physical display pixel coordinates (x, y) directly; see `screen` in snapshot or `physical`/`scale` in screenshot.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "serial": { "type": "string" },
-                    "x": { "type": "number" },
-                    "y": { "type": "number" },
+                    "x": { "type": "number", "description": "Physical display X coordinate" },
+                    "y": { "type": "number", "description": "Physical display Y coordinate" },
                     "label": { "type": "string" }
                 },
                 "required": ["x", "y"]
@@ -377,7 +933,7 @@ fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "android_swipe",
-            "description": "Perform a smooth swipe gesture from (x1, y1) to (x2, y2).",
+            "description": "Swipe between raw physical pixel coordinates (x1, y1) and (x2, y2) with duration clamped to 30..5000ms.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -386,7 +942,7 @@ fn mcp_tool_definitions() -> Value {
                     "y1": { "type": "number" },
                     "x2": { "type": "number" },
                     "y2": { "type": "number" },
-                    "duration_ms": { "type": "integer", "default": 260 },
+                    "duration_ms": { "type": "integer", "default": 260, "minimum": 30, "maximum": 5000 },
                     "label": { "type": "string" }
                 },
                 "required": ["x1", "y1", "x2", "y2"]
@@ -394,37 +950,49 @@ fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "android_key",
-            "description": "Send Android KeyEvent keycode (4=BACK, 3=HOME, 66=ENTER, 187=RECENTS).",
+            "description": "Send an Android KeyEvent integer or named key (`enter`, `back`, `home`, `recents`, `del`, `esc`, `tab`, `space`, `up`, `down`, `left`, `right`).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "serial": { "type": "string" },
-                    "keycode": { "type": "integer" },
+                    "keycode": { "type": ["integer", "string"], "description": "Keycode integer (e.g. 4) or name (e.g. 'back', 'enter', 'home')" },
                     "label": { "type": "string" }
                 },
                 "required": ["keycode"]
             }
         },
         {
+            "name": "android_wake",
+            "description": "Wake a sleeping display and dismiss a non-PIN swipe keyguard.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "serial": { "type": "string" }
+                }
+            }
+        },
+        {
             "name": "android_handoff",
-            "description": "Hand off control to the human user on CAPTCHA, SMS/2FA, biometric login, or payment screens. Morphs the Neural Live Mirror to Solar-Amber Handoff mode until the user clicks Resume.",
+            "description": "Pause automation and notify the human operator for CAPTCHA, 2FA, login, or payment; pass `wait: true` to block up to `timeout_s` (returns non-error `still_waiting: true` on timeout).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "serial": { "type": "string" },
-                    "reason": { "type": "string", "description": "Message shown to the human in the Neural Capsule" }
+                    "reason": { "type": "string", "description": "Prompt shown to the human operator" },
+                    "wait": { "type": "boolean", "default": false, "description": "Block until human resumes control" },
+                    "timeout_s": { "type": "integer", "default": 45, "minimum": 5, "maximum": 300, "description": "Max wait seconds when wait=true (default 45s to fit MCP tool timeouts)" }
                 },
                 "required": ["reason"]
             }
         },
         {
             "name": "android_webview_eval",
-            "description": "Evaluate JavaScript directly inside an active Android WebView / Chrome / XWeb DevTools socket.",
+            "description": "Evaluate JavaScript inside an active Android WebView/Chrome DevTools socket.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "serial": { "type": "string" },
-                    "socket": { "type": "string", "description": "Abstract socket name e.g. chrome_devtools_remote or webview_devtools_remote_1234" },
+                    "socket": { "type": "string", "description": "Abstract DevTools socket name" },
                     "page_index": { "type": "integer", "default": 0 },
                     "expression": { "type": "string", "description": "JavaScript expression to evaluate" }
                 },
@@ -432,39 +1000,28 @@ fn mcp_tool_definitions() -> Value {
             }
         },
         {
-            "name": "android_screenshot",
-            "description": "Capture an instant ~40ms in-memory screenshot (returned directly as a multimodal MCP image + saved path). Use as visual fallback for Canvas games, CAPTCHAs, QR codes, maps, or proprietary non-DOM views.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "serial": { "type": "string" },
-                    "max_width": { "type": "integer", "default": 720, "description": "Max image width in px (0 = full physical resolution)" },
-                    "output_path": { "type": "string", "description": "Optional local file path to save the screenshot" }
-                }
-            }
-        },
-        {
             "name": "android_clipboard",
-            "description": "Read or write the Android phone's system clipboard in <5ms (supports UTF-8 Chinese, URLs, share codes, 2FA codes).",
+            "description": "Get or set the Android device clipboard (UTF-8). Blocked during human handoff.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "serial": { "type": "string" },
                     "action": { "type": "string", "enum": ["get", "set"] },
-                    "text": { "type": "string", "description": "Text to write when action='set'" }
+                    "text": { "type": "string", "description": "Text to copy when action='set'" }
                 },
                 "required": ["action"]
             }
         },
         {
             "name": "android_app",
-            "description": "Manage installed Android applications: `list` packages (with optional keyword filter), `current` foreground Activity, `info` version/path, `stop` (am force-stop), `clear` (pm clear), `install` APK, `uninstall`.",
+            "description": "Inspect or manage installed apps (`list`, `current`, `info`, `stop`, `clear` [wipes all app data], `install`, `uninstall`).",
+            "annotations": { "destructiveHint": true },
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "serial": { "type": "string" },
                     "action": { "type": "string", "enum": ["list", "current", "info", "stop", "clear", "install", "uninstall"] },
-                    "target": { "type": "string", "description": "Package name, filter keyword (for list), or local APK path (for install)" },
+                    "target": { "type": "string", "description": "Package name, filter keyword (list), or local APK path (install)" },
                     "scope": { "type": "string", "enum": ["third-party", "all", "system"], "default": "third-party" }
                 },
                 "required": ["action"]
@@ -472,43 +1029,45 @@ fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "android_file",
-            "description": "Transfer & manage files on Android (`push` auto-refreshes Gallery MediaScanner for images/videos, `pull`, `ls`, `rm`).",
+            "description": "Push (with MediaScanner refresh), pull, list, or delete files on Android storage.",
+            "annotations": { "destructiveHint": true },
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "serial": { "type": "string" },
                     "action": { "type": "string", "enum": ["push", "pull", "ls", "rm"] },
                     "local_path": { "type": "string" },
-                    "remote_path": { "type": "string", "description": "Remote path on phone (defaults to /sdcard/Pictures/ on push)" }
+                    "remote_path": { "type": "string", "description": "Remote device path (defaults to /sdcard/Pictures/ on push)" }
                 },
                 "required": ["action"]
             }
         },
         {
             "name": "android_wifi_adb",
-            "description": "Manage Wireless ADB (`enable` 1-click USB-to-WiFi switch, `pair`, `connect`, `disconnect`, `ip`).",
+            "description": "Manage Wireless ADB (`enable` USB-to-Wi-Fi, `pair`, `connect`, `disconnect`, `ip`).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "serial": { "type": "string" },
                     "action": { "type": "string", "enum": ["enable", "pair", "connect", "disconnect", "ip"] },
-                    "host_port": { "type": "string", "description": "ip:port for pair/connect/disconnect" },
+                    "host_port": { "type": "string", "description": "ip:port endpoint for pair/connect/disconnect" },
                     "code": { "type": "string", "description": "6-digit pairing code for Android 11+ pair" },
-                    "port": { "type": "integer", "default": 5555 }
+                    "port": { "type": "integer", "default": 5555, "minimum": 1, "maximum": 65535 }
                 },
                 "required": ["action"]
             }
         },
         {
             "name": "android_system",
-            "description": "System controls & diagnostics: `notifications` (expand notification shade), `quick-settings`, `collapse`, `logcat` (recent logs or `--crash`), `prop` (`getprop`), `shell` (bounded non-interactive adb shell).",
+            "description": "Control statusbar (`notifications`, `quick-settings`, `collapse`) or run `logcat`, `prop`, or bounded `shell`.",
+            "annotations": { "destructiveHint": true },
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "serial": { "type": "string" },
                     "action": { "type": "string", "enum": ["notifications", "quick-settings", "collapse", "logcat", "prop", "shell"] },
-                    "target": { "type": "string", "description": "Property key (for prop), package filter (for logcat), or shell command (for shell)" },
-                    "lines": { "type": "integer", "default": 80 },
+                    "target": { "type": "string", "description": "Property key (prop), package filter (logcat), or command (shell)" },
+                    "lines": { "type": "integer", "default": 80, "minimum": 1, "maximum": 500 },
                     "crash_only": { "type": "boolean", "default": false }
                 },
                 "required": ["action"]
@@ -517,38 +1076,14 @@ fn mcp_tool_definitions() -> Value {
     ])
 }
 
-fn check_mcp_gate(
-    serial: &str,
-    mode: PrivilegeMode,
-    ui_mode: UiMode,
-    gate: bool,
-) -> Result<(), String> {
-    match ui_mode {
-        UiMode::Headless => {
-            if gate {
-                live::enforce_live_control_gate(serial)?;
-            }
-            Ok(())
-        }
-        UiMode::Visual => {
-            let _ = live::ensure_background_visual_deck(
-                Some(serial),
-                mode,
-                live::DEFAULT_LIVE_UI_PORT,
-                true,
-            )?;
-            if gate {
-                live::enforce_live_control_gate(serial)?;
-            }
-            Ok(())
-        }
-        UiMode::Auto => {
-            if gate {
-                live::enforce_live_control_gate(serial)?;
-            }
-            Ok(())
-        }
+fn check_mcp_gate(serial: &str, session: &mut McpSession, gate: bool) -> Result<(), String> {
+    if session.ui_mode == UiMode::Visual {
+        session.ensure_visual_deck_best_effort(serial);
     }
+    if gate {
+        live::enforce_live_control_gate(serial)?;
+    }
+    Ok(())
 }
 
 fn send_mcp_telemetry(serial: &str, ui_mode: UiMode, event: Value) {
@@ -558,46 +1093,86 @@ fn send_mcp_telemetry(serial: &str, ui_mode: UiMode, event: Value) {
 }
 
 fn handle_tool_call(
-    default_serial: Option<&str>,
-    mode: PrivilegeMode,
-    ui_mode: &mut UiMode,
+    session: &mut McpSession,
     tool_name: &str,
     args: &Value,
 ) -> Result<String, String> {
     if tool_name == "android_list_devices" {
-        let rows = fleet::inspect_fleet_parallel(mode, false)?;
+        let rows = fleet::inspect_fleet_parallel(session.privilege, false)?;
         return serde_json::to_string_pretty(&rows).map_err(|e| e.to_string());
     }
 
-    let target_serial = args
+    let target_serial_owned = args
         .get("serial")
         .and_then(|v| v.as_str())
-        .or(default_serial);
+        .map(|s| s.to_string())
+        .or_else(|| session.default_serial.clone());
+    let target_serial = target_serial_owned.as_deref();
+
+    if tool_name == "android_control_status" {
+        let serial = resolve_serial(target_serial)?;
+        let st = live::get_live_control_state(&serial);
+        return serde_json::to_string_pretty(&json!({
+            "serial": serial,
+            "mode": st.mode,
+            "reason": st.reason,
+            "since_epoch_ms": st.since_epoch_ms,
+            "owner_pid": st.owner_pid,
+            "agent_allowed": st.mode == "agent"
+        }))
+        .map_err(|e| e.to_string());
+    }
 
     if tool_name == "android_set_mode" {
         let req_mode = args
             .get("mode")
             .and_then(|v| v.as_str())
-            .unwrap_or("headless");
-        if req_mode == "visual" {
-            *ui_mode = UiMode::Visual;
-            let p = live::ensure_background_visual_deck(
-                target_serial,
-                mode,
-                live::DEFAULT_LIVE_UI_PORT,
-                true,
-            )?;
-            return Ok(format!("Visual mode enabled -> http://127.0.0.1:{}", p));
-        } else {
-            *ui_mode = UiMode::Headless;
-            let _ = live::stop_background_visual_deck(target_serial)?;
-            return Ok("Headless mode enabled (0% video overhead; <15ms DOM bridge active)".into());
-        }
+            .ok_or("Missing required parameter `mode` ('headless' or 'visual')")?;
+        let serial = resolve_serial(target_serial)?;
+        return match req_mode {
+            "visual" => {
+                live::clear_user_dismissed_flag(&serial);
+                session.visual_failure_backoff.remove(&serial);
+                session.dismissal_notified_serials.remove(&serial);
+                session.pending_dismissal_notice = None;
+                let outcome = live::ensure_background_visual_deck_detailed(
+                    Some(&serial),
+                    session.privilege,
+                    session.ui_port,
+                    true,
+                    Some(std::process::id()),
+                    true,
+                )?;
+                session.ui_mode = UiMode::Visual;
+                if outcome.spawned_by_caller {
+                    session
+                        .owned_visual_decks
+                        .insert(serial.clone(), outcome.instance_id);
+                }
+                Ok(format!(
+                    "Visual mode enabled for {} -> http://127.0.0.1:{}",
+                    serial, outcome.port
+                ))
+            }
+            "headless" => {
+                session.ui_mode = UiMode::Headless;
+                session.owned_visual_decks.remove(&serial);
+                let _ = live::stop_background_visual_deck(Some(&serial))?;
+                Ok(format!(
+                    "Headless mode enabled for {} (0% video overhead; <15ms DOM bridge active)",
+                    serial
+                ))
+            }
+            other => Err(format!(
+                "Invalid mode '{}': expected 'headless' or 'visual'",
+                other
+            )),
+        };
     }
 
     if tool_name == "android_open" {
         let serial = resolve_serial(target_serial)?;
-        check_mcp_gate(&serial, mode, *ui_mode, true)?;
+        check_mcp_gate(&serial, session, true)?;
         let target = args
             .get("target")
             .and_then(|v| v.as_str())
@@ -612,7 +1187,7 @@ fn handle_tool_call(
             .unwrap_or_else(|| format!("Open {}", target));
         send_mcp_telemetry(
             &serial,
-            *ui_mode,
+            session.ui_mode,
             json!({
                 "op": "open",
                 "label": badge,
@@ -623,32 +1198,68 @@ fn handle_tool_call(
     }
 
     if tool_name == "android_handoff" {
+        let serial = resolve_serial(target_serial)?;
         let reason = args
             .get("reason")
             .and_then(|v| v.as_str())
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
             .unwrap_or("Human verification needed");
-        if *ui_mode == UiMode::Visual {
-            let _ = live::ensure_background_visual_deck(
-                target_serial,
-                mode,
-                live::DEFAULT_LIVE_UI_PORT,
-                true,
-            );
+        let wait = args.get("wait").and_then(|v| v.as_bool()).unwrap_or(false);
+        let timeout_s = args
+            .get("timeout_s")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(DEFAULT_HANDOFF_WAIT_TIMEOUT_S)
+            .clamp(5, MAX_HANDOFF_WAIT_TIMEOUT_S);
+
+        if session.ui_mode == UiMode::Visual {
+            session.ensure_visual_deck_best_effort(&serial);
         }
-        return live::set_live_control_state(target_serial, None, "handoff", reason);
+
+        let resp = live::set_live_control_state(Some(&serial), None, "handoff", reason)?;
+        if !has_human_delivery_channel(&resp) {
+            return Err(format!(
+                "Handoff gate set on {}, but no human notification channel (Visual Deck overlay or Android notification) could be reached. Switch to visual mode (`android_set_mode` with `mode='visual'`) or alert the user directly and have them run `droiddom -s {} resume`. Raw status: {}",
+                serial, serial, resp
+            ));
+        }
+
+        if wait {
+            let delivered = serde_json::from_str::<Value>(&resp)
+                .ok()
+                .and_then(|v| v.get("delivered_via").cloned())
+                .unwrap_or_else(|| json!([]));
+            let wait_res = live::wait_for_handoff_resume(&serial, timeout_s);
+            return format_handoff_wait_result(&serial, delivered, wait_res, || {
+                live::get_live_control_state(&serial)
+            });
+        }
+
+        return Ok(resp);
     }
 
     if tool_name == "android_clipboard" {
+        let serial = resolve_serial(target_serial)?;
+        check_mcp_gate(&serial, session, true)?;
         let act = args.get("action").and_then(|v| v.as_str()).unwrap_or("get");
-        return if act == "set" {
-            let txt = args.get("text").and_then(|v| v.as_str()).unwrap_or("");
-            adb_ops::clipboard_set(target_serial, mode, txt)
-        } else {
-            adb_ops::clipboard_get(target_serial, mode)
+        return match act {
+            "set" => {
+                let txt = args
+                    .get("text")
+                    .and_then(|v| v.as_str())
+                    .ok_or("Missing `text` parameter for clipboard set")?;
+                adb_ops::clipboard_set(Some(&serial), session.privilege, txt)
+            }
+            "get" => adb_ops::clipboard_get(Some(&serial), session.privilege),
+            other => Err(format!(
+                "Unknown android_clipboard action '{}': expected 'get' or 'set'",
+                other
+            )),
         };
     }
 
     if tool_name == "android_app" {
+        let serial = resolve_serial(target_serial)?;
         let act = args
             .get("action")
             .and_then(|v| v.as_str())
@@ -658,31 +1269,67 @@ fn handle_tool_call(
             .get("scope")
             .and_then(|v| v.as_str())
             .unwrap_or("third-party");
+
+        if matches!(act, "stop" | "clear" | "install" | "uninstall") {
+            check_mcp_gate(&serial, session, true)?;
+        }
+
         return match act {
             "list" => adb_ops::app_list(
-                target_serial,
+                Some(&serial),
                 scope,
                 if tgt.is_empty() { None } else { Some(tgt) },
             ),
-            "current" => adb_ops::app_current(target_serial),
-            "info" => adb_ops::app_info(target_serial, tgt),
-            "stop" => adb_ops::app_stop(target_serial, tgt),
-            "clear" => adb_ops::app_clear(target_serial, tgt),
-            "install" => adb_ops::app_install(target_serial, tgt),
-            "uninstall" => adb_ops::app_uninstall(target_serial, tgt, false),
+            "current" => adb_ops::app_current(Some(&serial)),
+            "info" => {
+                if tgt.is_empty() {
+                    return Err("Missing `target` package name for `info`".into());
+                }
+                adb_ops::app_info(Some(&serial), tgt)
+            }
+            "stop" => {
+                if tgt.is_empty() {
+                    return Err("Missing `target` package name for `stop`".into());
+                }
+                adb_ops::app_stop(Some(&serial), tgt)
+            }
+            "clear" => {
+                if tgt.is_empty() {
+                    return Err("Missing `target` package name for `clear`".into());
+                }
+                adb_ops::app_clear(Some(&serial), tgt)
+            }
+            "install" => {
+                if tgt.is_empty() {
+                    return Err("Missing `target` APK path for `install`".into());
+                }
+                adb_ops::app_install(Some(&serial), tgt)
+            }
+            "uninstall" => {
+                if tgt.is_empty() {
+                    return Err("Missing `target` package name for `uninstall`".into());
+                }
+                adb_ops::app_uninstall(Some(&serial), tgt, false)
+            }
             _ => Err(format!("Unknown android_app action: {}", act)),
         };
     }
 
     if tool_name == "android_file" {
+        let serial = resolve_serial(target_serial)?;
         let act = args.get("action").and_then(|v| v.as_str()).unwrap_or("ls");
         let loc = args.get("local_path").and_then(|v| v.as_str());
         let rem = args.get("remote_path").and_then(|v| v.as_str());
+
+        if matches!(act, "push" | "pull" | "rm") {
+            check_mcp_gate(&serial, session, true)?;
+        }
+
         return match act {
-            "push" => adb_ops::file_push(target_serial, loc.ok_or("Missing local_path")?, rem),
-            "pull" => adb_ops::file_pull(target_serial, rem.ok_or("Missing remote_path")?, loc),
-            "ls" => adb_ops::file_ls(target_serial, rem.unwrap_or("/sdcard/Download")),
-            "rm" => adb_ops::file_rm(target_serial, rem.ok_or("Missing remote_path")?),
+            "push" => adb_ops::file_push(Some(&serial), loc.ok_or("Missing local_path")?, rem),
+            "pull" => adb_ops::file_pull(Some(&serial), rem.ok_or("Missing remote_path")?, loc),
+            "ls" => adb_ops::file_ls(Some(&serial), rem.unwrap_or("/sdcard/Download")),
+            "rm" => adb_ops::file_rm(Some(&serial), rem.ok_or("Missing remote_path")?),
             _ => Err(format!("Unknown android_file action: {}", act)),
         };
     }
@@ -691,55 +1338,101 @@ fn handle_tool_call(
         let act = args.get("action").and_then(|v| v.as_str()).unwrap_or("ip");
         let hp = args.get("host_port").and_then(|v| v.as_str());
         let code = args.get("code").and_then(|v| v.as_str()).unwrap_or("");
-        let port = args.get("port").and_then(|v| v.as_u64()).unwrap_or(5555) as u16;
+        let port = match args.get("port") {
+            Some(v) => {
+                let raw = v
+                    .as_u64()
+                    .ok_or("Invalid `port`: expected positive integer 1..=65535")?;
+                validate_port_u64(raw)?
+            }
+            None => 5555,
+        };
+
+        // Gate every Wi-Fi ADB mutation against active human handoff
+        if matches!(act, "enable" | "ip") {
+            let s = resolve_serial(target_serial)?;
+            check_mcp_gate(&s, session, true)?;
+            return match act {
+                "enable" => adb_ops::wifi_enable_and_connect(Some(&s), port),
+                "ip" => adb_ops::get_device_wifi_ip(&s),
+                _ => unreachable!(),
+            };
+        }
+
+        if let Some(s) = target_serial.or(hp)
+            && crate::adb::validate_serial(s).is_ok()
+        {
+            live::enforce_live_control_gate(s)?;
+        } else if let Ok(s) = resolve_serial(target_serial) {
+            live::enforce_live_control_gate(&s)?;
+        }
+
         return match act {
-            "enable" => adb_ops::wifi_enable_and_connect(target_serial, port),
             "pair" => adb_ops::wifi_pair(hp.ok_or("Missing host_port")?, code),
             "connect" => adb_ops::wifi_connect(hp.ok_or("Missing host_port")?),
             "disconnect" => adb_ops::wifi_disconnect(hp),
-            "ip" => {
-                let s = resolve_serial(target_serial)?;
-                adb_ops::get_device_wifi_ip(&s)
-            }
             _ => Err(format!("Unknown android_wifi_adb action: {}", act)),
         };
     }
 
     if tool_name == "android_system" {
+        let serial = resolve_serial(target_serial)?;
         let act = args
             .get("action")
             .and_then(|v| v.as_str())
             .unwrap_or("prop");
         let tgt = args.get("target").and_then(|v| v.as_str());
-        let lines = args.get("lines").and_then(|v| v.as_u64()).unwrap_or(80) as usize;
+        let lines = match args.get("lines") {
+            Some(v) => {
+                let raw = v
+                    .as_u64()
+                    .ok_or("Invalid `lines`: expected positive integer")?;
+                usize::try_from(raw)
+                    .map_err(|_| "Invalid `lines`: out of range".to_string())?
+                    .clamp(1, 500)
+            }
+            None => 80,
+        };
         let crash = args
             .get("crash_only")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
+
         return match act {
             "notifications" | "quick-settings" | "collapse" => {
-                adb_ops::sys_statusbar(target_serial, act)
+                check_mcp_gate(&serial, session, true)?;
+                adb_ops::sys_statusbar(Some(&serial), act)
             }
-            "logcat" => adb_ops::sys_logcat(target_serial, lines, crash, tgt),
-            "prop" => adb_ops::sys_prop(target_serial, tgt),
+            "logcat" => adb_ops::sys_logcat(Some(&serial), lines, crash, tgt),
+            "prop" => adb_ops::sys_prop(Some(&serial), tgt),
             "shell" => {
-                let s = resolve_serial(target_serial)?;
-                check_mcp_gate(&s, mode, *ui_mode, true)?;
-                adb_ops::sys_shell(Some(&s), tgt.ok_or("Missing shell command in `target`")?)
+                check_mcp_gate(&serial, session, true)?;
+                adb_ops::sys_shell(
+                    Some(&serial),
+                    tgt.ok_or("Missing shell command in `target`")?,
+                )
             }
             _ => Err(format!("Unknown android_system action: {}", act)),
         };
     }
 
     if tool_name == "android_webview_eval" {
-        let mut client = DaemonClient::connect_or_spawn(target_serial, mode)?;
-        check_mcp_gate(&client.serial, mode, *ui_mode, true)?;
+        let mut client = DaemonClient::connect_or_spawn(target_serial, session.privilege)?;
+        check_mcp_gate(&client.serial, session, true)?;
         let _ = client.ping();
         let socket = args
             .get("socket")
             .and_then(|v| v.as_str())
             .ok_or("Missing socket")?;
-        let page_idx = args.get("page_index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+        let page_idx = match args.get("page_index") {
+            Some(v) => {
+                let raw = v
+                    .as_u64()
+                    .ok_or("Invalid `page_index`: expected non-negative integer")?;
+                usize::try_from(raw).map_err(|_| "page_index out of range".to_string())?
+            }
+            None => 0,
+        };
         let expr = args
             .get("expression")
             .and_then(|v| v.as_str())
@@ -748,30 +1441,40 @@ fn handle_tool_call(
         return serde_json::to_string_pretty(&val).map_err(|e| e.to_string());
     }
 
-    let mut client = DaemonClient::connect_or_spawn(target_serial, mode)?;
-    let cache_file = state_cache_path(&client.serial);
+    let mut client = DaemonClient::connect_or_spawn(target_serial, session.privilege)?;
+    let cache_file = state_cache_path_for_scope(&client.serial, "mcp");
 
     match tool_name {
+        "android_wake" => {
+            check_mcp_gate(&client.serial, session, true)?;
+            let res = client.request("wake")?;
+            check_daemon_action_ok(&res, "mcp")?;
+            Ok(res)
+        }
         "android_snapshot" => {
-            check_mcp_gate(&client.serial, mode, *ui_mode, false)?;
+            check_mcp_gate(&client.serial, session, false)?;
             let t0 = Instant::now();
-            let disp_arg = args
-                .get("display_id")
-                .and_then(|v| v.as_i64())
-                .map(|d| d.to_string())
-                .unwrap_or_else(|| "-1".into());
-            let wake_flag = if args
+            let disp_arg = match args.get("display_id") {
+                Some(v) => {
+                    let raw = v.as_i64().ok_or("Invalid `display_id`: expected integer")?;
+                    i32::try_from(raw)
+                        .map_err(|_| "display_id out of i32 range".to_string())?
+                        .to_string()
+                }
+                None => "-1".into(),
+            };
+            let req_wake = args
                 .get("wake_if_needed")
                 .and_then(|v| v.as_bool())
-                .unwrap_or(true)
-            {
-                "1"
-            } else {
-                "0"
-            };
+                .unwrap_or(true);
+            // Never wake/dismiss keyguard implicitly while human handoff is active
+            let allow_wake =
+                req_wake && live::get_live_control_state(&client.serial).mode == "agent";
+            let wake_flag = if allow_wake { "1" } else { "0" };
             let cmd = format!("snapshot\t{}\t{}", disp_arg, wake_flag);
             let raw_json = client.request(&cmd)?;
             let rtt_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            check_daemon_action_ok(&raw_json, "mcp")?;
             let snap: RawSnapshot =
                 serde_json::from_str(&raw_json).map_err(|e| format!("Parse error: {}", e))?;
 
@@ -794,39 +1497,39 @@ fn handle_tool_call(
             let compiled = compile_semantic_dom(&client.serial, &snap, &cdp_atts, false);
             send_mcp_telemetry(
                 &client.serial,
-                *ui_mode,
+                session.ui_mode,
                 json!({
                     "op": "snapshot",
                     "latency_ms": rtt_ms,
                     "refs_count": compiled.state.elements.len(),
+                    "screenW": snap.screen_w,
+                    "screenH": snap.screen_h,
+                    "rotation": snap.rotation,
+                    "epoch": snap.epoch,
                     "label": format!("MCP Snapshot ({} @refs)", compiled.state.elements.len())
                 }),
             );
 
             let diff_requested = args.get("diff").and_then(|v| v.as_bool()).unwrap_or(false);
-            let out_text = if diff_requested && cache_file.exists() {
-                if let Ok(prev_str) = fs::read_to_string(&cache_file) {
-                    if let Ok(prev_state) = serde_json::from_str::<PersistedSessionState>(&prev_str)
-                    {
-                        compute_diff(&prev_state.compact_lines, &compiled.state.compact_lines)
-                    } else {
-                        compiled.compact_text.clone()
-                    }
-                } else {
-                    compiled.compact_text.clone()
-                }
+            let out_text = if diff_requested
+                && cache_file.exists()
+                && let Ok(prev_str) = fs::read_to_string(&cache_file)
+                && let Ok(prev_state) = serde_json::from_str::<PersistedSessionState>(&prev_str)
+            {
+                let diff_raw =
+                    compute_diff(&prev_state.compact_lines, &compiled.state.compact_lines);
+                rewrite_diff_hint_for_mcp(&diff_raw)
             } else {
                 compiled.compact_text.clone()
             };
 
-            let _ = fs::write(
-                &cache_file,
-                serde_json::to_string(&compiled.state).unwrap_or_default(),
-            );
+            if let Ok(serialized) = serde_json::to_string(&compiled.state) {
+                let _ = atomic_write_file(&cache_file, serialized.as_bytes());
+            }
             Ok(out_text)
         }
         "android_click" => {
-            check_mcp_gate(&client.serial, mode, *ui_mode, true)?;
+            check_mcp_gate(&client.serial, session, true)?;
             let ref_id = parse_flexible_ref(args.get("ref_id"))?;
             let long_press = args
                 .get("long_press")
@@ -846,20 +1549,33 @@ fn handle_tool_call(
 
             let t0 = Instant::now();
             let res = if let (Some(sock), Some(sel)) = (&el.cdp_socket, &el.cdp_selector) {
-                cdp::click_css_selector(&client.serial, sock, 0, sel)?.to_string()
+                let raw = cdp::click_css_selector_in_target(
+                    &client.serial,
+                    sock,
+                    el.target_id.as_deref(),
+                    sel,
+                )?;
+                check_cdp_action_ok(&raw)?
             } else {
                 let op = if long_press {
                     "long_click_node"
                 } else {
                     "click_node"
                 };
-                client.request(&format!("{}\t{}", op, el.raw_id))?
+                let cmd = if state.snapshot_epoch > 0 {
+                    format!("{}\t{}\t{}", op, el.raw_id, state.snapshot_epoch)
+                } else {
+                    format!("{}\t{}", op, el.raw_id)
+                };
+                let raw = client.request(&cmd)?;
+                check_daemon_action_ok(&raw, "mcp")?;
+                raw
             };
             let rtt_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
             send_mcp_telemetry(
                 &client.serial,
-                *ui_mode,
+                session.ui_mode,
                 json!({
                     "op": if long_press { "long_click" } else { "click" },
                     "ref_id": ref_id,
@@ -873,18 +1589,22 @@ fn handle_tool_call(
             Ok(res)
         }
         "android_type" => {
-            check_mcp_gate(&client.serial, mode, *ui_mode, true)?;
+            check_mcp_gate(&client.serial, session, true)?;
             let ref_id = parse_flexible_ref(args.get("ref_id"))?;
             let text = args
                 .get("text")
                 .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .replace(['\t', '\n', '\r'], " ");
+                .ok_or("Missing required parameter `text`")?;
+            let clear = args.get("clear").and_then(|v| v.as_bool()).unwrap_or(false);
+            let submit = args
+                .get("submit")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             let state = load_state(&cache_file)?;
             let el = state
                 .elements
                 .get(&ref_id)
-                .ok_or_else(|| format!("@ref {} not found", ref_id))?;
+                .ok_or_else(|| format!("@ref {} not found; call android_snapshot first", ref_id))?;
 
             let badge = args
                 .get("label")
@@ -894,15 +1614,54 @@ fn handle_tool_call(
 
             let t0 = Instant::now();
             let res = if let (Some(sock), Some(sel)) = (&el.cdp_socket, &el.cdp_selector) {
-                cdp::fill_css_selector(&client.serial, sock, 0, sel, &text)?.to_string()
+                if clear && !text.is_empty() {
+                    let clr = cdp::fill_css_selector_in_target(
+                        &client.serial,
+                        sock,
+                        el.target_id.as_deref(),
+                        sel,
+                        "",
+                    )?;
+                    check_cdp_action_ok(&clr)?;
+                }
+                let raw = cdp::fill_css_selector_in_target(
+                    &client.serial,
+                    sock,
+                    el.target_id.as_deref(),
+                    sel,
+                    text,
+                )?;
+                check_cdp_action_ok(&raw)?
             } else {
-                client.request(&format!("set_text\t{}\t{}", el.raw_id, text))?
+                if clear && !text.is_empty() {
+                    let clr_cmd = if state.snapshot_epoch > 0 {
+                        format!("set_text\t{}\t\t{}", el.raw_id, state.snapshot_epoch)
+                    } else {
+                        format!("set_text\t{}\t", el.raw_id)
+                    };
+                    let clr_raw = client.request(&clr_cmd)?;
+                    check_daemon_action_ok(&clr_raw, "mcp")?;
+                }
+                let b64 = adb_ops::base64_encode(text.as_bytes());
+                let cmd = if state.snapshot_epoch > 0 {
+                    format!("set_text\t{}\t{}\t{}", el.raw_id, b64, state.snapshot_epoch)
+                } else {
+                    format!("set_text\t{}\t{}", el.raw_id, b64)
+                };
+                let raw = client.request(&cmd)?;
+                check_daemon_action_ok(&raw, "mcp")?;
+                raw
             };
+
+            if submit {
+                let sub_raw = client.request("key\t66")?;
+                check_daemon_action_ok(&sub_raw, "mcp")?;
+            }
             let rtt_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
             send_mcp_telemetry(
                 &client.serial,
-                *ui_mode,
+                session.ui_mode,
                 json!({
                     "op": "type",
                     "ref_id": ref_id,
@@ -916,17 +1675,18 @@ fn handle_tool_call(
             Ok(res)
         }
         "android_scroll" => {
-            check_mcp_gate(&client.serial, mode, *ui_mode, true)?;
+            check_mcp_gate(&client.serial, session, true)?;
             let ref_id = parse_flexible_ref(args.get("ref_id"))?;
-            let dir = args
+            let raw_dir = args
                 .get("direction")
                 .and_then(|v| v.as_str())
-                .unwrap_or("forward");
+                .unwrap_or("down");
+            let dir = validate_scroll_direction(raw_dir)?;
             let state = load_state(&cache_file)?;
             let el = state
                 .elements
                 .get(&ref_id)
-                .ok_or_else(|| format!("@ref {} not found", ref_id))?;
+                .ok_or_else(|| format!("@ref {} not found; call android_snapshot first", ref_id))?;
 
             let badge = args
                 .get("label")
@@ -935,12 +1695,21 @@ fn handle_tool_call(
                 .unwrap_or_else(|| format!("MCP Scroll {} @{}", dir, ref_id));
 
             let t0 = Instant::now();
-            let res = client.request(&format!("scroll_node\t{}\t{}", el.raw_id, dir))?;
+            let cmd = if state.snapshot_epoch > 0 {
+                format!(
+                    "scroll_node\t{}\t{}\t{}",
+                    el.raw_id, dir, state.snapshot_epoch
+                )
+            } else {
+                format!("scroll_node\t{}\t{}", el.raw_id, dir)
+            };
+            let res = client.request(&cmd)?;
+            check_daemon_action_ok(&res, "mcp")?;
             let rtt_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
             send_mcp_telemetry(
                 &client.serial,
-                *ui_mode,
+                session.ui_mode,
                 json!({
                     "op": "scroll",
                     "ref_id": ref_id,
@@ -954,9 +1723,12 @@ fn handle_tool_call(
             Ok(res)
         }
         "android_tap" => {
-            check_mcp_gate(&client.serial, mode, *ui_mode, true)?;
+            check_mcp_gate(&client.serial, session, true)?;
             let x = args.get("x").and_then(|v| v.as_f64()).ok_or("Missing x")? as f32;
             let y = args.get("y").and_then(|v| v.as_f64()).ok_or("Missing y")? as f32;
+            if !x.is_finite() || !y.is_finite() {
+                return Err("Coordinates x and y must be finite numbers".into());
+            }
             let badge = args
                 .get("label")
                 .and_then(|v| v.as_str())
@@ -964,10 +1736,11 @@ fn handle_tool_call(
                 .unwrap_or_else(|| format!("MCP Tap ({:.0}, {:.0})", x, y));
             let t0 = Instant::now();
             let res = client.request(&format!("tap\t{}\t{}", x, y))?;
+            check_daemon_action_ok(&res, "mcp")?;
             let rtt_ms = t0.elapsed().as_secs_f64() * 1000.0;
             send_mcp_telemetry(
                 &client.serial,
-                *ui_mode,
+                session.ui_mode,
                 json!({
                     "op": "tap",
                     "x": x.round() as i32,
@@ -979,7 +1752,7 @@ fn handle_tool_call(
             Ok(res)
         }
         "android_swipe" => {
-            check_mcp_gate(&client.serial, mode, *ui_mode, true)?;
+            check_mcp_gate(&client.serial, session, true)?;
             let x1 = args
                 .get("x1")
                 .and_then(|v| v.as_f64())
@@ -996,10 +1769,14 @@ fn handle_tool_call(
                 .get("y2")
                 .and_then(|v| v.as_f64())
                 .ok_or("Missing y2")? as f32;
+            if ![x1, y1, x2, y2].iter().all(|v| v.is_finite()) {
+                return Err("Swipe coordinates must be finite numbers".into());
+            }
             let dur = args
                 .get("duration_ms")
                 .and_then(|v| v.as_u64())
-                .unwrap_or(260);
+                .unwrap_or(260)
+                .clamp(30, 5000);
             let badge = args
                 .get("label")
                 .and_then(|v| v.as_str())
@@ -1008,11 +1785,13 @@ fn handle_tool_call(
                     format!("MCP Swipe ({:.0},{:.0})->({:.0},{:.0})", x1, y1, x2, y2)
                 });
             let t0 = Instant::now();
-            let res = client.request(&format!("swipe\t{}\t{}\t{}\t{}\t{}", x1, y1, x2, y2, dur))?;
+            let cmd = format!("swipe\t{}\t{}\t{}\t{}\t{}", x1, y1, x2, y2, dur);
+            let res = client.request_with_timeout(&cmd, dur.saturating_add(5000))?;
+            check_daemon_action_ok(&res, "mcp")?;
             let rtt_ms = t0.elapsed().as_secs_f64() * 1000.0;
             send_mcp_telemetry(
                 &client.serial,
-                *ui_mode,
+                session.ui_mode,
                 json!({
                     "op": "swipe",
                     "x": x2.round() as i32,
@@ -1024,11 +1803,8 @@ fn handle_tool_call(
             Ok(res)
         }
         "android_key" => {
-            check_mcp_gate(&client.serial, mode, *ui_mode, true)?;
-            let keycode = args
-                .get("keycode")
-                .and_then(|v| v.as_i64())
-                .ok_or("Missing keycode")?;
+            check_mcp_gate(&client.serial, session, true)?;
+            let keycode = parse_mcp_keycode(args.get("keycode"))?;
             let badge = args
                 .get("label")
                 .and_then(|v| v.as_str())
@@ -1036,10 +1812,11 @@ fn handle_tool_call(
                 .unwrap_or_else(|| format!("MCP Key {}", keycode));
             let t0 = Instant::now();
             let res = client.request(&format!("key\t{}", keycode))?;
+            check_daemon_action_ok(&res, "mcp")?;
             let rtt_ms = t0.elapsed().as_secs_f64() * 1000.0;
             send_mcp_telemetry(
                 &client.serial,
-                *ui_mode,
+                session.ui_mode,
                 json!({
                     "op": "key",
                     "label": badge,
@@ -1052,8 +1829,321 @@ fn handle_tool_call(
     }
 }
 
+fn format_handoff_wait_result<F>(
+    serial: &str,
+    delivered_via: Value,
+    wait_res: Result<live::ControlState, String>,
+    current_state: F,
+) -> Result<String, String>
+where
+    F: FnOnce() -> live::ControlState,
+{
+    match wait_res {
+        Ok(resumed) => serde_json::to_string_pretty(&json!({
+            "ok": true,
+            "serial": serial,
+            "resumed": true,
+            "still_waiting": false,
+            "mode": resumed.mode,
+            "reason": resumed.reason,
+            "since_epoch_ms": resumed.since_epoch_ms,
+            "delivered_via": delivered_via
+        }))
+        .map_err(|e| e.to_string()),
+        Err(err) => {
+            if err.contains("[DROID_HANDOFF_TIMEOUT]")
+                || err.to_ascii_lowercase().contains("timeout")
+            {
+                let st = current_state();
+                if st.mode == "agent" {
+                    return serde_json::to_string_pretty(&json!({
+                        "ok": true,
+                        "serial": serial,
+                        "resumed": true,
+                        "still_waiting": false,
+                        "mode": st.mode,
+                        "reason": st.reason,
+                        "since_epoch_ms": st.since_epoch_ms,
+                        "delivered_via": delivered_via
+                    }))
+                    .map_err(|e| e.to_string());
+                }
+                return serde_json::to_string_pretty(&json!({
+                    "ok": true,
+                    "serial": serial,
+                    "resumed": false,
+                    "still_waiting": true,
+                    "mode": st.mode,
+                    "reason": st.reason,
+                    "since_epoch_ms": st.since_epoch_ms,
+                    "delivered_via": delivered_via,
+                    "hint": "Human has not resumed yet. Call android_handoff(wait=true) or android_control_status to continue waiting, or ask user to click Resume / run droiddom resume."
+                }))
+                .map_err(|e| e.to_string());
+            }
+            Err(err)
+        }
+    }
+}
+
+fn rewrite_diff_hint_for_mcp(diff_text: &str) -> String {
+    diff_text
+        .replace(
+            "capture a fresh snapshot before clicking older @refs",
+            "call `android_snapshot` (without `diff`) before clicking older @refs",
+        )
+        .replace("run full `snapshot`", "call `android_snapshot`")
+}
+
 fn load_state(path: &std::path::Path) -> Result<PersistedSessionState, String> {
     let data = fs::read_to_string(path)
         .map_err(|_| "No cached snapshot found. Call android_snapshot first.".to_string())?;
     serde_json::from_str(&data).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn test_validate_scroll_direction() {
+        assert_eq!(validate_scroll_direction("down").unwrap(), "down");
+        assert_eq!(validate_scroll_direction("UP").unwrap(), "up");
+        assert_eq!(validate_scroll_direction(" left ").unwrap(), "left");
+        assert_eq!(validate_scroll_direction("right").unwrap(), "right");
+        assert_eq!(validate_scroll_direction("forward").unwrap(), "forward");
+        assert_eq!(validate_scroll_direction("backward").unwrap(), "backward");
+        assert!(validate_scroll_direction("backwards").is_err());
+        assert!(validate_scroll_direction("diagonal").is_err());
+        assert!(validate_scroll_direction("").is_err());
+    }
+
+    #[test]
+    fn test_parse_android_keycode() {
+        assert_eq!(parse_android_keycode_str("enter").unwrap(), 66);
+        assert_eq!(parse_android_keycode_str("BACK").unwrap(), 4);
+        assert_eq!(parse_android_keycode_str("home").unwrap(), 3);
+        assert_eq!(parse_android_keycode_str("recents").unwrap(), 187);
+        assert_eq!(parse_android_keycode_str("del").unwrap(), 67);
+        assert_eq!(parse_android_keycode_str("esc").unwrap(), 111);
+        assert_eq!(parse_android_keycode_str("tab").unwrap(), 61);
+        assert_eq!(parse_android_keycode_str("space").unwrap(), 62);
+        assert_eq!(parse_android_keycode_str("up").unwrap(), 19);
+        assert_eq!(parse_android_keycode_str("down").unwrap(), 20);
+        assert_eq!(parse_android_keycode_str("left").unwrap(), 21);
+        assert_eq!(parse_android_keycode_str("right").unwrap(), 22);
+        assert_eq!(parse_android_keycode_str("66").unwrap(), 66);
+        assert!(parse_android_keycode_str("not_a_key").is_err());
+        assert!(parse_android_keycode_str("-5").is_err());
+
+        assert_eq!(parse_mcp_keycode(Some(&json!(4))).unwrap(), 4);
+        assert_eq!(parse_mcp_keycode(Some(&json!("enter"))).unwrap(), 66);
+        assert!(parse_mcp_keycode(Some(&json!(99999))).is_err());
+        assert!(parse_mcp_keycode(None).is_err());
+    }
+
+    #[test]
+    fn test_validate_port_u64() {
+        assert_eq!(validate_port_u64(5555).unwrap(), 5555);
+        assert_eq!(validate_port_u64(65535).unwrap(), 65535);
+        assert!(validate_port_u64(0).is_err());
+        assert!(validate_port_u64(70000).is_err());
+    }
+
+    #[test]
+    fn test_rpc_framing_errors_and_cap() {
+        // Malformed newline JSON -> ParseError (does NOT silently drop or exit)
+        let mut cur = Cursor::new(b"{bad json\n".to_vec());
+        match read_rpc_message(&mut cur).unwrap() {
+            RpcReadEvent::ParseError(RpcFraming::Newline, _) => {}
+            other => panic!("expected ParseError, got {:?}", other),
+        }
+
+        // Oversized Content-Length -> OversizedFrame (capped at 16 MiB)
+        let oversized = format!("Content-Length: {}\r\n\r\n", MAX_RPC_CONTENT_LENGTH + 1);
+        let mut cur2 = Cursor::new(oversized.into_bytes());
+        match read_rpc_message(&mut cur2).unwrap() {
+            RpcReadEvent::OversizedFrame(RpcFraming::ContentLength, _) => {}
+            other => panic!("expected OversizedFrame, got {:?}", other),
+        }
+
+        // Invalid Content-Length header -> InvalidRequest
+        let mut cur3 = Cursor::new(b"Content-Length: not-a-number\r\n\r\n".to_vec());
+        match read_rpc_message(&mut cur3).unwrap() {
+            RpcReadEvent::InvalidRequest(RpcFraming::ContentLength, _) => {}
+            other => panic!("expected InvalidRequest, got {:?}", other),
+        }
+
+        // Valid Content-Length JSON
+        let body = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+        let frame = format!("Content-Length: {}\r\n\r\n{}", body.len(), body);
+        let mut cur4 = Cursor::new(frame.into_bytes());
+        match read_rpc_message(&mut cur4).unwrap() {
+            RpcReadEvent::Message(v, RpcFraming::ContentLength) => {
+                assert_eq!(v["method"], "ping");
+            }
+            other => panic!("expected Message, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_jsonrpc_null_id_unknown_tool_and_empty_batch() {
+        let mut session = McpSession::new(None, PrivilegeMode::Auto, UiMode::Headless, 0);
+
+        // Notification (no `id` field) -> None
+        let notif = json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
+        assert!(process_rpc_payload(&mut session, &notif).is_none());
+
+        // Explicit `"id": null` is NOT a notification -> returns response with id=null
+        let null_id_req = json!({"jsonrpc": "2.0", "id": null, "method": "ping"});
+        let resp = process_rpc_payload(&mut session, &null_id_req).unwrap();
+        assert_eq!(resp["id"], Value::Null);
+        assert!(resp.get("result").is_some());
+
+        // Unknown tool -> JSON-RPC -32602
+        let unknown_tool = json!({
+            "jsonrpc": "2.0",
+            "id": 9,
+            "method": "tools/call",
+            "params": { "name": "android_does_not_exist", "arguments": {} }
+        });
+        let resp2 = process_rpc_payload(&mut session, &unknown_tool).unwrap();
+        assert_eq!(resp2["error"]["code"], -32602);
+
+        // Empty batch -> JSON-RPC -32600
+        let empty_batch = json!([]);
+        let resp3 = process_rpc_payload(&mut session, &empty_batch).unwrap();
+        assert_eq!(resp3["error"]["code"], -32600);
+    }
+
+    #[test]
+    fn test_handoff_delivery_detection() {
+        assert!(!has_human_delivery_channel(
+            r#"{"ok":true,"delivered_via":["none"]}"#
+        ));
+        assert!(!has_human_delivery_channel(
+            r#"{"ok":true,"delivered_via":[]}"#
+        ));
+        assert!(!has_human_delivery_channel(
+            r#"{"ok":true,"headless_gate":true}"#
+        ));
+        assert!(has_human_delivery_channel(
+            r#"{"ok":true,"delivered_via":["overlay"]}"#
+        ));
+        assert!(has_human_delivery_channel(
+            r#"{"ok":true,"delivered_via":["android_notification"]}"#
+        ));
+    }
+
+    #[test]
+    fn test_check_daemon_stale_ref_message() {
+        let stale = r#"{"ok":false,"err":"STALE_REF","expectedEpoch":5,"gotEpoch":4}"#;
+        let err = check_daemon_action_ok(stale, "mcp").unwrap_err();
+        assert!(err.contains("STALE_REF"));
+        assert!(err.contains("android_snapshot"));
+    }
+
+    #[test]
+    fn test_handoff_wait_timeout_returns_non_error_still_waiting() {
+        let still_waiting_raw = format_handoff_wait_result(
+            "SER123",
+            json!(["overlay", "android_notification"]),
+            Err(
+                "[DROID_HANDOFF_TIMEOUT] Device 'SER123' remained in `handoff` mode after 45s"
+                    .into(),
+            ),
+            || live::ControlState {
+                mode: "handoff".into(),
+                reason: "Solve CAPTCHA".into(),
+                since_epoch_ms: 1700000000000,
+                owner_pid: 0,
+            },
+        )
+        .expect("timeout while still in handoff must be a non-error JSON payload");
+        let parsed: Value = serde_json::from_str(&still_waiting_raw).unwrap();
+        assert_eq!(parsed["ok"], true);
+        assert_eq!(parsed["resumed"], false);
+        assert_eq!(parsed["still_waiting"], true);
+        assert_eq!(parsed["mode"], "handoff");
+        assert!(
+            parsed["hint"]
+                .as_str()
+                .unwrap_or("")
+                .contains("android_handoff")
+        );
+
+        let resumed_raw = format_handoff_wait_result(
+            "SER123",
+            json!(["overlay"]),
+            Ok(live::ControlState {
+                mode: "agent".into(),
+                reason: "Resumed".into(),
+                since_epoch_ms: 0,
+                owner_pid: 0,
+            }),
+            || unreachable!("should not query current_state when already resumed"),
+        )
+        .unwrap();
+        let parsed2: Value = serde_json::from_str(&resumed_raw).unwrap();
+        assert_eq!(parsed2["ok"], true);
+        assert_eq!(parsed2["resumed"], true);
+        assert_eq!(parsed2["still_waiting"], false);
+
+        let fatal = format_handoff_wait_result(
+            "SER123",
+            json!(["overlay"]),
+            Err("Invalid ADB serial".into()),
+            || unreachable!(),
+        );
+        assert!(fatal.is_err());
+    }
+
+    #[test]
+    fn test_rewrite_diff_hint_matches_compiler_output() {
+        let prev = vec![
+            "@1 [btn:click] \"Continue\" (540,1200)".to_string(),
+            "@2 [btn:click] \"Cancel\" (540,1400)".to_string(),
+        ];
+        let curr = vec![
+            "@1 [text] \"Banner\" (540,200)".to_string(),
+            "@2 [btn:click] \"Continue\" (540,1200)".to_string(),
+            "@3 [btn:click] \"Cancel\" (540,1400)".to_string(),
+        ];
+        let diff = compute_diff(&prev, &curr);
+        assert!(
+            diff.contains("capture a fresh snapshot before clicking older @refs"),
+            "unexpected compiler diff text: {}",
+            diff
+        );
+        let rewritten = rewrite_diff_hint_for_mcp(&diff);
+        assert!(rewritten.contains("call `android_snapshot` (without `diff`)"));
+        assert!(!rewritten.contains("capture a fresh snapshot before clicking older @refs"));
+    }
+
+    #[test]
+    fn test_dismissal_notice_emitted_once_per_serial_and_handoff_default_timeout() {
+        let mut session = McpSession::new(None, PrivilegeMode::Auto, UiMode::Visual, 0);
+        session.record_dismissal_notice_once("SER1");
+        let first = session.take_pending_dismissal_notice();
+        assert!(first.as_deref().unwrap_or("").contains("android_set_mode"));
+        session.record_dismissal_notice_once("SER1");
+        assert!(session.take_pending_dismissal_notice().is_none());
+
+        let tools = mcp_tool_definitions();
+        let handoff = tools
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "android_handoff")
+            .unwrap();
+        assert_eq!(
+            handoff["inputSchema"]["properties"]["timeout_s"]["default"],
+            45
+        );
+        assert_eq!(
+            handoff["inputSchema"]["properties"]["timeout_s"]["maximum"],
+            300
+        );
+    }
 }
