@@ -24,11 +24,29 @@ OUT_JAR="${ROOT_DIR}/agent/build/droiddom-agent.jar"
 rm -rf "${CLASSES_DIR}"
 mkdir -p "${CLASSES_DIR}"
 
-mapfile -t JAVA_FILES < <(find "${ROOT_DIR}/agent/src" -name "*.java" | sort)
+JAVA_FILES=()
+while IFS= read -r f; do
+  JAVA_FILES+=("${f}")
+done < <(find "${ROOT_DIR}/agent/src" -name "*.java" | sort)
+
+if [[ ${#JAVA_FILES[@]} -eq 0 ]]; then
+  echo "[DroidDOM] Error: No Java sources found under ${ROOT_DIR}/agent/src." >&2
+  exit 1
+fi
+
 echo "[DroidDOM] Compiling ${#JAVA_FILES[@]} Java sources against $(basename "$(dirname "${ANDROID_JAR}")")..."
 javac --release 11 -encoding UTF-8 -cp "${ANDROID_JAR}" -d "${CLASSES_DIR}" "${JAVA_FILES[@]}"
 
-mapfile -t CLASS_FILES < <(find "${CLASSES_DIR}" -name "*.class" | sort)
+CLASS_FILES=()
+while IFS= read -r f; do
+  CLASS_FILES+=("${f}")
+done < <(find "${CLASSES_DIR}" -name "*.class" | sort)
+
+if [[ ${#CLASS_FILES[@]} -eq 0 ]]; then
+  echo "[DroidDOM] Error: No .class files produced under ${CLASSES_DIR}." >&2
+  exit 1
+fi
+
 echo "[DroidDOM] Packaging ${#CLASS_FILES[@]} class files with d8 -> droiddom-agent.jar..."
 "${D8_BIN}" --min-api 26 --release --lib "${ANDROID_JAR}" --output "${OUT_JAR}" "${CLASS_FILES[@]}"
 
