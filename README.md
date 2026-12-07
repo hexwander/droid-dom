@@ -50,10 +50,30 @@ Most mobile automation setups for LLM agents rely on `adb shell screencap` + `ui
 Running `droiddom live` or `droiddom mode visual` opens a frameless, alpha-transparent native window (`tao + wry`) backed by hardware `MediaCodec` H.264 streaming (`DisplayManager` on Android 14–17+ and `SurfaceControl` fallback on Android 10–13) and GPU-accelerated `WebCodecs` (`hardwareAcceleration: "prefer-hardware"`) + GPU Canvas rendering.
 
 Key overlay capabilities:
-- **Zero-Idle Power Savings**: On-device H.264 encoding drops to `0 fps` on static screens, WebView2 animations are strictly demand-driven and suspend when minimized/hidden, and MCP-spawned overlays tear down automatically on MCP exit.
-- **Automatic Portrait ↔ Landscape Rotation**: Detects `0°/90°/180°/270°` orientation changes live, rebuilds the encoder/decoder cleanly without distortion, and dynamically resizes and clamps the native overlay within the active monitor work area (so the bottom Take Over / Resume bar stays visible even on 1080p@125% or 1366×768 laptops).
-- **Full Desktop Controls & Unified Takeover**: Supports primary-button click, long-press (`>450ms`), live drag (`touch down/move/up`), mouse wheel scrolling, zoom presets (`75%/100%/125%`), and focused desktop keyboard / IME typing + `Ctrl+V` paste in human control mode. Any human interaction atomically pauses the agent until **Resume**.
+- **Zero Windows CMD Flash & Zero-Idle Power Savings**: Every background `adb` / host subprocess executes silently with `CREATE_NO_WINDOW` (zero flashing black console windows on Windows). On-device H.264 encoding drops to `0 fps` on static screens, WebView2 animations are strictly demand-driven and suspend when minimized/hidden, and MCP-spawned overlays tear down automatically on MCP exit.
+- **Multi-Phone Management & Hot-Plug / USB→Wi-Fi Auto-Recovery**: Click the top bezel device capsule (`<Model> · <Serial>` + `USB`/`Wi-Fi` badge) to open the **Devices & Wi-Fi** tab—switch phones in-place (**Switch here**) or open independent side-by-side mirrors (**New window**). If a USB cable is unplugged, the overlay displays a live reconnecting banner, clears stale caches/forwards, and automatically resumes 60fps streaming when replugged—or seamlessly transitions to the same phone's active Wi-Fi ADB session (`ro.serialno` match).
+- **Built-in Wireless ADB Manager**: One-click **USB → Wi-Fi** (`adb tcpip` + connect + optional live stream switch), direct **Connect `ip:port`**, Android 11+ **Pair (`ip:port` + 6-digit code)**, and **Disconnect** right inside the overlay drawer.
+- **Screen-Off Mirroring & Automatic Rotation**: Turn off the phone's physical screen (`Alt+O`, `droiddom screen-power off`, or MCP `android_system` `screen_off`) while keeping 60fps mirroring and sub-10ms DOM control active; physical display power restores automatically on mirror close, stream disconnect, daemon exit, or `droiddom screen-power on` (or press the physical Power button). Portrait ↔ landscape (`0°/90°/180°/270°`) rotation resizes and clamps the overlay strictly inside the active monitor work area.
+- **Hot-Switchable Quality Presets & Live Log Console**: Switch between `Eco (720p/30fps)`, `Balanced (1080p/60fps)`, and `HD (1440p/60fps)`—or custom max edge, bitrate, and FPS—on the fly in **Settings & Logs** without restarting the window, with persisted preferences (`Always-on-Top`, mouse shortcuts, quality) and a live scrolling device/hub event log console.
+- **Full `scrcpy` Keyboard Shortcuts & Toggleable Mouse Shortcuts**: Supports primary-button click, long-press (`>450ms`), live drag, mouse wheel scrolling, focused desktop keyboard / IME typing + `Ctrl+V` paste, and persisted toggleable mouse shortcuts (default ON: **Right-click** = Back or Wake/Screen-On when display is off; **Middle-click** = Home). Any human interaction atomically pauses the agent until **Resume**.
 - **Per-Serial Isolation & Local Security**: Each device binds an isolated ephemeral loopback port (`--port 0` by default) guarded by per-launch random token authentication, strict `Host`/`Origin` validation, and non-clobbering X-Ray (`snapshot_readonly`).
+
+<details>
+<summary><b>Overlay Keyboard & Mouse Shortcuts Reference (<code>Alt+/</code> Cheat Sheet)</b></summary>
+
+| Shortcut | Action |
+| :--- | :--- |
+| `Alt+H` / `Alt+B` / `Alt+S` / `Alt+M` | Home / Back / Recents / Menu |
+| `Alt+P` / `Alt+↑` / `Alt+↓` | Power / Volume Up / Volume Down |
+| `Alt+N` / `Alt+Shift+N` | Expand / Collapse Notification Shade |
+| `Alt+R` | Rotate Screen 90° clockwise |
+| `Alt+O` / `Alt+Shift+O` | Screen-Off Mirroring (physical display off) / Restore Display |
+| `Alt+F` / `Alt+W` | Toggle Fit-Expand / Reset Zoom (`100%`) |
+| `Alt+/` (or `?` icon) | Toggle floating Shortcuts Cheat Sheet |
+| `Ctrl+Shift+X` / `Ctrl+Shift+I` | Toggle X-Ray `@ref` wireframes / Inspector drawer (`Trace` · `Devices & Wi-Fi` · `Settings & Logs`) |
+| **Right-click** / **Middle-click** *(toggleable, default ON)* | Back *(or Wake/Screen-On when screen is off)* / Home |
+
+</details>
 
 | Pointer Lock & Action VFX | `X-Ray @ref` Wireframe & `AGENT TRACE` | Human `Handoff` State |
 | :---: | :---: | :---: |
@@ -152,8 +172,8 @@ args = ["mcp", "--visual"]
 
 ### Exposed MCP Tools (20)
 
-- **UI Perception, Input & Control**: `android_list_devices`, `android_set_mode`, `android_control_status`, `android_open`, `android_snapshot`, `android_click`, `android_type` *(supports `clear` & `submit`)*, `android_scroll` *(`down`/`up`/`left`/`right`/`forward`/`backward`)*, `android_tap` *(physical display pixels)*, `android_swipe` *(physical display pixels)*, `android_key` *(integer or named keys like `enter`/`back`/`home`)*, `android_wake`, `android_handoff` *(supports `wait: true` & `timeout_s`)*, `android_webview_eval`
-- **Device & ADB Operations**: `android_screenshot` *(inline image + `physical`/`image`/`scale`/`rotation` metadata)*, `android_clipboard` *(UTF-8 get/set via resident daemon)*, `android_app` *(list, current, info, stop, `clear` [wipes all app data & logins], install, uninstall)*, `android_file` *(push with `MEDIA_SCANNER` refresh, pull, ls, rm)*, `android_wifi_adb` *(USB-to-Wi-Fi switch, pair, connect)*, `android_system` *(notification shade, logcat, getprop, bounded shell)*
+- **UI Perception, Input & Control**: `android_list_devices` *(reports `transport`: `usb`/`wifi`, `state`, `model`, `android_version`, `hw_serial`, SDK, ROM, warm ping)*, `android_set_mode`, `android_control_status`, `android_open`, `android_snapshot`, `android_click`, `android_type` *(supports `clear` & `submit`)*, `android_scroll` *(`down`/`up`/`left`/`right`/`forward`/`backward`)*, `android_tap` *(physical display pixels)*, `android_swipe` *(physical display pixels)*, `android_key` *(integer or named keys like `enter`/`back`/`home`)*, `android_wake`, `android_handoff` *(supports `wait: true` & `timeout_s`)*, `android_webview_eval`
+- **Device & ADB Operations**: `android_screenshot` *(inline image + `physical`/`image`/`scale`/`rotation` metadata)*, `android_clipboard` *(UTF-8 get/set via resident daemon)*, `android_app` *(list, current, info, stop, `clear` [wipes all app data & logins], install, uninstall)*, `android_file` *(push with `MEDIA_SCANNER` refresh, pull, ls, rm)*, `android_wifi_adb` *(USB-to-Wi-Fi switch, pair, connect, disconnect)*, `android_system` *(Screen-Off Mirroring `screen_off`/`screen_on`, screen `rotate` `toggle|0|90|180|270|auto`, notification shade, logcat, getprop, bounded shell)*
 
 **Snapshot & Coordinate Conventions**:
 - Snapshot lines follow `@id [role:flags] "label" -> url #res (cx,cy)` and bind `@ref` IDs to a monotonic `snapshot_epoch` (returning `STALE_REF` instead of clicking the wrong element if the UI changed).
@@ -178,7 +198,13 @@ droiddom click 10 --label "Enable Dark Mode"
 droiddom handoff "Verify 2FA prompt on phone, then click Resume" --wait --timeout 300
 droiddom resume
 
-# Common ADB device operations
+# Screen-Off Mirroring & screen rotation control
+droiddom screen-power off         # Turn physical screen off while mirroring/DOM stay active
+droiddom screen-power on          # Restore physical display
+droiddom rotate toggle            # Rotate 90° clockwise (`toggle` | `0` | `90` | `180` | `270` | `auto`)
+
+# Common ADB & multi-device operations
+droiddom devices --json           # Fast ADB device discovery (USB/Wi-Fi, state, model, Android version)
 droiddom app list
 droiddom app current
 droiddom clipboard set "Verification code: 482910"

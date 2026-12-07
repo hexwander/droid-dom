@@ -20,6 +20,10 @@ pub enum OverlayCmd {
         rotation: i32,
     },
     SetZoom(f64),
+    /// Toggles between normal zoom (1.0) and monitor-clamped fit-expand zoom (~1.35) (`Alt+F`).
+    ToggleFitExpand,
+    /// Resets window zoom cleanly back to 1.0 (`Alt+W`).
+    ResetZoom,
     SyncState,
     /// Un-minimizes, raises/focuses, and flashes taskbar attention for human handoff (`R2-P1-12`).
     Attention,
@@ -51,6 +55,7 @@ const DRAWER_CHROME_W: f64 = 276.0;
 const BASE_CHROME_H: f64 = 144.0;
 const DEFAULT_MON_W: f64 = 1920.0;
 const DEFAULT_MON_H: f64 = 1080.0;
+const FIT_EXPAND_ZOOM: f64 = 1.35;
 
 #[derive(Debug, Clone, Copy)]
 struct OverlayLayoutState {
@@ -59,7 +64,35 @@ struct OverlayLayoutState {
     rotation: i32,
     expanded: bool,
     zoom: f64,
+    fit_expanded: bool,
+    pre_fit_zoom: f64,
     pinned: bool,
+}
+
+fn apply_toggle_fit_expand(state: &mut OverlayLayoutState) -> bool {
+    let prev_zoom = state.zoom;
+    if !state.fit_expanded && state.zoom < FIT_EXPAND_ZOOM - 0.05 {
+        state.pre_fit_zoom = state.zoom.clamp(0.5, 1.5);
+        state.zoom = FIT_EXPAND_ZOOM;
+        state.fit_expanded = true;
+    } else {
+        let target = if state.fit_expanded && (state.pre_fit_zoom - FIT_EXPAND_ZOOM).abs() > 0.05 {
+            state.pre_fit_zoom.clamp(0.5, 1.5)
+        } else {
+            1.0
+        };
+        state.zoom = target;
+        state.fit_expanded = false;
+    }
+    (state.zoom - prev_zoom).abs() > 0.005
+}
+
+fn apply_reset_zoom(state: &mut OverlayLayoutState) -> bool {
+    let prev_zoom = state.zoom;
+    state.zoom = 1.0;
+    state.fit_expanded = false;
+    state.pre_fit_zoom = 1.0;
+    (state.zoom - prev_zoom).abs() > 0.005
 }
 
 /// Computes aspect-preserving, monitor-clamped native overlay position and logical size
@@ -250,6 +283,8 @@ fn parse_ipc_command(body: &str) -> Option<OverlayCmd> {
         "pin:0" | "pin:false" => Some(OverlayCmd::SetPinned(false)),
         "drawer_open" => Some(OverlayCmd::SetExpanded(true)),
         "drawer_close" => Some(OverlayCmd::SetExpanded(false)),
+        "toggle_fit" => Some(OverlayCmd::ToggleFitExpand),
+        "reset_zoom" => Some(OverlayCmd::ResetZoom),
         "sync_state" => Some(OverlayCmd::SyncState),
         "close" => Some(OverlayCmd::Close),
         _ => {
@@ -284,13 +319,17 @@ fn parse_ipc_command(body: &str) -> Option<OverlayCmd> {
 ///
 /// - `initial_viewport`: `(phys_w, phys_h, rotation)` so already-landscape phones open directly at
 ///   landscape dimensions with zero portrait flash.
+/// - `initial_pinned`: initial always-on-top state loaded from persisted user preferences.
+/// - `on_pin_change`: optional callback invoked whenever always-on-top state changes via IPC.
 /// - `on_close`: called once when the window exits; receives `user_initiated: bool` (`true` on
 ///   CloseRequested / IPC `"close"`, `false` on programmatic `OverlayCmd::Shutdown`).
 pub fn run_transparent_overlay(
     url: &str,
     initial_viewport: (u32, u32, i32),
+    initial_pinned: bool,
     shutdown_slot: Arc<Mutex<Option<EventLoopProxy<OverlayCmd>>>>,
     cleanup_marker: PathBuf,
+    on_pin_change: Option<Box<dyn Fn(bool) + Send>>,
     on_close: Option<Box<dyn FnOnce(bool) + Send>>,
 ) -> Result<(), String> {
     let event_loop = EventLoopBuilder::<OverlayCmd>::with_user_event().build();
@@ -305,7 +344,9 @@ pub fn run_transparent_overlay(
         rotation: initial_viewport.2,
         expanded: false,
         zoom: 1.0,
-        pinned: false,
+        fit_expanded: false,
+        pre_fit_zoom: 1.0,
+        pinned: initial_pinned,
     };
 
     #[allow(unused_mut)]
@@ -316,7 +357,7 @@ pub fn run_transparent_overlay(
         .with_decorations(false)
         .with_transparent(true)
         .with_visible(false)
-        .with_always_on_top(false);
+        .with_always_on_top(initial_pinned);
 
     #[cfg(target_os = "windows")]
     {
@@ -377,6 +418,7 @@ pub fn run_transparent_overlay(
 
     window.set_visible(true);
     let mut suspended = false;
+    let has_on_close = on_close.is_some();
     let mut on_close = on_close;
 
     event_loop.run(move |event, _, control_flow| {
@@ -391,7 +433,9 @@ pub fn run_transparent_overlay(
                 if let Some(cb) = on_close.take() {
                     cb(true);
                 }
-                let _ = std::fs::remove_file(&cleanup_marker);
+                if !has_on_close && !cleanup_marker.as_os_str().is_empty() {
+                    let _ = std::fs::remove_file(&cleanup_marker);
+                }
                 *control_flow = ControlFlow::Exit;
             }
             Event::WindowEvent {
@@ -442,11 +486,18 @@ pub fn run_transparent_overlay(
                 OverlayCmd::TogglePin => {
                     state.pinned = !state.pinned;
                     window.set_always_on_top(state.pinned);
+                    if let Some(ref cb) = on_pin_change {
+                        cb(state.pinned);
+                    }
                     sync_js_overlay_state(&webview, &state);
                 }
                 OverlayCmd::SetPinned(pinned) => {
+                    let changed = state.pinned != pinned;
                     state.pinned = pinned;
                     window.set_always_on_top(state.pinned);
+                    if changed && let Some(ref cb) = on_pin_change {
+                        cb(state.pinned);
+                    }
                     sync_js_overlay_state(&webview, &state);
                 }
                 OverlayCmd::SetExpanded(expanded) => {
@@ -482,6 +533,19 @@ pub fn run_transparent_overlay(
                     let clamped = factor.clamp(0.5, 1.5);
                     if (state.zoom - clamped).abs() > 0.005 {
                         state.zoom = clamped;
+                        state.fit_expanded = clamped >= FIT_EXPAND_ZOOM - 0.05;
+                        apply_layout(&window, &state, false);
+                    }
+                    sync_js_overlay_state(&webview, &state);
+                }
+                OverlayCmd::ToggleFitExpand => {
+                    if apply_toggle_fit_expand(&mut state) {
+                        apply_layout(&window, &state, false);
+                    }
+                    sync_js_overlay_state(&webview, &state);
+                }
+                OverlayCmd::ResetZoom => {
+                    if apply_reset_zoom(&mut state) {
                         apply_layout(&window, &state, false);
                     }
                     sync_js_overlay_state(&webview, &state);
@@ -493,6 +557,11 @@ pub fn run_transparent_overlay(
                     window.set_minimized(false);
                     window.set_visible(true);
                     set_webview_suspended(&webview, &mut suspended, false);
+                    if !state.pinned {
+                        // Brief top-most pulse ensures Windows brings background/minimized windows forward reliably.
+                        window.set_always_on_top(true);
+                        window.set_always_on_top(false);
+                    }
                     window.set_focus();
                     window.request_user_attention(Some(UserAttentionType::Critical));
                 }
@@ -500,14 +569,18 @@ pub fn run_transparent_overlay(
                     if let Some(cb) = on_close.take() {
                         cb(true);
                     }
-                    let _ = std::fs::remove_file(&cleanup_marker);
+                    if !has_on_close && !cleanup_marker.as_os_str().is_empty() {
+                        let _ = std::fs::remove_file(&cleanup_marker);
+                    }
                     *control_flow = ControlFlow::Exit;
                 }
                 OverlayCmd::Shutdown => {
                     if let Some(cb) = on_close.take() {
                         cb(false);
                     }
-                    let _ = std::fs::remove_file(&cleanup_marker);
+                    if !has_on_close && !cleanup_marker.as_os_str().is_empty() {
+                        let _ = std::fs::remove_file(&cleanup_marker);
+                    }
                     *control_flow = ControlFlow::Exit;
                 }
             },
@@ -648,6 +721,81 @@ mod tests {
                 rotation: 1
             })
         ));
+        assert!(matches!(
+            parse_ipc_command("toggle_fit"),
+            Some(OverlayCmd::ToggleFitExpand)
+        ));
+        assert!(matches!(
+            parse_ipc_command("reset_zoom"),
+            Some(OverlayCmd::ResetZoom)
+        ));
         assert!(parse_ipc_command("viewport:0:1080:1").is_none());
+    }
+
+    #[test]
+    fn toggle_fit_expand_and_reset_zoom_stay_clamped_inside_monitor() {
+        let mut st = OverlayLayoutState {
+            phys_w: 1080,
+            phys_h: 2400,
+            rotation: 0,
+            expanded: false,
+            zoom: 1.0,
+            fit_expanded: false,
+            pre_fit_zoom: 1.0,
+            pinned: true,
+        };
+
+        assert!(apply_toggle_fit_expand(&mut st));
+        assert!(st.fit_expanded);
+        assert!((st.zoom - FIT_EXPAND_ZOOM).abs() < 1e-6);
+
+        // Monitor clamping on small 1366x768 laptop and 2560x1440 monitor near bottom-right corner
+        for mon in [
+            LogicalRect::new(
+                LogicalPosition::new(0.0, 0.0),
+                LogicalSize::new(1366.0, 768.0),
+            ),
+            LogicalRect::new(
+                LogicalPosition::new(0.0, 0.0),
+                LogicalSize::new(2560.0, 1440.0),
+            ),
+            LogicalRect::new(
+                LogicalPosition::new(-1920.0, 0.0),
+                LogicalSize::new(1920.0, 1080.0),
+            ),
+        ] {
+            let corner_prev = LogicalRect::new(
+                LogicalPosition::new(
+                    mon.pos.x + mon.size.width - 360.0,
+                    mon.pos.y + mon.size.height - 600.0,
+                ),
+                LogicalSize::new(360.0, 600.0),
+            );
+            let fit_rect = compute_overlay_geometry(
+                (st.phys_w, st.phys_h),
+                true,
+                st.zoom,
+                mon,
+                Some(corner_prev),
+                false,
+            );
+            assert!(fit_rect.pos.x >= mon.pos.x - 0.5);
+            assert!(fit_rect.pos.y >= mon.pos.y - 0.5);
+            assert!(fit_rect.pos.x + fit_rect.size.width <= mon.pos.x + mon.size.width + 1.0);
+            assert!(
+                fit_rect.pos.y + fit_rect.size.height <= mon.pos.y + mon.size.height * 0.96 + 1.0
+            );
+        }
+
+        // Second toggle restores previous zoom cleanly
+        assert!(apply_toggle_fit_expand(&mut st));
+        assert!(!st.fit_expanded);
+        assert!((st.zoom - 1.0).abs() < 1e-6);
+
+        // Reset zoom resets from arbitrary zoom back to 1.0
+        st.zoom = 0.75;
+        assert!(apply_reset_zoom(&mut st));
+        assert!((st.zoom - 1.0).abs() < 1e-6);
+        assert!(!apply_reset_zoom(&mut st));
     }
 }

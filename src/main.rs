@@ -26,7 +26,7 @@ use std::time::Instant;
 #[derive(Parser)]
 #[command(
     name = "droiddom",
-    version = "0.3.0",
+    version = env!("CARGO_PKG_VERSION"),
     about = "Sub-10ms Android semantic DOM bridge, transparent 60fps H.264 desktop overlay, and MCP server (API 29-37)"
 )]
 struct Cli {
@@ -175,6 +175,13 @@ enum Commands {
         action: WebviewCmd,
     },
 
+    /// Fast ADB device list with USB/Wi-Fi transport, state, model, and Android version (no daemon spawn)
+    Devices {
+        /// Emit machine-readable JSON array of ADB device details
+        #[arg(long)]
+        json: bool,
+    },
+
     /// Parallel multi-device Android fleet orchestration & compatibility matrix tools
     Fleet {
         #[command(subcommand)]
@@ -183,6 +190,20 @@ enum Commands {
 
     /// Wake up sleeping display and dismiss swipe keyguard (if no PIN is set)
     Wake,
+
+    /// Toggle physical display power while keeping mirror/DOM active (`off` = Screen-Off Mirroring, `on` = restore display)
+    ScreenPower {
+        /// Physical display power mode: `off` or `on`
+        #[arg(value_name = "MODE")]
+        state: String,
+    },
+
+    /// Rotate or lock phone screen orientation (`toggle`, `0`, `90`, `180`, `270`, or `auto`)
+    Rotate {
+        /// Orientation mode: `toggle` (90 deg clockwise), `0`, `90`, `180`, `270`, or `auto`
+        #[arg(value_name = "MODE", default_value = "toggle")]
+        orientation: String,
+    },
 
     /// Click an @ref element (Native Binder performAction, Flutter virtual node, or CDP CSS selector)
     Click {
@@ -381,8 +402,14 @@ enum WifiCmd {
     Pair { host_port: String, code: String },
     /// Connect to wireless ADB endpoint (use the main Wireless Debugging `ip:port`, which differs from the pairing port)
     Connect { host_port: String },
-    /// Disconnect wireless ADB endpoint
-    Disconnect { host_port: Option<String> },
+    /// Disconnect a specific wireless ADB endpoint (or pass `--all` to disconnect all wireless devices)
+    Disconnect {
+        /// Target wireless ADB endpoint (`ip:port` or mDNS serial; defaults to wireless `-s <serial>` if provided)
+        host_port: Option<String>,
+        /// Explicitly disconnect ALL wireless ADB devices
+        #[arg(long, conflicts_with = "host_port")]
+        all: bool,
+    },
     /// Print the phone's current Wi-Fi IPv4 address
     Ip,
 }
@@ -943,15 +970,40 @@ fn run() -> Result<(), String> {
                 }
                 println!("{}", adb_ops::wifi_connect(&host_port)?);
             }
-            WifiCmd::Disconnect { host_port } => {
-                if let Some(s) = cli.serial.as_deref().or(host_port.as_deref())
-                    && validate_serial(s).is_ok()
-                {
-                    live::enforce_live_control_gate(s)?;
-                } else if let Ok(s) = resolve_serial(cli.serial.as_deref()) {
-                    live::enforce_live_control_gate(&s)?;
+            WifiCmd::Disconnect { host_port, all } => {
+                let plan = mcp::resolve_wifi_disconnect_plan(
+                    host_port.as_deref(),
+                    cli.serial.as_deref(),
+                    all,
+                )?;
+                match plan {
+                    mcp::WifiDisconnectPlan::Target(target) => {
+                        if validate_serial(&target).is_ok() {
+                            live::enforce_live_control_gate(&target)?;
+                        }
+                        if let Some(s) = cli.serial.as_deref()
+                            && s != target
+                            && validate_serial(s).is_ok()
+                        {
+                            live::enforce_live_control_gate(s)?;
+                        }
+                        println!("{}", adb_ops::wifi_disconnect_target(&target)?);
+                    }
+                    mcp::WifiDisconnectPlan::All => {
+                        if let Ok(devs) = adb::list_adb_devices_detailed(false) {
+                            for d in devs {
+                                if d.transport == "wifi" && validate_serial(&d.serial).is_ok() {
+                                    live::enforce_live_control_gate(&d.serial)?;
+                                }
+                            }
+                        } else if let Some(s) = cli.serial.as_deref()
+                            && validate_serial(s).is_ok()
+                        {
+                            live::enforce_live_control_gate(s)?;
+                        }
+                        println!("{}", adb_ops::wifi_disconnect_all()?);
+                    }
                 }
-                println!("{}", adb_ops::wifi_disconnect(host_port.as_deref())?);
             }
             WifiCmd::Ip => {
                 let serial = resolve_serial(cli.serial.as_deref())?;
@@ -1022,7 +1074,11 @@ fn run() -> Result<(), String> {
             };
             let ctrl = live::get_live_control_state(&serial);
 
-            println!("=== DroidDOM v0.3 Android 10-17 & Multi-ROM Doctor ===");
+            println!(concat!(
+                "=== DroidDOM v",
+                env!("CARGO_PKG_VERSION"),
+                " Android 10-17 & Multi-ROM Doctor ==="
+            ));
             println!("Device Serial   : {}", serial);
             println!("Session Mode    : {} | Control: {}", active_mode, ctrl.mode);
             println!("Privilege Flavor: {}", client.flavor.label());
@@ -1037,11 +1093,100 @@ fn run() -> Result<(), String> {
             println!("Daemon Telemetry: {}", info_json);
         }
 
+        Commands::Devices { json: as_json } => {
+            let devices = adb::list_adb_devices_detailed(true)?;
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&devices).map_err(|e| e.to_string())?
+                );
+            } else if devices.is_empty() {
+                println!("No ADB devices attached.");
+            } else {
+                println!(
+                    "| {:<22} | {:<12} | {:<6} | {:<20} | {:<9} | {:<18} |",
+                    "Serial", "State", "Link", "Model", "Android", "HW Serial"
+                );
+                println!(
+                    "|{:-<24}|{:-<14}|{:-<8}|{:-<22}|{:-<11}|{:-<20}|",
+                    "", "", "", "", "", ""
+                );
+                for d in &devices {
+                    let model = if d.model.is_empty() { "-" } else { &d.model };
+                    let ver = if d.android_version.is_empty() {
+                        "-"
+                    } else {
+                        &d.android_version
+                    };
+                    let hw = if d.hw_serial.is_empty() {
+                        "-"
+                    } else {
+                        &d.hw_serial
+                    };
+                    println!(
+                        "| {:<22} | {:<12} | {:<6} | {:<20} | {:<9} | {:<18} |",
+                        d.serial, d.state, d.transport, model, ver, hw
+                    );
+                }
+            }
+        }
+
         Commands::Wake => {
             let mut client = DaemonClient::connect_or_spawn(cli.serial.as_deref(), cli.privilege)?;
             prepare_ui_gate(&client.serial, cli.privilege, ui_mode, true)?;
             let resp = client.request("wake")?;
             mcp::check_daemon_action_ok(&resp, "cli")?;
+            println!("{}", resp);
+        }
+
+        Commands::ScreenPower { state } => {
+            let power_mode = mcp::validate_screen_power_mode(&state)?;
+            let serial = resolve_serial(cli.serial.as_deref())?;
+            prepare_ui_gate(&serial, cli.privilege, ui_mode, true)?;
+            let mut client = DaemonClient::connect_or_spawn(Some(&serial), cli.privilege)?;
+            let t0 = Instant::now();
+            let resp = client.request(&format!("screen_power\t{}", power_mode))?;
+            mcp::check_daemon_action_ok(&resp, "cli")?;
+            let rtt_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            live::emit_live_telemetry(
+                &client.serial,
+                json!({
+                    "type": "display_power",
+                    "off": power_mode == "off"
+                }),
+            );
+            dispatch_telemetry(
+                &client.serial,
+                ui_mode,
+                json!({
+                    "op": "screen_power",
+                    "mode": power_mode,
+                    "label": format!("Screen power {}", power_mode),
+                    "latency_ms": rtt_ms
+                }),
+            );
+            println!("{}", resp);
+        }
+
+        Commands::Rotate { orientation } => {
+            let rot_mode = mcp::validate_rotate_mode(&orientation)?;
+            let serial = resolve_serial(cli.serial.as_deref())?;
+            prepare_ui_gate(&serial, cli.privilege, ui_mode, true)?;
+            let mut client = DaemonClient::connect_or_spawn(Some(&serial), cli.privilege)?;
+            let t0 = Instant::now();
+            let resp = client.request(&format!("rotate\t{}", rot_mode))?;
+            mcp::check_daemon_action_ok(&resp, "cli")?;
+            let rtt_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            dispatch_telemetry(
+                &client.serial,
+                ui_mode,
+                json!({
+                    "op": "rotate",
+                    "mode": rot_mode,
+                    "label": format!("Rotate {}", rot_mode),
+                    "latency_ms": rtt_ms
+                }),
+            );
             println!("{}", resp);
         }
 
@@ -1204,20 +1349,23 @@ fn run() -> Result<(), String> {
                 fix_oem,
                 json: as_json,
             } => {
-                let rows = fleet::inspect_fleet_parallel(cli.privilege, fix_oem)?;
-                let failed_count = rows.iter().filter(|r| !r.ok).count();
+                let rows = mcp::list_enriched_fleet_devices(cli.privilege, fix_oem)?;
+                let online_total = rows.iter().filter(|r| r.state == "device").count();
+                let failed_count = rows.iter().filter(|r| r.state == "device" && !r.ok).count();
                 if as_json {
                     println!(
                         "{}",
                         serde_json::to_string_pretty(&rows).map_err(|e| e.to_string())?
                     );
                 } else if rows.is_empty() {
-                    println!("No online ADB devices found.");
+                    println!("No ADB devices found.");
                     return Ok(());
                 } else {
                     println!(
-                        "| {:<18} | {:<6} | {:<18} | {:<20} | {:<24} | {:<24} | {:<10} | {:>9} | {:<20} |",
+                        "| {:<18} | {:<6} | {:<12} | {:<6} | {:<18} | {:<20} | {:<24} | {:<24} | {:<10} | {:>9} | {:<20} |",
                         "Serial",
+                        "Link",
+                        "State",
                         "Status",
                         "Device",
                         "Android / SDK",
@@ -1228,14 +1376,23 @@ fn run() -> Result<(), String> {
                         "Notes"
                     );
                     println!(
-                        "|{:-<20}|{:-<8}|{:-<20}|{:-<22}|{:-<26}|{:-<26}|{:-<12}|{:-<11}|{:-<22}|",
-                        "", "", "", "", "", "", "", "", ""
+                        "|{:-<20}|{:-<8}|{:-<14}|{:-<8}|{:-<20}|{:-<22}|{:-<26}|{:-<26}|{:-<12}|{:-<11}|{:-<22}|",
+                        "", "", "", "", "", "", "", "", "", "", ""
                     );
                     for r in &rows {
+                        let status = if r.state != "device" {
+                            "WAIT"
+                        } else if r.ok {
+                            "OK"
+                        } else {
+                            "FAIL"
+                        };
                         println!(
-                            "| {:<18} | {:<6} | {:<18} | {:<20} | {:<24} | {:<24} | {:<10} | {:>6.2} ms | {:<20} |",
+                            "| {:<18} | {:<6} | {:<12} | {:<6} | {:<18} | {:<20} | {:<24} | {:<24} | {:<10} | {:>6.2} ms | {:<20} |",
                             r.serial,
-                            if r.ok { "OK" } else { "FAIL" },
+                            r.transport,
+                            r.state,
+                            status,
                             r.model,
                             r.android_sdk,
                             r.rom,
@@ -1248,9 +1405,8 @@ fn run() -> Result<(), String> {
                 }
                 if failed_count > 0 {
                     return Err(format!(
-                        "{} of {} fleet device(s) failed readiness check",
-                        failed_count,
-                        rows.len()
+                        "{} of {} online fleet device(s) failed readiness check",
+                        failed_count, online_total
                     ));
                 }
             }
@@ -1586,7 +1742,11 @@ fn run() -> Result<(), String> {
             }
 
             println!(
-                "=== DroidDOM v0.3 Live Hardware Benchmark on {} ({} warm runs) ===",
+                concat!(
+                    "=== DroidDOM v",
+                    env!("CARGO_PKG_VERSION"),
+                    " Live Hardware Benchmark on {} ({} warm runs) ==="
+                ),
                 serial, iterations
             );
 
@@ -1644,8 +1804,10 @@ fn run() -> Result<(), String> {
             };
 
             println!();
+            let engine_header = concat!("DroidDOM v", env!("CARGO_PKG_VERSION"), " Engine");
             println!(
-                "| Metric                     | Legacy `uiautomator dump` | DroidDOM v0.3 Engine     | Improvement        |"
+                "| Metric                     | Legacy `uiautomator dump` | {:<24} | Improvement        |",
+                engine_header
             );
             println!(
                 "|----------------------------|---------------------------|--------------------------|--------------------|"
@@ -1676,4 +1838,81 @@ fn run() -> Result<(), String> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    #[test]
+    fn test_cli_debug_assert_and_screen_power_rotate_parsing() {
+        <Cli as CommandFactory>::command().debug_assert();
+
+        let sp = Cli::try_parse_from(["droiddom", "-s", "7582f0ad", "screen-power", "off"])
+            .expect("parse screen-power off");
+        assert_eq!(sp.serial.as_deref(), Some("7582f0ad"));
+        match sp.command {
+            Commands::ScreenPower { state } => assert_eq!(state, "off"),
+            _ => panic!("expected Commands::ScreenPower"),
+        }
+
+        let sp_with_mode =
+            Cli::try_parse_from(["droiddom", "--mode", "headless", "screen-power", "on"])
+                .expect("parse screen-power with global --mode");
+        assert_eq!(sp_with_mode.mode, UiMode::Headless);
+        match sp_with_mode.command {
+            Commands::ScreenPower { state } => assert_eq!(state, "on"),
+            _ => panic!("expected Commands::ScreenPower"),
+        }
+
+        let rot_auto = Cli::try_parse_from(["droiddom", "-s", "7582f0ad", "rotate", "auto"])
+            .expect("parse rotate auto");
+        assert_eq!(rot_auto.serial.as_deref(), Some("7582f0ad"));
+        match rot_auto.command {
+            Commands::Rotate { orientation } => assert_eq!(orientation, "auto"),
+            _ => panic!("expected Commands::Rotate"),
+        }
+
+        let rot_default = Cli::try_parse_from(["droiddom", "rotate"]).expect("parse rotate");
+        match rot_default.command {
+            Commands::Rotate { orientation } => assert_eq!(orientation, "toggle"),
+            _ => panic!("expected Commands::Rotate"),
+        }
+
+        let disc_hp = Cli::try_parse_from(["droiddom", "wifi", "disconnect", "192.168.1.50:5555"])
+            .expect("parse wifi disconnect host_port");
+        match disc_hp.command {
+            Commands::Wifi {
+                action: WifiCmd::Disconnect { host_port, all },
+            } => {
+                assert_eq!(host_port.as_deref(), Some("192.168.1.50:5555"));
+                assert!(!all);
+            }
+            _ => panic!("expected WifiCmd::Disconnect"),
+        }
+
+        let disc_all = Cli::try_parse_from(["droiddom", "wifi", "disconnect", "--all"])
+            .expect("parse wifi disconnect --all");
+        match disc_all.command {
+            Commands::Wifi {
+                action: WifiCmd::Disconnect { host_port, all },
+            } => {
+                assert!(host_port.is_none());
+                assert!(all);
+            }
+            _ => panic!("expected WifiCmd::Disconnect"),
+        }
+
+        assert!(
+            Cli::try_parse_from([
+                "droiddom",
+                "wifi",
+                "disconnect",
+                "192.168.1.50:5555",
+                "--all"
+            ])
+            .is_err()
+        );
+    }
 }

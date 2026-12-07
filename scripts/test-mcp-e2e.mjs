@@ -63,7 +63,12 @@ async function testContentLengthFraming() {
   const toolNames = new Set(responses[2].result.tools.map((t) => t.name));
   assert(toolNames.has("android_control_status"), "Missing android_control_status tool");
   assert(toolNames.has("android_wake"), "Missing android_wake tool");
-  console.log("  ✓ Content-Length framing OK (initialize + ping + 20 tools)");
+  const sysTool = responses[2].result.tools.find((t) => t.name === "android_system");
+  const sysActions = new Set(sysTool?.inputSchema?.properties?.action?.enum || []);
+  assert(sysActions.has("screen_off"), "android_system missing screen_off action");
+  assert(sysActions.has("screen_on"), "android_system missing screen_on action");
+  assert(sysActions.has("rotate"), "android_system missing rotate action");
+  console.log("  ✓ Content-Length framing OK (initialize + ping + 20 tools + v0.4 android_system actions)");
 }
 
 async function testNewlineMcpLiveHardware() {
@@ -109,7 +114,27 @@ async function testNewlineMcpLiveHardware() {
   const devRes = await callRpc("tools/call", { name: "android_list_devices", arguments: {} });
   const fleet = JSON.parse(devRes.result.content[0].text);
   assert(Array.isArray(fleet) && fleet.length >= 1, "No online Android device found for live test");
-  console.log(`  ✓ android_list_devices -> ${fleet[0].serial} (${fleet[0].model}, ${fleet[0].android_sdk}, warm=${fleet[0].warm_rtt_ms.toFixed(2)}ms)`);
+  const onlineDev = fleet.find((d) => d.state === "device") || fleet[0];
+  assert(
+    onlineDev.transport === "usb" || onlineDev.transport === "wifi",
+    `Expected transport usb|wifi, got ${onlineDev.transport}`
+  );
+  assert(onlineDev.state === "device", `Expected online device state='device', got ${onlineDev.state}`);
+  assert(
+    typeof onlineDev.android_version === "string" && onlineDev.android_version.length > 0,
+    "Missing android_version in android_list_devices response"
+  );
+  console.log(
+    `  ✓ android_list_devices -> ${onlineDev.serial} [${onlineDev.transport}/${onlineDev.state}] (${onlineDev.model}, Android ${onlineDev.android_version}, ${onlineDev.android_sdk}, warm=${onlineDev.warm_rtt_ms.toFixed(2)}ms)`
+  );
+
+  // Verify android_system rotate validation fails cleanly on invalid orientation
+  const badRotRes = await callRpc("tools/call", {
+    name: "android_system",
+    arguments: { serial: onlineDev.serial, action: "rotate", target: "45" },
+  });
+  assert(badRotRes.result?.isError === true, "Expected invalid rotate mode to return isError=true");
+  console.log("  ✓ android_system rotate input validation OK");
 
   // Open Display Settings via `android_open`
   const openRes = await callRpc("tools/call", {

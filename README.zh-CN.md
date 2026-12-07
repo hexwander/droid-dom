@@ -50,10 +50,30 @@
 执行 `droiddom live` 或 `droiddom mode visual` 会基于 `tao + wry` 启动无边框、逐像素 Alpha 透明的原生桌面窗口，并通过硬件 `MediaCodec`（Android 14–17+ 使用 `DisplayManager`，Android 10–13 自动回退 `SurfaceControl`）推送 60fps H.264 画面，由桌面端 GPU 加速的 `WebCodecs`（`prefer-hardware`）与 GPU Canvas 直接渲染。
 
 核心体验升级：
-- **GPU 加速与零空载功耗**：画面静止时设备端 H.264 编码自动降至 `0 fps`，桌面端动画严格按需触发并在窗口最小化/隐藏时完全挂起；由 MCP 会话拉起的悬浮窗在 MCP 断开时自动清理，不会常驻后台耗电。
-- **自动横竖屏切换与显示器自适应**：实时监听 `0°/90°/180°/270°` 屏幕旋转，无缝重建编码/解码流，并根据当前显示器工作区动态缩放并限位窗口（在 1080p@125% 或 1366×768 笔记本屏幕上也能完整显示底部接管/恢复按钮）。
-- **完整桌面键鼠交互与统一人工接管**：支持左键点击、长按（`>450ms`）、实时拖拽、滚轮滚动、缩放预设（`75%/100%/125%`），以及人工接管模式下的桌面键盘/中文输入法（IME）输入与 `Ctrl+V` 粘贴。任何人工操作都会统一切换至接管状态并暂停 Agent，点击 **Resume** 后恢复。
+- **Windows 零 CMD 黑框闪烁与零空载功耗**：所有后台 `adb` 与宿主子进程在 Windows 上统一设置 `CREATE_NO_WINDOW`，彻底消除黑框闪烁。画面静止时设备端 H.264 编码自动降至 `0 fps`，桌面端动画严格按需触发并在窗口最小化/隐藏时挂起；MCP 会话拉起的悬浮窗在断开时自动回收。
+- **多手机管理与 USB 热插拔 / USB→Wi-Fi 自动无感恢复**：点击顶部边框设备胶囊（显示 `<机型> · <序列号>` 与 `USB`/`Wi-Fi` 标识）即可打开 **Devices & Wi-Fi** 面板，支持单窗内一键切换设备（**Switch here**）或开启独立多窗口并行操控多台手机（**New window**）。拔掉数据线时自动弹出重连横幅并清理失效转发缓存，重新插线或同机已开启无线 ADB（按硬件序列号 `ro.serialno` 自动匹配）时立即自动恢复 60fps 画面流。
+- **内置无线 ADB 管理器**：悬浮窗内直接集成一键 **USB → Wi-Fi**（开启 `tcpip`、无线连接并可选无感切换当前画面流）、直连 `ip:port`、Android 11+ 无线调试配对（`ip:port` + 6 位配对码）与断开连接。
+- **息屏投屏（Screen-Off Mirroring）与横竖屏自适应**：支持息屏投屏（`Alt+O`、`droiddom screen-power off` 或 MCP `android_system` `screen_off`），关闭手机物理屏幕的同时保持 60fps 投屏与毫秒级 DOM 操控；在关闭悬浮窗、视频流断开、守护进程退出或执行 `droiddom screen-power on`（或按下手机电源键）时自动恢复物理亮屏。实时监听 `0°/90°/180°/270°` 旋转并自动按当前显示器工作区缩放限位。
+- **流画质热切换预设与实时日志控制台**：在 **Settings & Logs** 面板中无需重启窗口即可热切换 `Eco (720p/30fps)`、`Balanced (1080p/60fps)`、`HD (1440p/60fps)` 预设或自定义最大边长 / 码率 / 帧率，自动持久化窗口置顶、鼠标快捷键与画质偏好，并提供实时设备/热插拔/编码器事件日志控制台。
+- **完整 `scrcpy` 键盘快捷键与可开关鼠标快捷键**：支持左键点击、长按（`>450ms`）、实时拖拽、滚轮滚动、中文输入法（IME）输入与 `Ctrl+V` 粘贴，以及可持久化开关的鼠标快捷键（默认开启：**右键** = 返回，息屏状态下自动唤醒亮屏；**中键** = 回到主屏 Home）。任何人工操作都会统一进入接管状态并暂停 Agent，点击 **Resume** 后恢复。
 - **多设备端口隔离与本地鉴权**：每台设备默认绑定独立临时端口（`--port 0`），开启随机 Token + `Host`/`Origin` 校验，X-Ray 线框采用只读快照（`snapshot_readonly`）绝不污染 Agent 的 `@ref` 缓存。
+
+<details>
+<summary><b>悬浮窗键鼠快捷键一览（按 <code>Alt+/</code> 查看浮层速查表）</b></summary>
+
+| 快捷键 | 功能 |
+| :--- | :--- |
+| `Alt+H` / `Alt+B` / `Alt+S` / `Alt+M` | 主屏 Home / 返回 Back / 多任务 Recents / 菜单 Menu |
+| `Alt+P` / `Alt+↑` / `Alt+↓` | 电源键 / 音量加 / 音量减 |
+| `Alt+N` / `Alt+Shift+N` | 展开 / 收起通知栏 |
+| `Alt+R` | 顺时针旋转屏幕 90° |
+| `Alt+O` / `Alt+Shift+O` | 息屏投屏（关闭物理屏幕） / 恢复物理亮屏 |
+| `Alt+F` / `Alt+W` | 切换显示器自适应放大 / 重置 100% 缩放 |
+| `Alt+/`（或侧边栏 `?` 按钮） | 开关快捷键速查表浮层 |
+| `Ctrl+Shift+X` / `Ctrl+Shift+I` | 切换只读 X-Ray `@ref` 线框 / 侧边检查面板（`Trace` · `Devices & Wi-Fi` · `Settings & Logs`） |
+| **鼠标右键** / **鼠标中键** *(设置中可开关，默认开启)* | 返回 Back *(息屏时自动唤醒亮屏)* / 主屏 Home |
+
+</details>
 
 | 指针轨迹与按需动效 | `X-Ray @ref` 线框与操作回放 | 人工接管状态 (`handoff`) |
 | :---: | :---: | :---: |
@@ -141,8 +161,8 @@ args = ["mcp", "--visual"]
 
 ### 内置 20 个 MCP 工具
 
-- **界面感知、交互与人工接管**：`android_list_devices`、`android_set_mode`、`android_control_status`、`android_open`、`android_snapshot`、`android_click`、`android_type` *(支持 `clear` 清空与 `submit` 回车提交)*、`android_scroll` *(支持 `down`/`up`/`left`/`right`/`forward`/`backward`)*、`android_tap` *(物理像素坐标)*、`android_swipe` *(物理像素坐标)*、`android_key` *(支持整数键码或 `enter`/`back`/`home` 等键名)*、`android_wake`、`android_handoff` *(支持 `wait: true` 与 `timeout_s` 阻塞等待恢复)*、`android_webview_eval`
-- **设备与常用 ADB 能力**：`android_screenshot` *(内存抓图，返回多模态图像及 `physical`/`image`/`scale`/`rotation` 坐标元数据)*、`android_clipboard` *(常驻守护进程 UTF-8 剪贴板读写)*、`android_app` *(安装包列表、当前前台、版本信息、强行停止、清除应用全部数据（含登录态与本地数据）、安装/卸载)*、`android_file` *(文件推拉并自动刷新系统媒体库)*、`android_wifi_adb` *(无线调试切换、配对与连接)*、`android_system` *(通知栏控制、Logcat 崩溃日志、系统属性、限时 Shell)*
+- **界面感知、交互与人工接管**：`android_list_devices` *(返回 `transport` (`usb`/`wifi`)、`state`、机型、`android_version`、`hw_serial`、SDK、ROM 与热连接延迟)*、`android_set_mode`、`android_control_status`、`android_open`、`android_snapshot`、`android_click`、`android_type` *(支持 `clear` 清空与 `submit` 回车提交)*、`android_scroll` *(支持 `down`/`up`/`left`/`right`/`forward`/`backward`)*、`android_tap` *(物理像素坐标)*、`android_swipe` *(物理像素坐标)*、`android_key` *(支持整数键码或 `enter`/`back`/`home` 等键名)*、`android_wake`、`android_handoff` *(支持 `wait: true` 与 `timeout_s` 阻塞等待恢复)*、`android_webview_eval`
+- **设备与常用 ADB 能力**：`android_screenshot` *(内存抓图，返回多模态图像及 `physical`/`image`/`scale`/`rotation` 坐标元数据)*、`android_clipboard` *(常驻守护进程 UTF-8 剪贴板读写)*、`android_app` *(安装包列表、当前前台、版本信息、强行停止、清除应用全部数据（含登录态与本地数据）、安装/卸载)*、`android_file` *(文件推拉并自动刷新系统媒体库)*、`android_wifi_adb` *(无线调试切换、配对、连接与断开)*、`android_system` *(息屏投屏 `screen_off`/`screen_on`、屏幕旋转 `rotate` `toggle|0|90|180|270|auto`、通知栏控制、Logcat 崩溃日志、系统属性、限时 Shell)*
 
 **快照语法与坐标约定**：
 - 快照节点格式为 `@id [role:flags] "label" -> url #res (cx,cy)`，并与单调递增的 `snapshot_epoch` 绑定；若界面已变化将返回 `STALE_REF` 提示重新抓取快照，避免误点错误元素。
@@ -168,7 +188,13 @@ droiddom click 10 --label "开启深色模式"
 droiddom handoff "请在手机上完成二次验证，完成后点击 Resume" --wait --timeout 300
 droiddom resume
 
-# 常用 ADB 设备能力
+# 息屏投屏与屏幕旋转控制
+droiddom screen-power off         # 关闭手机物理屏幕（保持 60fps 投屏与 DOM 操控）
+droiddom screen-power on          # 恢复手机物理亮屏
+droiddom rotate toggle            # 顺时针旋转 90°（支持 toggle | 0 | 90 | 180 | 270 | auto）
+
+# 常用 ADB 与多设备能力
+droiddom devices --json           # 快速列出所有 ADB 设备（含 USB/Wi-Fi、在线状态、机型、Android 版本）
 droiddom app list
 droiddom app current
 droiddom clipboard set "Verification code: 482910"

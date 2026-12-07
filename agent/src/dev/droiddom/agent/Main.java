@@ -74,6 +74,15 @@ public final class Main {
         try {
             touchActivity();
             bridge = new CompatBridge(nonTool);
+            final CompatBridge shutdownBridge = bridge;
+            Runtime.getRuntime().addShutdownHook(new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        shutdownBridge.restoreAllPoweredOffDisplays();
+                    } catch (Throwable ignored) {}
+                }
+            }, "DroidDomPowerRestoreHook"));
             TreeCollector collector = new TreeCollector(bridge);
 
             if (oneshot) {
@@ -92,9 +101,7 @@ public final class Main {
             final ServerSocket fServer = server;
             final TreeCollector fCollector = collector;
 
-            if (idleTimeoutSec > 0L) {
-                startIdleWatchdog(idleTimeoutSec, fBridge, fStreamer, fServer);
-            }
+            startIdleWatchdog(idleTimeoutSec, fBridge, fStreamer, fServer);
 
             System.out.println("DROIDDOM_READY port=" + port
                     + " version=" + AGENT_VERSION
@@ -160,8 +167,9 @@ public final class Main {
             final ScreenStreamer streamer,
             final ServerSocket server
     ) {
-        final long timeoutMs = timeoutSec * 1000L;
-        final long checkIntervalMs = Math.max(1000L, Math.min(15_000L, timeoutMs / 4L));
+        final long timeoutMs = timeoutSec > 0L ? (timeoutSec * 1000L) : 0L;
+        final long baseIntervalMs = timeoutMs > 0L ? (timeoutMs / 4L) : 5000L;
+        final long checkIntervalMs = Math.max(1000L, Math.min(5000L, baseIntervalMs));
         Thread watchdog = new Thread(new Runnable() {
             @Override
             public void run() {
@@ -173,12 +181,19 @@ public final class Main {
                     }
                     if (streamer.hasActiveSession()) {
                         touchActivity();
+                        bridge.renewDisplayPowerLease();
                         continue;
                     }
-                    long idleMs = SystemClock.elapsedRealtime() - sLastActivityMs;
-                    if (idleMs >= timeoutMs) {
-                        initiateCleanShutdown(bridge, streamer, server);
-                        return;
+                    // P1-1 safety lease: expires independently of ordinary command traffic
+                    if (bridge.isDisplayPowerLeaseExpired()) {
+                        bridge.restoreAllPoweredOffDisplays();
+                    }
+                    if (timeoutMs > 0L) {
+                        long idleMs = SystemClock.elapsedRealtime() - sLastActivityMs;
+                        if (idleMs >= timeoutMs) {
+                            initiateCleanShutdown(bridge, streamer, server);
+                            return;
+                        }
                     }
                 }
             }
@@ -195,6 +210,9 @@ public final class Main {
         if (!SHUTTING_DOWN.compareAndSet(false, true)) {
             return;
         }
+        try {
+            if (bridge != null) bridge.restoreAllPoweredOffDisplays();
+        } catch (Throwable ignored) {}
         try {
             if (streamer != null) streamer.shutdown();
         } catch (Throwable ignored) {}
@@ -257,7 +275,7 @@ public final class Main {
                     return;
                 }
 
-                String resp = dispatchCommand(line, bridge, collector);
+                String resp = dispatchCommand(line, bridge, collector, streamer);
                 out.write(resp);
                 out.write('\n');
                 out.flush();
@@ -314,7 +332,12 @@ public final class Main {
                 .toString();
     }
 
-    private static String dispatchCommand(String cmdLine, CompatBridge bridge, TreeCollector collector) {
+    private static String dispatchCommand(
+            String cmdLine,
+            CompatBridge bridge,
+            TreeCollector collector,
+            ScreenStreamer streamer
+    ) {
         try {
             String[] parts = splitCommand(cmdLine);
             if (parts.length == 0) return err("Empty command");
@@ -343,7 +366,11 @@ public final class Main {
                         if (i > 0) dispSb.append(',');
                         dispSb.append(allIds[i]);
                     }
-                    JsonWriter jw = new JsonWriter(640);
+                    ScreenStreamer.StreamQuality q = streamer != null ? streamer.getTargetQuality() : null;
+                    int cfgMaxEdge = q != null ? q.maxEdge : ScreenStreamer.DEFAULT_MAX_EDGE;
+                    int cfgBitrate = q != null ? q.bitrate : ScreenStreamer.DEFAULT_BIT_RATE;
+                    int cfgFps = q != null ? q.fps : ScreenStreamer.DEFAULT_FRAME_RATE;
+                    JsonWriter jw = new JsonWriter(768);
                     jw.beginObj()
                             .kv("ok", true)
                             .kvAlways("serial", CompatBridge.getSerialNo())
@@ -351,6 +378,7 @@ public final class Main {
                             .kv("epoch", collector.getSnapshotEpoch())
                             .kv("sdk", Build.VERSION.SDK_INT)
                             .kv("release", Build.VERSION.RELEASE)
+                            .kvAlways("androidVersion", Build.VERSION.RELEASE)
                             .kv("model", Build.MODEL)
                             .kv("brand", Build.BRAND)
                             .kv("displayId", Build.DISPLAY)
@@ -365,9 +393,42 @@ public final class Main {
                             .kv("rotation", m[2])
                             .kv("displayState", m[3])
                             .kv("screenState", CompatBridge.getScreenLockState(m[3]))
+                            .kv("screenPowerOff", bridge.isScreenPowerOff())
+                            .kv("interactive", bridge.isInteractive())
+                            .kv("maxEdge", cfgMaxEdge)
+                            .kv("bitrate", cfgBitrate)
+                            .kv("fps", cfgFps)
                             .kv("caps", CompatBridge.getCapabilitySummary())
                             .endObj();
                     return jw.toString();
+                }
+
+                case "stream_config": {
+                    if (parts.length < 4) {
+                        return errCode("Usage: stream_config <maxEdge> <bitrate> <fps>");
+                    }
+                    if (streamer == null) {
+                        return errCode("Video streamer not initialized");
+                    }
+                    int reqMaxEdge;
+                    int reqBitrate;
+                    int reqFps;
+                    try {
+                        reqMaxEdge = Integer.parseInt(parts[1].trim());
+                        reqBitrate = Integer.parseInt(parts[2].trim());
+                        reqFps = Integer.parseInt(parts[3].trim());
+                    } catch (NumberFormatException nfe) {
+                        return errCode("Invalid stream_config integers: " + nfe.getMessage());
+                    }
+                    int[] applied = streamer.updateQuality(reqMaxEdge, reqBitrate, reqFps);
+                    return new JsonWriter(128)
+                            .beginObj()
+                            .kv("ok", true)
+                            .kv("maxEdge", applied[0])
+                            .kv("bitrate", applied[1])
+                            .kv("fps", applied[2])
+                            .endObj()
+                            .toString();
                 }
 
                 case "webviews": {
@@ -534,6 +595,81 @@ public final class Main {
                 }
 
                 // Input-injection commands (serialized on INPUT_LOCK, independent of collector)
+                case "screen_power": {
+                    if (parts.length < 2 || parts[1].trim().isEmpty()) {
+                        return errCode("Usage: screen_power <off|on>");
+                    }
+                    String powerArg = parts[1].trim().toLowerCase(Locale.ROOT);
+                    boolean turnOn;
+                    if ("on".equals(powerArg)) {
+                        turnOn = true;
+                    } else if ("off".equals(powerArg)) {
+                        turnOn = false;
+                    } else {
+                        return errCode("Invalid screen_power mode '" + parts[1] + "' (expected off|on)");
+                    }
+                    int reqDisp = -1;
+                    if (parts.length > 2 && !parts[2].trim().isEmpty()) {
+                        try {
+                            reqDisp = Integer.parseInt(parts[2].trim());
+                        } catch (NumberFormatException nfe) {
+                            return errCode("Invalid displayId: " + parts[2]);
+                        }
+                    }
+                    boolean ok;
+                    String errMsg = null;
+                    boolean stillOff;
+                    synchronized (INPUT_LOCK) {
+                        ok = bridge.setDisplayPowerMode(reqDisp, turnOn);
+                        if (!ok) {
+                            errMsg = bridge.getLastDisplayPowerError();
+                        } else if (turnOn && !bridge.isInteractive()) {
+                            bridge.injectKeyCode(224); // KEYCODE_WAKEUP
+                        }
+                        stillOff = bridge.isScreenPowerOff();
+                    }
+                    if (!ok) {
+                        return errCode(errMsg != null && !errMsg.isEmpty()
+                                ? errMsg
+                                : "Display power control unsupported");
+                    }
+                    return new JsonWriter(96)
+                            .beginObj()
+                            .kv("ok", true)
+                            .kvAlways("power", turnOn ? "on" : "off")
+                            .kv("screenPowerOff", stillOff)
+                            .endObj()
+                            .toString();
+                }
+
+                case "rotate": {
+                    if (parts.length < 2 || parts[1].trim().isEmpty()) {
+                        return errCode("Usage: rotate <toggle|0|90|180|270|auto>");
+                    }
+                    String modeArg = parts[1].trim().toLowerCase(Locale.ROOT);
+                    int rot;
+                    String errMsg = null;
+                    synchronized (INPUT_LOCK) {
+                        rot = bridge.rotateScreen(modeArg);
+                        if (rot < 0) {
+                            errMsg = bridge.getLastRotateError();
+                        }
+                    }
+                    if (rot < 0) {
+                        return errCode(errMsg != null && !errMsg.isEmpty()
+                                ? errMsg
+                                : "Screen rotation failed");
+                    }
+                    String outMode = "auto".equals(modeArg) ? "auto" : "locked";
+                    return new JsonWriter(96)
+                            .beginObj()
+                            .kv("ok", true)
+                            .kv("rotation", rot)
+                            .kvAlways("mode", outMode)
+                            .endObj()
+                            .toString();
+                }
+
                 case "wake": {
                     String afterState;
                     synchronized (INPUT_LOCK) {
@@ -647,5 +783,9 @@ public final class Main {
 
     private static String err(String msg) {
         return new JsonWriter(128).beginObj().kv("ok", false).kvAlways("error", msg).endObj().toString();
+    }
+
+    private static String errCode(String msg) {
+        return new JsonWriter(160).beginObj().kv("ok", false).kvAlways("err", msg).endObj().toString();
     }
 }

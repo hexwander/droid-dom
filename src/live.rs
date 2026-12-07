@@ -1,6 +1,7 @@
 use crate::adb::{
-    DaemonClient, PrivilegeMode, atomic_write_file, check_agent_ok, daemon_auth_token,
-    ensure_video_forward_port, resolve_serial, sanitize_serial_for_filename, validate_serial,
+    AdbDeviceInfo, DaemonClient, PrivilegeMode, atomic_write_file, check_agent_ok,
+    daemon_auth_token, ensure_video_forward_port, invalidate_device_caches,
+    list_adb_devices_detailed, resolve_serial, sanitize_serial_for_filename, validate_serial,
 };
 use crate::cdp;
 use crate::compiler::{PersistedSessionState, RawSnapshot, compile_semantic_dom};
@@ -11,10 +12,10 @@ use std::env;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -42,6 +43,311 @@ const CLIENT_VIDEO_QUEUE_CAP: usize = 12;
 const MAX_CACHED_GOP_FRAMES: usize = 60;
 const LAUNCH_FAILURE_COOLDOWN_SECS: u64 = 30;
 const DISMISSED_TTL_MS: u64 = 24 * 60 * 60 * 1000;
+const MAX_HUB_LOGS: usize = 200;
+const MIN_STREAM_MAX_EDGE: u32 = 480;
+const MAX_STREAM_MAX_EDGE: u32 = 2160;
+const MIN_STREAM_BITRATE: u32 = 500_000;
+const MAX_STREAM_BITRATE: u32 = 12_000_000;
+const MIN_STREAM_FPS: u32 = 10;
+const MAX_STREAM_FPS: u32 = 60;
+
+fn default_true() -> bool {
+    true
+}
+fn default_quality_preset() -> String {
+    "balanced".into()
+}
+fn default_max_edge() -> u32 {
+    1080
+}
+fn default_bitrate() -> u32 {
+    4_000_000
+}
+fn default_fps() -> u32 {
+    60
+}
+fn default_wifi_port() -> u16 {
+    5555
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+struct UserPrefs {
+    #[serde(default)]
+    pinned: bool,
+    #[serde(default = "default_true")]
+    mouse_shortcuts: bool,
+    #[serde(default = "default_quality_preset")]
+    quality_preset: String,
+    #[serde(default = "default_max_edge")]
+    max_edge: u32,
+    #[serde(default = "default_bitrate")]
+    bitrate: u32,
+    #[serde(default = "default_fps")]
+    fps: u32,
+    #[serde(default = "default_wifi_port")]
+    wifi_port: u16,
+}
+
+impl Default for UserPrefs {
+    fn default() -> Self {
+        Self {
+            pinned: false,
+            mouse_shortcuts: true,
+            quality_preset: default_quality_preset(),
+            max_edge: default_max_edge(),
+            bitrate: default_bitrate(),
+            fps: default_fps(),
+            wifi_port: default_wifi_port(),
+        }
+    }
+}
+
+impl UserPrefs {
+    fn sanitized(mut self) -> Self {
+        let (preset, max_edge, bitrate, fps) = normalize_stream_quality(
+            None,
+            Some(self.max_edge),
+            Some(self.bitrate),
+            Some(self.fps),
+            &UserPrefs::default(),
+        );
+        self.quality_preset = preset;
+        self.max_edge = max_edge;
+        self.bitrate = bitrate;
+        self.fps = fps;
+        if self.wifi_port == 0 {
+            self.wifi_port = default_wifi_port();
+        }
+        self
+    }
+
+    fn to_json_response(&self) -> Value {
+        json!({
+            "ok": true,
+            "pinned": self.pinned,
+            "mouseShortcuts": self.mouse_shortcuts,
+            "qualityPreset": self.quality_preset,
+            "maxEdge": self.max_edge,
+            "bitrate": self.bitrate,
+            "fps": self.fps,
+            "wifiPort": self.wifi_port
+        })
+    }
+}
+
+fn preset_quality_tuple(preset: &str) -> Option<(u32, u32, u32)> {
+    match preset.trim().to_ascii_lowercase().as_str() {
+        "eco" => Some((720, 1_500_000, 30)),
+        "balanced" => Some((1080, 4_000_000, 60)),
+        "hd" => Some((1440, 8_000_000, 60)),
+        _ => None,
+    }
+}
+
+fn classify_quality_preset(max_edge: u32, bitrate: u32, fps: u32) -> String {
+    match (max_edge, bitrate, fps) {
+        (720, 1_500_000, 30) => "eco".into(),
+        (1080, 4_000_000, 60) => "balanced".into(),
+        (1440, 8_000_000, 60) => "hd".into(),
+        _ => "custom".into(),
+    }
+}
+
+fn normalize_stream_quality(
+    preset: Option<&str>,
+    max_edge: Option<u32>,
+    bitrate: Option<u32>,
+    fps: Option<u32>,
+    fallback: &UserPrefs,
+) -> (String, u32, u32, u32) {
+    let (base_m, base_b, base_f) = preset.and_then(preset_quality_tuple).unwrap_or((
+        fallback.max_edge,
+        fallback.bitrate,
+        fallback.fps,
+    ));
+    let m = max_edge
+        .unwrap_or(base_m)
+        .clamp(MIN_STREAM_MAX_EDGE, MAX_STREAM_MAX_EDGE);
+    let b = bitrate
+        .unwrap_or(base_b)
+        .clamp(MIN_STREAM_BITRATE, MAX_STREAM_BITRATE);
+    let f = fps.unwrap_or(base_f).clamp(MIN_STREAM_FPS, MAX_STREAM_FPS);
+    (classify_quality_preset(m, b, f), m, b, f)
+}
+
+fn prefs_file_path() -> PathBuf {
+    #[cfg(target_os = "windows")]
+    let dir = env::var_os("LOCALAPPDATA")
+        .map(|p| PathBuf::from(p).join("droiddom"))
+        .unwrap_or_else(|| env::temp_dir().join("droiddom"));
+    #[cfg(not(target_os = "windows"))]
+    let dir = env::temp_dir().join("droiddom");
+    dir.join("prefs.json")
+}
+
+fn load_user_prefs_from(path: &Path) -> UserPrefs {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return UserPrefs::default();
+    };
+    serde_json::from_str::<UserPrefs>(raw.trim())
+        .map(UserPrefs::sanitized)
+        .unwrap_or_default()
+}
+
+/// Reads existing JSON prefs from `path` (preserving any unknown fields and untouched keys from
+/// sibling Live Deck windows), merges `patch` keys, sanitizes, and writes atomically.
+fn update_and_persist_prefs_at(path: &Path, patch: &Value) -> Result<UserPrefs, String> {
+    let mut merged_map = fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(raw.trim()).ok())
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+
+    if let Some(patch_obj) = patch.as_object() {
+        for (k, v) in patch_obj {
+            merged_map.insert(k.clone(), v.clone());
+        }
+    }
+
+    let merged_val = Value::Object(merged_map.clone());
+    let clean = serde_json::from_value::<UserPrefs>(merged_val)
+        .map(UserPrefs::sanitized)
+        .unwrap_or_default();
+
+    if let Ok(Value::Object(clean_map)) = serde_json::to_value(&clean) {
+        for (k, v) in clean_map {
+            merged_map.insert(k, v);
+        }
+    }
+
+    let body =
+        serde_json::to_string_pretty(&Value::Object(merged_map)).map_err(|e| e.to_string())?;
+    atomic_write_file(path, body.as_bytes())?;
+    set_owner_only_permissions(path);
+    Ok(clean)
+}
+
+fn load_user_prefs() -> UserPrefs {
+    load_user_prefs_from(&prefs_file_path())
+}
+
+fn update_and_persist_prefs(patch: &Value) -> Result<UserPrefs, String> {
+    update_and_persist_prefs_at(&prefs_file_path(), patch)
+}
+
+fn push_log_entry(logs: &mut VecDeque<Value>, entry: Value) {
+    while logs.len() >= MAX_HUB_LOGS {
+        logs.pop_front();
+    }
+    logs.push_back(entry);
+}
+
+fn is_wireless_serial(serial: &str) -> bool {
+    crate::adb_ops::is_wireless_serial(serial)
+}
+
+fn infer_transport(serial: &str) -> &'static str {
+    if is_wireless_serial(serial) {
+        "wifi"
+    } else {
+        "usb"
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CleanupPhase {
+    Running,
+    InProgress,
+    Done,
+}
+
+fn is_same_physical_device(
+    old_serial: &str,
+    old_hw_serial: &str,
+    new_serial: &str,
+    new_hw_serial: &str,
+) -> bool {
+    old_serial == new_serial
+        || (!old_hw_serial.is_empty()
+            && !new_hw_serial.is_empty()
+            && old_hw_serial == new_hw_serial)
+}
+
+/// Migrates active `user`/`handoff` control gates atomically across USB↔Wi-Fi transport aliases
+/// of the same physical device (`hw_serial`), and only releases `user` lock when switching to a
+/// genuinely different physical phone (`P1-6`).
+fn migrate_or_reset_control_gate(
+    old_serial: &str,
+    old_hw_serial: &str,
+    new_serial: &str,
+    new_hw_serial: &str,
+    current_ctrl: &ControlState,
+    owner_pid: u32,
+) -> ControlState {
+    if old_serial == new_serial {
+        return current_ctrl.clone();
+    }
+    if is_same_physical_device(old_serial, old_hw_serial, new_serial, new_hw_serial) {
+        let mut preserved = current_ctrl.clone();
+        if preserved.mode == "user" && preserved.owner_pid == 0 {
+            preserved.owner_pid = owner_pid;
+        }
+        if preserved.mode == "user" || preserved.mode == "handoff" {
+            // Write destination gate BEFORE deleting old gate so handoff/user lock is never dropped mid-migration
+            persist_control_gate_state(new_serial, &preserved);
+            let _ = fs::remove_file(control_gate_file(old_serial));
+        }
+        return preserved;
+    }
+
+    if current_ctrl.mode == "user" {
+        persist_control_gate_state(old_serial, &ControlState::default_agent());
+    }
+    let mut next_ctrl = load_and_reconcile_persisted_gate(new_serial);
+    if next_ctrl.mode == "user" {
+        next_ctrl.owner_pid = owner_pid;
+        persist_control_gate_state(new_serial, &next_ctrl);
+    }
+    next_ctrl
+}
+
+fn extract_wifi_target_from_message(msg: &str) -> Option<String> {
+    let after = msg.split_once(" at ")?.1;
+    let token = after.split_whitespace().next()?.trim();
+    if token.contains(':') && validate_serial(token).is_ok() {
+        Some(token.to_string())
+    } else {
+        None
+    }
+}
+
+fn find_recovery_target(
+    devices: &[AdbDeviceInfo],
+    active_serial: &str,
+    active_hw_serial: &str,
+) -> Option<AdbDeviceInfo> {
+    if let Some(exact) = devices
+        .iter()
+        .find(|d| d.serial == active_serial && d.state == "device")
+    {
+        return Some(exact.clone());
+    }
+    if !active_hw_serial.is_empty() {
+        if let Some(wifi_match) = devices.iter().find(|d| {
+            d.state == "device" && d.hw_serial == active_hw_serial && d.transport == "wifi"
+        }) {
+            return Some(wifi_match.clone());
+        }
+        if let Some(any_match) = devices
+            .iter()
+            .find(|d| d.state == "device" && d.hw_serial == active_hw_serial)
+        {
+            return Some(any_match.clone());
+        }
+    }
+    None
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ControlState {
@@ -360,9 +666,18 @@ impl StreamCoordinator {
 }
 
 struct LiveHub {
-    serial: String,
-    model: String,
-    rom: String,
+    serial: RwLock<String>,
+    active_hw_serial: RwLock<String>,
+    active_model: RwLock<String>,
+    active_rom: RwLock<String>,
+    active_android_version: RwLock<String>,
+    conn_state: RwLock<String>, // "connected" | "reconnecting" | "waiting_for_device"
+    session_epoch: AtomicU64,
+    screen_power_off: AtomicBool,
+    logs: Mutex<VecDeque<Value>>,
+    prefs: Mutex<UserPrefs>,
+    device_switch_lock: Mutex<()>,
+    cleanup_state: (Mutex<CleanupPhase>, Condvar),
     privilege: PrivilegeMode,
     port: u16,
     instance_id: String,
@@ -382,7 +697,743 @@ struct LiveHub {
         Arc<Mutex<Option<tao::event_loop::EventLoopProxy<crate::overlay_win::OverlayCmd>>>>,
 }
 
+enum SwitchDeviceError {
+    OwnedByOther {
+        owner_port: u16,
+        owner_serial: String,
+    },
+    Failed(String),
+}
+
 impl LiveHub {
+    fn active_serial(&self) -> String {
+        self.serial.read().unwrap().clone()
+    }
+
+    fn active_hw_serial(&self) -> String {
+        self.active_hw_serial.read().unwrap().clone()
+    }
+
+    fn active_model(&self) -> String {
+        self.active_model.read().unwrap().clone()
+    }
+
+    fn active_rom(&self) -> String {
+        self.active_rom.read().unwrap().clone()
+    }
+
+    fn active_android_version(&self) -> String {
+        self.active_android_version.read().unwrap().clone()
+    }
+
+    fn current_conn_state(&self) -> String {
+        self.conn_state.read().unwrap().clone()
+    }
+
+    fn current_session_epoch(&self) -> u64 {
+        self.session_epoch.load(Ordering::SeqCst)
+    }
+
+    fn bump_session_epoch(&self) -> u64 {
+        self.session_epoch.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    fn set_conn_state(&self, next: &str) -> bool {
+        let mut guard = self.conn_state.write().unwrap();
+        if *guard == next {
+            return false;
+        }
+        *guard = next.to_string();
+        true
+    }
+
+    fn apply_device_identity(
+        &self,
+        new_serial: &str,
+        hw_serial: &str,
+        model: &str,
+        rom: &str,
+        android_version: &str,
+    ) -> String {
+        let old_serial = {
+            let mut s = self.serial.write().unwrap();
+            std::mem::replace(&mut *s, new_serial.to_string())
+        };
+        if !hw_serial.is_empty() || old_serial != new_serial {
+            *self.active_hw_serial.write().unwrap() = hw_serial.to_string();
+        }
+        if !model.is_empty() {
+            *self.active_model.write().unwrap() = model.to_string();
+        }
+        if !rom.is_empty() {
+            *self.active_rom.write().unwrap() = rom.to_string();
+        }
+        if !android_version.is_empty() || old_serial != new_serial {
+            *self.active_android_version.write().unwrap() = android_version.to_string();
+        }
+        old_serial
+    }
+
+    fn push_log(&self, level: &str, msg: impl Into<String>) {
+        let serial = self.active_serial();
+        let entry = json!({
+            "type": "log",
+            "ts": now_epoch_ms(),
+            "level": level,
+            "msg": msg.into(),
+            "serial": serial,
+        });
+        {
+            let mut logs = self.logs.lock().unwrap();
+            push_log_entry(&mut logs, entry.clone());
+        }
+        self.broadcast_text(&entry.to_string());
+    }
+
+    fn update_discovery_for_serial_switch(&self, old_serial: &str, new_serial: &str) {
+        if old_serial != new_serial {
+            remove_discovery_if_owned(old_serial, &self.instance_id);
+        }
+        let rec = LiveDiscoveryRecord {
+            port: self.port,
+            serial: new_serial.to_string(),
+            pid: std::process::id(),
+            instance_id: self.instance_id.clone(),
+            token: self.token.clone(),
+        };
+        let _ = write_discovery_record(&rec);
+    }
+
+    fn build_devices_payload(&self, devices: &[AdbDeviceInfo], msg_type: Option<&str>) -> Value {
+        let active_serial = self.active_serial();
+        let active_hw_serial = self.active_hw_serial();
+        let conn_state = self.current_conn_state();
+        let session_epoch = self.current_session_epoch();
+        let items: Vec<Value> = devices
+            .iter()
+            .map(|d| {
+                let is_active = d.serial == active_serial;
+                let (has_live_deck, live_port, owned_by_other) = if is_active {
+                    (true, Some(self.port), false)
+                } else if let Some(rec) = read_discovery_record(&d.serial) {
+                    let other = !ct_eq(&rec.instance_id, &self.instance_id);
+                    (true, Some(rec.port), other)
+                } else if !d.hw_serial.is_empty()
+                    && d.hw_serial != active_hw_serial
+                    && let Some(rec) =
+                        find_other_live_deck_owner(&d.serial, &d.hw_serial, &self.instance_id)
+                {
+                    (true, Some(rec.port), true)
+                } else {
+                    (false, None, false)
+                };
+                let transport = if d.transport.is_empty() {
+                    infer_transport(&d.serial).to_string()
+                } else {
+                    d.transport.clone()
+                };
+                json!({
+                    "serial": d.serial,
+                    "state": d.state,
+                    "transport": transport,
+                    "model": d.model,
+                    "product": d.product,
+                    "androidVersion": d.android_version,
+                    "hwSerial": d.hw_serial,
+                    "hasLiveDeck": has_live_deck,
+                    "ownedByOther": owned_by_other,
+                    "livePort": live_port,
+                    "isActive": is_active,
+                })
+            })
+            .collect();
+        let mut obj = json!({
+            "ok": true,
+            "activeSerial": active_serial,
+            "activeHwSerial": active_hw_serial,
+            "connState": conn_state,
+            "sessionEpoch": session_epoch,
+            "devices": items,
+        });
+        if let Some(t) = msg_type
+            && let Some(m) = obj.as_object_mut()
+        {
+            m.insert("type".into(), json!(t));
+        }
+        obj
+    }
+
+    fn broadcast_devices_update(&self, devices: &[AdbDeviceInfo]) {
+        let payload = self.build_devices_payload(devices, Some("devices_update"));
+        self.broadcast_text(&payload.to_string());
+    }
+
+    fn stop_video_pump_cleanly(&self) {
+        let mut st = self.stream.lock().unwrap();
+        st.pump_epoch = st.pump_epoch.wrapping_add(1);
+        st.pump_running = false;
+        st.stop_upstream_socket();
+        st.reset_gop_cache();
+    }
+
+    fn restart_video_pump_if_visible(self: &Arc<Self>) {
+        if self.shutdown_flag.load(Ordering::SeqCst) || self.current_conn_state() != "connected" {
+            return;
+        }
+        let spawn_epoch = {
+            let mut st = self.stream.lock().unwrap();
+            if st.visible_client_count() == 0 {
+                st.paused_for_visibility = true;
+                st.stop_upstream_socket();
+                st.pump_running = false;
+                None
+            } else {
+                st.paused_for_visibility = false;
+                st.stop_upstream_socket();
+                st.reset_gop_cache();
+                st.pump_running = true;
+                st.pump_epoch = st.pump_epoch.wrapping_add(1);
+                Some(st.pump_epoch)
+            }
+        };
+        if let Some(epoch) = spawn_epoch {
+            spawn_shared_video_pump(self, epoch);
+        }
+    }
+
+    fn enter_waiting_for_device(
+        &self,
+        failed_serial: &str,
+        expected_session_epoch: u64,
+        reason_code: &str,
+        reason: &str,
+    ) {
+        if self.shutdown_flag.load(Ordering::SeqCst) {
+            return;
+        }
+        if self.current_session_epoch() != expected_session_epoch
+            || self.active_serial() != failed_serial
+        {
+            return;
+        }
+        invalidate_device_caches(failed_serial);
+        *self.video_fwd_port.lock().unwrap() = 0;
+        self.stop_video_pump_cleanly();
+        let transitioned = self.set_conn_state("waiting_for_device");
+        if transitioned {
+            let user_msg = match reason_code {
+                "unauthorized" => {
+                    "Device unauthorized — accept the USB debugging prompt on phone".to_string()
+                }
+                "offline" => {
+                    "Device offline — replug USB cable or toggle USB debugging".to_string()
+                }
+                _ => format!(
+                    "Device {} unplugged — waiting to reconnect...",
+                    failed_serial
+                ),
+            };
+            self.push_log(
+                "warn",
+                format!(
+                    "Device {} {} ({}) — waiting to reconnect...",
+                    failed_serial, reason_code, reason
+                ),
+            );
+            let msg = json!({
+                "type": "connection_state",
+                "state": "waiting_for_device",
+                "reasonCode": reason_code,
+                "serial": failed_serial,
+                "sessionEpoch": self.current_session_epoch(),
+                "message": user_msg
+            })
+            .to_string();
+            self.broadcast_text(&msg);
+        }
+    }
+
+    fn attempt_hotplug_reconnect(self: &Arc<Self>, target: &AdbDeviceInfo) -> bool {
+        let _switch_guard = self.device_switch_lock.lock().unwrap();
+        if self.shutdown_flag.load(Ordering::SeqCst) {
+            return false;
+        }
+        if self.current_conn_state() != "waiting_for_device" {
+            return false;
+        }
+        let old_serial = self.active_serial();
+        let old_hw_serial = self.active_hw_serial();
+        let new_serial = target.serial.clone();
+
+        if new_serial != old_serial
+            && find_other_live_deck_owner(&new_serial, "", &self.instance_id).is_some()
+        {
+            return false;
+        }
+
+        self.set_conn_state("reconnecting");
+        self.broadcast_text(
+            &json!({
+                "type": "connection_state",
+                "state": "reconnecting",
+                "serial": new_serial,
+                "sessionEpoch": self.current_session_epoch(),
+                "message": if new_serial != old_serial {
+                    format!("Switching to {} ({})…", new_serial, target.transport)
+                } else {
+                    format!("Reconnecting to {}…", new_serial)
+                }
+            })
+            .to_string(),
+        );
+        if new_serial != old_serial {
+            self.push_log(
+                "info",
+                format!(
+                    "Detected same physical device on {} ({}) — seamlessly reconnecting...",
+                    new_serial, target.transport
+                ),
+            );
+        } else {
+            self.push_log(
+                "info",
+                format!(
+                    "Device {} back online — reconnecting daemon & stream...",
+                    new_serial
+                ),
+            );
+        }
+
+        invalidate_device_caches(&new_serial);
+        let mut client = match DaemonClient::connect_or_spawn(Some(&new_serial), self.privilege) {
+            Ok(c) => c,
+            Err(e) => {
+                self.set_conn_state("waiting_for_device");
+                self.push_log(
+                    "warn",
+                    format!("Reconnect daemon failed for {}: {}", new_serial, e),
+                );
+                self.broadcast_text(
+                    &json!({
+                        "type": "connection_state",
+                        "state": "waiting_for_device",
+                        "reasonCode": "offline",
+                        "serial": old_serial,
+                        "sessionEpoch": self.current_session_epoch(),
+                        "message": "Device disconnected — waiting to reconnect..."
+                    })
+                    .to_string(),
+                );
+                return false;
+            }
+        };
+
+        let prefs = self.prefs.lock().unwrap().clone();
+        let _ = client.request(&format!(
+            "stream_config\t{}\t{}\t{}",
+            prefs.max_edge, prefs.bitrate, prefs.fps
+        ));
+
+        let new_fwd_port = match ensure_video_forward_port(&new_serial) {
+            Ok(p) => p,
+            Err(e) => {
+                self.set_conn_state("waiting_for_device");
+                self.push_log(
+                    "warn",
+                    format!("Video port forward failed for {}: {}", new_serial, e),
+                );
+                return false;
+            }
+        };
+
+        let info_v: Value = client
+            .request("info")
+            .ok()
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+            .unwrap_or_else(|| json!({}));
+
+        let model = info_v
+            .get("model")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .unwrap_or_else(|| {
+                if !target.model.is_empty() {
+                    target.model.clone()
+                } else {
+                    self.active_model()
+                }
+            });
+        let rom = info_v
+            .get("rom")
+            .and_then(|v| v.as_str())
+            .unwrap_or("-")
+            .to_string();
+        let android_version = info_v
+            .get("androidVersion")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .unwrap_or_else(|| target.android_version.clone());
+        let hw_serial = if !target.hw_serial.is_empty() {
+            target.hw_serial.clone()
+        } else {
+            old_hw_serial.clone()
+        };
+        let (fallback_w, fallback_h, fallback_rot) = *self.viewport.lock().unwrap();
+        let w = info_v
+            .get("screenW")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(fallback_w as u64) as u32;
+        let h = info_v
+            .get("screenH")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(fallback_h as u64) as u32;
+        let rot = info_v
+            .get("rotation")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(fallback_rot as i64) as i32;
+        let screen_off = info_v
+            .get("screenPowerOff")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+
+        let migrated_ctrl = {
+            let mut ctrl = self.control.lock().unwrap();
+            let next_ctrl = migrate_or_reset_control_gate(
+                &old_serial,
+                &old_hw_serial,
+                &new_serial,
+                &hw_serial,
+                &ctrl,
+                std::process::id(),
+            );
+            *ctrl = next_ctrl.clone();
+            next_ctrl
+        };
+
+        let new_session_epoch = self.bump_session_epoch();
+        self.apply_device_identity(&new_serial, &hw_serial, &model, &rom, &android_version);
+        *self.video_fwd_port.lock().unwrap() = new_fwd_port;
+        self.screen_power_off.store(screen_off, Ordering::SeqCst);
+        *self.xray_state.lock().unwrap() = None;
+        self.update_discovery_for_serial_switch(&old_serial, &new_serial);
+        self.update_viewport_and_notify_overlay(w.max(1), h.max(1), rot);
+        self.set_conn_state("connected");
+
+        let transport = if target.transport.is_empty() {
+            infer_transport(&new_serial).to_string()
+        } else {
+            target.transport.clone()
+        };
+
+        self.broadcast_text(
+            &json!({
+                "type": "device_reconnected",
+                "serial": new_serial,
+                "model": model,
+                "rom": rom,
+                "androidVersion": android_version,
+                "transport": transport,
+                "hwSerial": hw_serial,
+                "sessionEpoch": new_session_epoch,
+                "screenW": w.max(1),
+                "screenH": h.max(1),
+                "rotation": rot,
+                "screenPowerOff": screen_off
+            })
+            .to_string(),
+        );
+        self.broadcast_text(
+            &json!({
+                "type": "control_state",
+                "mode": migrated_ctrl.mode,
+                "reason": migrated_ctrl.reason,
+                "since_epoch_ms": migrated_ctrl.since_epoch_ms
+            })
+            .to_string(),
+        );
+        self.broadcast_text(
+            &json!({
+                "type": "display_power",
+                "off": screen_off
+            })
+            .to_string(),
+        );
+        self.push_log(
+            "info",
+            format!("Reconnected to {} ({} · {})", new_serial, model, transport),
+        );
+
+        self.restart_video_pump_if_visible();
+        true
+    }
+
+    fn switch_active_device(
+        self: &Arc<Self>,
+        target_serial: &str,
+    ) -> Result<Value, SwitchDeviceError> {
+        validate_serial(target_serial).map_err(SwitchDeviceError::Failed)?;
+        let _switch_guard = self.device_switch_lock.lock().unwrap();
+        let old_serial = self.active_serial();
+        let old_hw_serial = self.active_hw_serial();
+
+        let devices_list = list_adb_devices_detailed(true).unwrap_or_default();
+        let dev_entry = devices_list.iter().find(|d| d.serial == target_serial);
+        let target_hw_serial = dev_entry.map(|d| d.hw_serial.clone()).unwrap_or_default();
+        let same_physical = is_same_physical_device(
+            &old_serial,
+            &old_hw_serial,
+            target_serial,
+            &target_hw_serial,
+        );
+
+        // Enforce per-physical-device hub ownership: never steal a device already owned by another Live Deck (`P1-4`)
+        if !same_physical
+            && let Some(owner) =
+                find_other_live_deck_owner(target_serial, &target_hw_serial, &self.instance_id)
+        {
+            return Err(SwitchDeviceError::OwnedByOther {
+                owner_port: owner.port,
+                owner_serial: owner.serial,
+            });
+        }
+        if old_serial != target_serial
+            && let Some(owner) = find_other_live_deck_owner(target_serial, "", &self.instance_id)
+        {
+            return Err(SwitchDeviceError::OwnedByOther {
+                owner_port: owner.port,
+                owner_serial: owner.serial,
+            });
+        }
+
+        // Only restore physical screen power when switching to a genuinely DIFFERENT phone (`P1-1`/`P1-6`)
+        if !same_physical
+            && self.screen_power_off.load(Ordering::SeqCst)
+            && let Ok(mut old_client) =
+                DaemonClient::connect_or_spawn(Some(&old_serial), self.privilege)
+            && let Ok(ack) = old_client.request_with_timeout("screen_power\ton", 2000)
+            && check_agent_ok(&ack).is_ok()
+        {
+            self.screen_power_off.store(false, Ordering::SeqCst);
+        }
+
+        self.stop_video_pump_cleanly();
+        *self.xray_state.lock().unwrap() = None;
+        let switching_epoch = self.bump_session_epoch();
+        self.set_conn_state("reconnecting");
+        self.broadcast_text(
+            &json!({
+                "type": "connection_state",
+                "state": "reconnecting",
+                "serial": target_serial,
+                "sessionEpoch": switching_epoch,
+                "message": format!("Switching to {}…", target_serial)
+            })
+            .to_string(),
+        );
+
+        let mut client = match DaemonClient::connect_or_spawn(Some(target_serial), self.privilege) {
+            Ok(c) => c,
+            Err(e) => {
+                let reverted_epoch = self.bump_session_epoch();
+                self.set_conn_state("connected");
+                self.broadcast_text(
+                    &json!({
+                        "type": "connection_state",
+                        "state": "connected",
+                        "serial": old_serial,
+                        "sessionEpoch": reverted_epoch,
+                        "message": ""
+                    })
+                    .to_string(),
+                );
+                self.restart_video_pump_if_visible();
+                self.push_log(
+                    "error",
+                    format!("Failed switching to {}: {}", target_serial, e),
+                );
+                return Err(SwitchDeviceError::Failed(e));
+            }
+        };
+
+        let prefs = self.prefs.lock().unwrap().clone();
+        let _ = client.request(&format!(
+            "stream_config\t{}\t{}\t{}",
+            prefs.max_edge, prefs.bitrate, prefs.fps
+        ));
+
+        let new_fwd_port = match ensure_video_forward_port(target_serial) {
+            Ok(p) => p,
+            Err(e) => {
+                let reverted_epoch = self.bump_session_epoch();
+                self.set_conn_state("connected");
+                self.broadcast_text(
+                    &json!({
+                        "type": "connection_state",
+                        "state": "connected",
+                        "serial": old_serial,
+                        "sessionEpoch": reverted_epoch,
+                        "message": ""
+                    })
+                    .to_string(),
+                );
+                self.restart_video_pump_if_visible();
+                self.push_log(
+                    "error",
+                    format!("Failed forwarding video for {}: {}", target_serial, e),
+                );
+                return Err(SwitchDeviceError::Failed(e));
+            }
+        };
+
+        let info_v: Value = client
+            .request("info")
+            .ok()
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+            .unwrap_or_else(|| json!({}));
+
+        let model = info_v
+            .get("model")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .or_else(|| dev_entry.map(|d| d.model.clone()).filter(|s| !s.is_empty()))
+            .unwrap_or_else(|| "Android".to_string());
+        let rom = info_v
+            .get("rom")
+            .and_then(|v| v.as_str())
+            .unwrap_or("-")
+            .to_string();
+        let android_version = info_v
+            .get("androidVersion")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .or_else(|| {
+                dev_entry
+                    .map(|d| d.android_version.clone())
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or_default();
+        let hw_serial = if !target_hw_serial.is_empty() {
+            target_hw_serial
+        } else if same_physical {
+            old_hw_serial.clone()
+        } else {
+            String::new()
+        };
+        let transport = dev_entry
+            .map(|d| d.transport.clone())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| infer_transport(target_serial).to_string());
+        let w = info_v
+            .get("screenW")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(1080) as u32;
+        let h = info_v
+            .get("screenH")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(2400) as u32;
+        let rot = info_v.get("rotation").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+        let screen_off = info_v
+            .get("screenPowerOff")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+
+        let migrated_ctrl = {
+            let mut ctrl = self.control.lock().unwrap();
+            let next_ctrl = migrate_or_reset_control_gate(
+                &old_serial,
+                &old_hw_serial,
+                target_serial,
+                &hw_serial,
+                &ctrl,
+                std::process::id(),
+            );
+            *ctrl = next_ctrl.clone();
+            next_ctrl
+        };
+
+        let final_epoch = self.bump_session_epoch();
+        self.apply_device_identity(target_serial, &hw_serial, &model, &rom, &android_version);
+        *self.video_fwd_port.lock().unwrap() = new_fwd_port;
+        self.screen_power_off.store(screen_off, Ordering::SeqCst);
+        self.update_discovery_for_serial_switch(&old_serial, target_serial);
+        self.update_viewport_and_notify_overlay(w.max(1), h.max(1), rot);
+        self.set_conn_state("connected");
+
+        let info_msg = json!({
+            "type": "device_info",
+            "serial": target_serial,
+            "model": model,
+            "rom": rom,
+            "androidVersion": android_version,
+            "transport": transport,
+            "hwSerial": hw_serial,
+            "sessionEpoch": final_epoch,
+            "screenW": w.max(1),
+            "screenH": h.max(1),
+            "rotation": rot,
+            "screenPowerOff": screen_off,
+            "connState": "connected"
+        });
+        self.broadcast_text(&info_msg.to_string());
+        self.broadcast_text(
+            &json!({
+                "type": "display_power",
+                "off": screen_off
+            })
+            .to_string(),
+        );
+        self.broadcast_text(
+            &json!({
+                "type": "connection_state",
+                "state": "connected",
+                "serial": target_serial,
+                "sessionEpoch": final_epoch,
+                "message": ""
+            })
+            .to_string(),
+        );
+        self.broadcast_text(
+            &json!({
+                "type": "control_state",
+                "mode": migrated_ctrl.mode,
+                "reason": migrated_ctrl.reason,
+                "since_epoch_ms": migrated_ctrl.since_epoch_ms
+            })
+            .to_string(),
+        );
+        if !devices_list.is_empty() {
+            self.broadcast_devices_update(&devices_list);
+        }
+
+        self.push_log(
+            "info",
+            format!(
+                "Switched active device to {} ({} · {})",
+                target_serial, model, transport
+            ),
+        );
+        self.restart_video_pump_if_visible();
+
+        Ok(json!({
+            "ok": true,
+            "serial": target_serial,
+            "model": model,
+            "rom": rom,
+            "androidVersion": android_version,
+            "transport": transport,
+            "hwSerial": hw_serial,
+            "sessionEpoch": final_epoch,
+            "screenW": w.max(1),
+            "screenH": h.max(1),
+            "rotation": rot,
+            "screenPowerOff": screen_off
+        }))
+    }
+
     fn broadcast_text(&self, payload: &str) {
         let frame = encode_ws_frame(0x81, payload.as_bytes());
         let clients: Vec<Arc<WsClientHandle>> = {
@@ -395,11 +1446,14 @@ impl LiveHub {
     }
 
     fn register_ws_client(self: &Arc<Self>, client: Arc<WsClientHandle>) {
+        let connected = self.current_conn_state() == "connected";
         let spawn_epoch = {
             let mut st = self.stream.lock().unwrap();
             st.clients.push(Arc::clone(&client));
             st.paused_for_visibility = false;
-            if st.pump_running {
+            if !connected {
+                None
+            } else if st.pump_running {
                 let hydrated_full_gop = st.hydrate_client(&client);
                 if !hydrated_full_gop {
                     st.send_idr_request();
@@ -407,7 +1461,7 @@ impl LiveHub {
                 None
             } else {
                 st.pump_running = true;
-                st.pump_epoch += 1;
+                st.pump_epoch = st.pump_epoch.wrapping_add(1);
                 st.reset_gop_cache();
                 Some(st.pump_epoch)
             }
@@ -427,6 +1481,7 @@ impl LiveHub {
     }
 
     fn set_client_visibility(self: &Arc<Self>, id: u64, visible: bool) {
+        let connected = self.current_conn_state() == "connected";
         let spawn_epoch = {
             let mut st = self.stream.lock().unwrap();
             let Some(client) = st.clients.iter().find(|c| c.id == id).cloned() else {
@@ -439,7 +1494,7 @@ impl LiveHub {
                 st.paused_for_visibility = true;
                 st.stop_upstream_socket();
                 None
-            } else if visible {
+            } else if visible && connected {
                 st.paused_for_visibility = false;
                 if st.pump_running {
                     let hydrated_full_gop = st.hydrate_client(&client);
@@ -449,7 +1504,7 @@ impl LiveHub {
                     None
                 } else {
                     st.pump_running = true;
-                    st.pump_epoch += 1;
+                    st.pump_epoch = st.pump_epoch.wrapping_add(1);
                     st.reset_gop_cache();
                     Some(st.pump_epoch)
                 }
@@ -463,6 +1518,9 @@ impl LiveHub {
     }
 
     fn request_upstream_idr(self: &Arc<Self>) {
+        if self.current_conn_state() != "connected" {
+            return;
+        }
         let spawn_epoch = {
             let mut st = self.stream.lock().unwrap();
             if st.pump_running {
@@ -471,7 +1529,7 @@ impl LiveHub {
             } else if st.visible_client_count() > 0 && !self.shutdown_flag.load(Ordering::SeqCst) {
                 st.paused_for_visibility = false;
                 st.pump_running = true;
-                st.pump_epoch += 1;
+                st.pump_epoch = st.pump_epoch.wrapping_add(1);
                 st.reset_gop_cache();
                 Some(st.pump_epoch)
             } else {
@@ -511,18 +1569,41 @@ impl LiveHub {
         }
     }
 
-    /// Restores `user` control mode back to `agent` (preserving explicit `handoff`, and firing
-    /// Android handoff notification fallback if closed while in `handoff`!), cleans up our own
-    /// discovery marker, closes active streams, and unblocks accept loop.
+    /// Serialized shutdown barrier (`P1-2`): guarantees exactly ONE caller runs physical display
+    /// restore, control-gate release, discovery cleanup, and socket teardown, while any concurrent
+    /// caller (Tao `on_close`, `/api/shutdown`, watchdog) waits until cleanup completes before exiting!
     fn graceful_shutdown(&self, user_initiated_close: bool) {
-        if self.shutdown_flag.swap(true, Ordering::SeqCst) {
-            return;
+        {
+            let (lock, cvar) = &self.cleanup_state;
+            let mut phase = lock.lock().unwrap();
+            match *phase {
+                CleanupPhase::Done => return,
+                CleanupPhase::InProgress => {
+                    while *phase != CleanupPhase::Done {
+                        phase = cvar.wait(phase).unwrap();
+                    }
+                    return;
+                }
+                CleanupPhase::Running => {
+                    *phase = CleanupPhase::InProgress;
+                }
+            }
+        }
+
+        self.shutdown_flag.store(true, Ordering::SeqCst);
+        let serial = self.active_serial();
+        if self.screen_power_off.load(Ordering::SeqCst)
+            && let Ok(mut client) = DaemonClient::connect_or_spawn(Some(&serial), self.privilege)
+            && let Ok(ack) = client.request_with_timeout("screen_power\ton", 2500)
+            && check_agent_ok(&ack).is_ok()
+        {
+            self.screen_power_off.store(false, Ordering::SeqCst);
         }
         let handoff_reason_if_active: Option<String> = {
             let mut ctrl = self.control.lock().unwrap();
             if ctrl.mode == "user" {
                 *ctrl = ControlState::default_agent();
-                persist_control_gate_state(&self.serial, &ctrl);
+                persist_control_gate_state(&serial, &ctrl);
                 None
             } else if ctrl.mode == "handoff" {
                 Some(ctrl.reason.clone())
@@ -532,12 +1613,12 @@ impl LiveHub {
         };
         if let Some(reason) = handoff_reason_if_active {
             // Ensure human is still notified on-device if desktop mirror closes during handoff (`R2-P1-11`)
-            let _ = crate::adb_ops::post_android_handoff_notification(&self.serial, &reason);
+            let _ = crate::adb_ops::post_android_handoff_notification(&serial, &reason);
         }
         if user_initiated_close {
-            mark_user_dismissed_with_owner(&self.serial, self.owner_parent_pid.unwrap_or(0));
+            mark_user_dismissed_with_owner(&serial, self.owner_parent_pid.unwrap_or(0));
         }
-        remove_discovery_if_owned(&self.serial, &self.instance_id);
+        remove_discovery_if_owned(&serial, &self.instance_id);
         let clients_to_close = {
             let mut st = self.stream.lock().unwrap();
             st.stop_upstream_socket();
@@ -551,7 +1632,112 @@ impl LiveHub {
             &SocketAddr::from(([127, 0, 0, 1], self.port)),
             Duration::from_millis(120),
         );
+
+        let (lock, cvar) = &self.cleanup_state;
+        *lock.lock().unwrap() = CleanupPhase::Done;
+        cvar.notify_all();
     }
+}
+
+fn spawn_device_watcher_thread(hub: Arc<LiveHub>) {
+    thread::spawn(move || {
+        let mut last_fingerprint = String::new();
+        while !hub.shutdown_flag.load(Ordering::SeqCst) {
+            let polled_epoch = hub.current_session_epoch();
+            if let Ok(devices) = list_adb_devices_detailed(true) {
+                // Skip stale poll snapshot if device switched while `adb devices -l` was running (`P1-5`)
+                if hub.current_session_epoch() != polled_epoch {
+                    continue;
+                }
+                let active_serial = hub.active_serial();
+                // Populate hw_serial / android_version if still empty on initial attach
+                if let Some(cur_dev) = devices.iter().find(|d| d.serial == active_serial) {
+                    if !cur_dev.hw_serial.is_empty() && hub.active_hw_serial().is_empty() {
+                        *hub.active_hw_serial.write().unwrap() = cur_dev.hw_serial.clone();
+                    }
+                    if !cur_dev.android_version.is_empty()
+                        && hub.active_android_version().is_empty()
+                    {
+                        *hub.active_android_version.write().unwrap() =
+                            cur_dev.android_version.clone();
+                    }
+                }
+
+                let active_hw_serial = hub.active_hw_serial();
+                let conn_state = hub.current_conn_state();
+
+                if conn_state == "connected" {
+                    let active_dev = devices.iter().find(|d| d.serial == active_serial);
+                    let is_online = active_dev.is_some_and(|d| d.state == "device");
+                    if !is_online {
+                        let (reason_code, reason_detail) =
+                            match active_dev.map(|d| d.state.as_str()) {
+                                Some("unauthorized") => (
+                                    "unauthorized",
+                                    "ADB device unauthorized (accept phone prompt)",
+                                ),
+                                Some("offline") => ("offline", "ADB device offline"),
+                                Some(other) => ("offline", other),
+                                None => ("unplugged", "ADB device missing/unplugged"),
+                            };
+                        hub.enter_waiting_for_device(
+                            &active_serial,
+                            polled_epoch,
+                            reason_code,
+                            reason_detail,
+                        );
+                        if let Some(target) =
+                            find_recovery_target(&devices, &active_serial, &active_hw_serial)
+                        {
+                            hub.attempt_hotplug_reconnect(&target);
+                        }
+                    }
+                } else if conn_state == "waiting_for_device"
+                    && let Some(target) =
+                        find_recovery_target(&devices, &active_serial, &active_hw_serial)
+                {
+                    hub.attempt_hotplug_reconnect(&target);
+                }
+
+                let fp = compute_devices_fingerprint(&hub, &devices);
+                if fp != last_fingerprint {
+                    last_fingerprint = fp;
+                    hub.broadcast_devices_update(&devices);
+                }
+            }
+
+            let wait_ms = if hub.current_conn_state() != "connected" {
+                1000
+            } else {
+                2500
+            };
+            let mut slept = 0u64;
+            while slept < wait_ms && !hub.shutdown_flag.load(Ordering::SeqCst) {
+                let step = (wait_ms - slept).min(200);
+                thread::sleep(Duration::from_millis(step));
+                slept += step;
+            }
+        }
+    });
+}
+
+fn compute_devices_fingerprint(hub: &LiveHub, devices: &[AdbDeviceInfo]) -> String {
+    let active_serial = hub.active_serial();
+    let conn_state = hub.current_conn_state();
+    let mut fp = format!(
+        "{}|{}|{}|",
+        active_serial,
+        conn_state,
+        hub.current_session_epoch()
+    );
+    for d in devices {
+        let has_deck = d.serial == active_serial || read_discovery_record(&d.serial).is_some();
+        fp.push_str(&format!(
+            "{}:{}:{}:{}:{}:{};",
+            d.serial, d.state, d.transport, d.model, d.android_version, has_deck
+        ));
+    }
+    fp
 }
 
 fn now_epoch_ms() -> u64 {
@@ -823,6 +2009,55 @@ fn find_port_owner_other_than(port: u16, target_serial: &str) -> Option<LiveDisc
         }
     }
     None
+}
+
+/// Finds a verified alive Live Deck belonging to ANOTHER instance (`!ct_eq(rec.instance_id, my_instance_id)`)
+/// that owns `target_serial` OR the same physical `target_hw_serial` across USB/Wi-Fi aliases (`P1-4`).
+fn find_other_live_deck_owner(
+    target_serial: &str,
+    target_hw_serial: &str,
+    my_instance_id: &str,
+) -> Option<LiveDiscoveryRecord> {
+    if let Some(rec) = read_discovery_record(target_serial)
+        && !ct_eq(&rec.instance_id, my_instance_id)
+        && probe_hub_control_gate(&rec, 150).is_ok()
+    {
+        return Some(rec);
+    }
+    if target_hw_serial.is_empty() {
+        return None;
+    }
+    let entries = fs::read_dir(env::temp_dir()).ok()?;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if !name_str.starts_with("droiddom_live_") || !name_str.ends_with(".port") {
+            continue;
+        }
+        let Ok(txt) = fs::read_to_string(entry.path()) else {
+            continue;
+        };
+        let Ok(rec) = serde_json::from_str::<LiveDiscoveryRecord>(txt.trim()) else {
+            continue;
+        };
+        if ct_eq(&rec.instance_id, my_instance_id) {
+            continue;
+        }
+        if rec.pid > 0 && !is_pid_alive(rec.pid) {
+            continue;
+        }
+        if let Ok(val) = probe_hub_control_gate(&rec, 150) {
+            let owner_hw = val.get("hwSerial").and_then(|s| s.as_str()).unwrap_or("");
+            if !owner_hw.is_empty() && owner_hw == target_hw_serial {
+                return Some(rec);
+            }
+        }
+    }
+    None
+}
+
+fn focus_existing_live_deck(rec: &LiveDiscoveryRecord) {
+    let _ = tiny_http_post_auth(rec.port, "/api/attention", Some(&rec.token), "{}", 250);
 }
 
 fn persist_control_gate_state(serial: &str, state: &ControlState) {
@@ -1180,6 +2415,9 @@ pub fn ensure_background_visual_deck_detailed(
         && probe_hub_control_gate(&existing, 120).is_ok()
         && (ui_port == 0 || existing.port == ui_port)
     {
+        if open_window && force_reopen {
+            focus_existing_live_deck(&existing);
+        }
         return Ok(EnsureDeckOutcome {
             port: existing.port,
             spawned_by_caller: false,
@@ -1448,6 +2686,13 @@ pub fn run_live_server_with_parent(
     if auto_wake {
         let _ = boot_client.request("wake");
     }
+
+    let initial_prefs = load_user_prefs();
+    let _ = boot_client.request(&format!(
+        "stream_config\t{}\t{}\t{}",
+        initial_prefs.max_edge, initial_prefs.bitrate, initial_prefs.fps
+    ));
+
     let info_raw = boot_client.request("info")?;
     let video_fwd_port = ensure_video_forward_port(&serial)?;
 
@@ -1482,6 +2727,15 @@ pub fn run_live_server_with_parent(
         .and_then(|s| s.as_str())
         .unwrap_or("-")
         .to_string();
+    let mut android_version = info_v
+        .get("androidVersion")
+        .and_then(|s| s.as_str())
+        .unwrap_or("")
+        .to_string();
+    let init_screen_off = info_v
+        .get("screenPowerOff")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     let init_w = info_v
         .get("screenW")
         .and_then(|v| v.as_u64())
@@ -1491,6 +2745,16 @@ pub fn run_live_server_with_parent(
         .and_then(|v| v.as_u64())
         .unwrap_or(2400) as u32;
     let init_rot = info_v.get("rotation").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+
+    let mut hw_serial = String::new();
+    if let Ok(devs) = list_adb_devices_detailed(true)
+        && let Some(cur) = devs.iter().find(|d| d.serial == serial)
+    {
+        hw_serial = cur.hw_serial.clone();
+        if android_version.is_empty() {
+            android_version = cur.android_version.clone();
+        }
+    }
 
     let mut initial_control = load_and_reconcile_persisted_gate(&serial);
     if initial_control.mode == "user" {
@@ -1507,19 +2771,29 @@ pub fn run_live_server_with_parent(
         .filter(|&p| p > 0);
 
     let url = format!("http://127.0.0.1:{}", actual_port);
-    println!("DroidDOM v0.3 Live Overlay");
+    println!("DroidDOM v0.4 Live Overlay");
     println!("  Device  : {} ({} · {})", serial, model, rom);
     println!(
-        "  Stream  : 60fps H.264 (127.0.0.1:{} -> device:27919)",
-        video_fwd_port
+        "  Stream  : {}fps H.264 (127.0.0.1:{} -> device:27919)",
+        initial_prefs.fps, video_fwd_port
     );
     println!("  Overlay : {}", url);
 
+    let initial_pinned = initial_prefs.pinned;
     let overlay_proxy = Arc::new(Mutex::new(None));
     let hub = Arc::new(LiveHub {
-        serial: serial.clone(),
-        model,
-        rom,
+        serial: RwLock::new(serial.clone()),
+        active_hw_serial: RwLock::new(hw_serial),
+        active_model: RwLock::new(model.clone()),
+        active_rom: RwLock::new(rom),
+        active_android_version: RwLock::new(android_version),
+        conn_state: RwLock::new("connected".into()),
+        session_epoch: AtomicU64::new(1),
+        screen_power_off: AtomicBool::new(init_screen_off),
+        logs: Mutex::new(VecDeque::with_capacity(MAX_HUB_LOGS)),
+        prefs: Mutex::new(initial_prefs),
+        device_switch_lock: Mutex::new(()),
+        cleanup_state: (Mutex::new(CleanupPhase::Running), Condvar::new()),
         privilege,
         port: actual_port,
         instance_id,
@@ -1538,17 +2812,29 @@ pub fn run_live_server_with_parent(
         overlay_proxy: Arc::clone(&overlay_proxy),
     });
 
+    hub.push_log(
+        "info",
+        format!(
+            "Live Deck connected to {} ({} · {})",
+            serial,
+            model,
+            infer_transport(&serial)
+        ),
+    );
+    spawn_device_watcher_thread(Arc::clone(&hub));
+
     if let Some(ppid) = effective_parent_pid {
         let wd_hub = Arc::clone(&hub);
         thread::spawn(move || {
             while !wd_hub.shutdown_flag.load(Ordering::SeqCst) {
                 if !is_pid_alive(ppid) {
+                    // Run serialized cleanup FIRST before waking Tao exit (`P1-2`)
+                    wd_hub.graceful_shutdown(false);
                     if let Ok(guard) = wd_hub.overlay_proxy.lock()
                         && let Some(proxy) = guard.as_ref()
                     {
                         let _ = proxy.send_event(crate::overlay_win::OverlayCmd::Shutdown);
                     }
-                    wd_hub.graceful_shutdown(false);
                     break;
                 }
                 thread::sleep(Duration::from_millis(1500));
@@ -1595,6 +2881,33 @@ pub fn run_live_server_with_parent(
     });
 
     if auto_open_window {
+        let pin_hub = Arc::clone(&hub);
+        let on_pin_change: Box<dyn Fn(bool) + Send> = Box::new(move |pinned| {
+            let updated = match update_and_persist_prefs(&json!({ "pinned": pinned })) {
+                Ok(merged) => {
+                    *pin_hub.prefs.lock().unwrap() = merged.clone();
+                    merged
+                }
+                Err(_) => {
+                    let mut p = pin_hub.prefs.lock().unwrap();
+                    p.pinned = pinned;
+                    p.clone()
+                }
+            };
+            pin_hub.broadcast_text(
+                &json!({
+                    "type": "prefs_update",
+                    "pinned": updated.pinned,
+                    "mouseShortcuts": updated.mouse_shortcuts,
+                    "qualityPreset": updated.quality_preset,
+                    "maxEdge": updated.max_edge,
+                    "bitrate": updated.bitrate,
+                    "fps": updated.fps,
+                    "wifiPort": updated.wifi_port
+                })
+                .to_string(),
+            );
+        });
         let close_hub = Arc::clone(&hub);
         let on_close: Box<dyn FnOnce(bool) + Send> = Box::new(move |user_initiated| {
             close_hub.graceful_shutdown(user_initiated);
@@ -1602,8 +2915,10 @@ pub fn run_live_server_with_parent(
         if let Err(err) = crate::overlay_win::run_transparent_overlay(
             &url,
             (init_w.max(1), init_h.max(1), init_rot),
+            initial_pinned,
             overlay_proxy,
             marker_file,
+            Some(on_pin_change),
             Some(on_close),
         ) {
             eprintln!(
@@ -1635,13 +2950,19 @@ fn launch_standalone_deck_window(url: &str, is_landscape: bool) {
             r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
         ];
         for p in edge_paths {
-            if std::path::Path::new(p).exists()
-                && Command::new(p).args([&app_arg, win_size]).spawn().is_ok()
-            {
-                return;
+            if std::path::Path::new(p).exists() {
+                let mut cmd = Command::new(p);
+                cmd.args([&app_arg, win_size]);
+                crate::adb_ops::apply_no_window(&mut cmd);
+                if cmd.spawn().is_ok() {
+                    return;
+                }
             }
         }
-        let _ = Command::new("cmd").args(["/C", "start", "", url]).spawn();
+        let mut cmd = Command::new("cmd");
+        cmd.args(["/C", "start", "", url]);
+        crate::adb_ops::apply_no_window(&mut cmd);
+        let _ = cmd.spawn();
     }
     #[cfg(target_os = "macos")]
     {
@@ -1958,6 +3279,29 @@ fn handle_http_or_ws(mut stream: TcpStream, hub: Arc<LiveHub>) -> Result<(), Str
     }
 }
 
+fn check_session_epoch_or_409(
+    stream: &mut TcpStream,
+    hub: &LiveHub,
+    v: &Value,
+) -> Result<bool, (u16, String)> {
+    if let Some(req_epoch) = v.get("sessionEpoch").and_then(|n| n.as_u64()) {
+        let cur_epoch = hub.current_session_epoch();
+        if req_epoch != cur_epoch {
+            let body = json!({
+                "ok": false,
+                "code": "STALE_SESSION",
+                "error": "Active device session changed; stale request dropped",
+                "sessionEpoch": cur_epoch
+            })
+            .to_string();
+            write_http_response(stream, 409, "application/json", body.as_bytes())
+                .map_err(|e| (500, e))?;
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 fn dispatch_http_route(
     method: &str,
     path: &str,
@@ -1967,19 +3311,35 @@ fn dispatch_http_route(
 ) -> Result<(), (u16, String)> {
     match (method, path) {
         ("GET", "/") | ("GET", "/index.html") => {
-            let html = inject_deck_bootstrap(LIVE_DECK_HTML, &hub.token, &hub.serial, &hub.model);
+            let serial = hub.active_serial();
+            let model = hub.active_model();
+            let html = inject_deck_bootstrap(LIVE_DECK_HTML, &hub.token, &serial, &model);
             write_http_response(stream, 200, "text/html; charset=utf-8", html.as_bytes())
                 .map_err(|e| (500, e))
         }
 
         ("GET", "/api/control-gate") | ("GET", "/api/health") => {
+            let serial = hub.active_serial();
+            let hw_serial = hub.active_hw_serial();
+            let model = hub.active_model();
+            let rom = hub.active_rom();
+            let android_version = hub.active_android_version();
+            let conn_state = hub.current_conn_state();
+            let session_epoch = hub.current_session_epoch();
+            let screen_power_off = hub.screen_power_off.load(Ordering::SeqCst);
             let st = hub.control.lock().unwrap().clone();
             let (phys_w, phys_h, rotation) = *hub.viewport.lock().unwrap();
             let j = json!({
                 "ok": true,
-                "serial": hub.serial,
-                "model": hub.model,
-                "rom": hub.rom,
+                "serial": serial,
+                "hwSerial": hw_serial,
+                "model": model,
+                "rom": rom,
+                "androidVersion": android_version,
+                "transport": infer_transport(&serial),
+                "connState": conn_state,
+                "sessionEpoch": session_epoch,
+                "screenPowerOff": screen_power_off,
                 "instance_id": hub.instance_id,
                 "pid": std::process::id(),
                 "mode": st.mode,
@@ -1992,6 +3352,712 @@ fn dispatch_http_route(
             })
             .to_string();
             write_http_response(stream, 200, "application/json", j.as_bytes()).map_err(|e| (500, e))
+        }
+
+        ("POST", "/api/attention") => {
+            if let Ok(guard) = hub.overlay_proxy.lock()
+                && let Some(proxy) = guard.as_ref()
+            {
+                let _ = proxy.send_event(crate::overlay_win::OverlayCmd::Attention);
+            }
+            let out = json!({
+                "ok": true,
+                "focused": true,
+                "serial": hub.active_serial()
+            })
+            .to_string();
+            write_http_response(stream, 200, "application/json", out.as_bytes())
+                .map_err(|e| (500, e))
+        }
+
+        ("GET", "/api/devices") => {
+            let devices = list_adb_devices_detailed(true).map_err(|e| (502, e))?;
+            let out = hub.build_devices_payload(&devices, None).to_string();
+            write_http_response(stream, 200, "application/json", out.as_bytes())
+                .map_err(|e| (500, e))
+        }
+
+        ("POST", "/api/device/switch") => {
+            let v: Value = serde_json::from_str(body_str)
+                .map_err(|e| (400, format!("Invalid JSON body: {}", e)))?;
+            let target_serial = v
+                .get("serial")
+                .and_then(|s| s.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| (400, "Missing target `serial`".to_string()))?;
+            validate_serial(target_serial).map_err(|e| (400, e))?;
+            match hub.switch_active_device(target_serial) {
+                Ok(res) => {
+                    write_http_response(stream, 200, "application/json", res.to_string().as_bytes())
+                        .map_err(|e| (500, e))
+                }
+                Err(SwitchDeviceError::OwnedByOther {
+                    owner_port,
+                    owner_serial,
+                }) => {
+                    let body = json!({
+                        "ok": false,
+                        "code": "DEVICE_OWNED",
+                        "error": format!(
+                            "Device '{}' is already open in another Live Deck window (:{})",
+                            owner_serial, owner_port
+                        ),
+                        "ownerPort": owner_port,
+                        "ownerSerial": owner_serial
+                    })
+                    .to_string();
+                    write_http_response(stream, 409, "application/json", body.as_bytes())
+                        .map_err(|e| (500, e))
+                }
+                Err(SwitchDeviceError::Failed(e)) => Err((502, e)),
+            }
+        }
+
+        ("POST", "/api/device/open-window") => {
+            let v: Value = serde_json::from_str(body_str)
+                .map_err(|e| (400, format!("Invalid JSON body: {}", e)))?;
+            let target_serial = v
+                .get("serial")
+                .and_then(|s| s.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| (400, "Missing target `serial`".to_string()))?;
+            validate_serial(target_serial).map_err(|e| (400, e))?;
+
+            // If target or its physical hw_serial counterpart is already owned by another live Deck, focus it (`P1-4`)
+            let devices_now = list_adb_devices_detailed(true).unwrap_or_default();
+            let target_hw = devices_now
+                .iter()
+                .find(|d| d.serial == target_serial)
+                .map(|d| d.hw_serial.as_str())
+                .unwrap_or("");
+            if target_serial == hub.active_serial()
+                || (!target_hw.is_empty() && target_hw == hub.active_hw_serial())
+            {
+                if let Ok(guard) = hub.overlay_proxy.lock()
+                    && let Some(proxy) = guard.as_ref()
+                {
+                    let _ = proxy.send_event(crate::overlay_win::OverlayCmd::Attention);
+                }
+                let out = json!({
+                    "ok": true,
+                    "serial": target_serial,
+                    "port": hub.port,
+                    "spawned": false,
+                    "focused": true,
+                    "url": format!("http://127.0.0.1:{}", hub.port)
+                })
+                .to_string();
+                return write_http_response(stream, 200, "application/json", out.as_bytes())
+                    .map_err(|e| (500, e));
+            }
+            if let Some(owner) =
+                find_other_live_deck_owner(target_serial, target_hw, &hub.instance_id)
+            {
+                focus_existing_live_deck(&owner);
+                hub.push_log(
+                    "info",
+                    format!(
+                        "Focused existing Live Deck window for {} on port {}",
+                        owner.serial, owner.port
+                    ),
+                );
+                let out = json!({
+                    "ok": true,
+                    "serial": owner.serial,
+                    "port": owner.port,
+                    "spawned": false,
+                    "focused": true,
+                    "url": format!("http://127.0.0.1:{}", owner.port)
+                })
+                .to_string();
+                return write_http_response(stream, 200, "application/json", out.as_bytes())
+                    .map_err(|e| (500, e));
+            }
+
+            let outcome = ensure_background_visual_deck_detailed(
+                Some(target_serial),
+                hub.privilege,
+                0,
+                true,
+                None,
+                true,
+            )
+            .map_err(|e| (502, e))?;
+            hub.push_log(
+                "info",
+                format!(
+                    "{} Live Deck for {} on port {}",
+                    if outcome.spawned_by_caller {
+                        "Opened independent"
+                    } else {
+                        "Focused existing"
+                    },
+                    target_serial,
+                    outcome.port
+                ),
+            );
+            if let Ok(devs) = list_adb_devices_detailed(true) {
+                hub.broadcast_devices_update(&devs);
+            }
+            let out = json!({
+                "ok": true,
+                "serial": target_serial,
+                "port": outcome.port,
+                "spawned": outcome.spawned_by_caller,
+                "focused": !outcome.spawned_by_caller,
+                "url": format!("http://127.0.0.1:{}", outcome.port)
+            })
+            .to_string();
+            write_http_response(stream, 200, "application/json", out.as_bytes())
+                .map_err(|e| (500, e))
+        }
+
+        ("POST", "/api/wifi/enable") => {
+            let v: Value = if body_str.trim().is_empty() {
+                json!({})
+            } else {
+                serde_json::from_str(body_str)
+                    .map_err(|e| (400, format!("Invalid JSON body: {}", e)))?
+            };
+            let target_serial = match v
+                .get("serial")
+                .and_then(|s| s.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(s) => {
+                    validate_serial(s).map_err(|e| (400, e))?;
+                    s.to_string()
+                }
+                None => hub.active_serial(),
+            };
+            let default_port = hub.prefs.lock().unwrap().wifi_port;
+            let port = v
+                .get("port")
+                .and_then(|n| n.as_u64())
+                .map(|n| u16::try_from(n).unwrap_or(0))
+                .unwrap_or(default_port);
+            if port == 0 {
+                return Err((400, "Wi-Fi ADB port must be between 1 and 65535".into()));
+            }
+            let switch_to_wifi = v
+                .get("switchToWifi")
+                .and_then(|b| b.as_bool())
+                .unwrap_or(false);
+
+            if hub.prefs.lock().unwrap().wifi_port != port {
+                if let Ok(merged) = update_and_persist_prefs(&json!({ "wifiPort": port })) {
+                    *hub.prefs.lock().unwrap() = merged;
+                } else {
+                    hub.prefs.lock().unwrap().wifi_port = port;
+                }
+            }
+
+            hub.push_log(
+                "info",
+                format!("Enabling Wi-Fi ADB on {} (port {})...", target_serial, port),
+            );
+            let msg = crate::adb_ops::wifi_enable_and_connect(Some(&target_serial), port).map_err(
+                |e| {
+                    hub.push_log("error", format!("Wi-Fi ADB enable failed: {}", e));
+                    (502, e)
+                },
+            )?;
+            hub.push_log("info", msg.clone());
+
+            let wifi_target = extract_wifi_target_from_message(&msg).or_else(|| {
+                crate::adb_ops::get_device_wifi_ip(&target_serial)
+                    .ok()
+                    .map(|ip| format!("{}:{}", ip, port))
+            });
+
+            let mut switched = false;
+            let mut switch_error: Option<String> = None;
+            if switch_to_wifi && let Some(ref target) = wifi_target {
+                match hub.switch_active_device(target) {
+                    Ok(_) => switched = true,
+                    Err(SwitchDeviceError::OwnedByOther { owner_port, .. }) => {
+                        switch_error = Some(format!(
+                            "Device {} is already open in another window (:{})",
+                            target, owner_port
+                        ));
+                    }
+                    Err(SwitchDeviceError::Failed(e)) => switch_error = Some(e),
+                }
+            }
+            if let Ok(devs) = list_adb_devices_detailed(true) {
+                hub.broadcast_devices_update(&devs);
+            }
+
+            let out = json!({
+                "ok": true,
+                "message": msg,
+                "target": wifi_target,
+                "port": port,
+                "switched": switched,
+                "switchError": switch_error
+            })
+            .to_string();
+            write_http_response(stream, 200, "application/json", out.as_bytes())
+                .map_err(|e| (500, e))
+        }
+
+        ("POST", "/api/wifi/connect") => {
+            let v: Value = serde_json::from_str(body_str)
+                .map_err(|e| (400, format!("Invalid JSON body: {}", e)))?;
+            let host_port = v
+                .get("hostPort")
+                .and_then(|s| s.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    (
+                        400,
+                        "Missing `hostPort` (e.g. 192.168.1.5:5555)".to_string(),
+                    )
+                })?;
+            let switch_to = v.get("switchTo").and_then(|b| b.as_bool()).unwrap_or(false);
+            let msg = crate::adb_ops::wifi_connect(host_port).map_err(|e| {
+                hub.push_log(
+                    "error",
+                    format!("Wi-Fi connect {} failed: {}", host_port, e),
+                );
+                (502, e)
+            })?;
+            hub.push_log("info", format!("Wi-Fi connected {}: {}", host_port, msg));
+
+            let mut switched = false;
+            let mut switch_error: Option<String> = None;
+            if switch_to {
+                match hub.switch_active_device(host_port) {
+                    Ok(_) => switched = true,
+                    Err(SwitchDeviceError::OwnedByOther { owner_port, .. }) => {
+                        switch_error = Some(format!(
+                            "Device {} is already open in another window (:{})",
+                            host_port, owner_port
+                        ));
+                    }
+                    Err(SwitchDeviceError::Failed(e)) => switch_error = Some(e),
+                }
+            }
+            if let Ok(devs) = list_adb_devices_detailed(true) {
+                hub.broadcast_devices_update(&devs);
+            }
+            let out = json!({
+                "ok": true,
+                "message": msg,
+                "target": host_port,
+                "switched": switched,
+                "switchError": switch_error
+            })
+            .to_string();
+            write_http_response(stream, 200, "application/json", out.as_bytes())
+                .map_err(|e| (500, e))
+        }
+
+        ("POST", "/api/wifi/pair") => {
+            let v: Value = serde_json::from_str(body_str)
+                .map_err(|e| (400, format!("Invalid JSON body: {}", e)))?;
+            let host_port = v
+                .get("hostPort")
+                .and_then(|s| s.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    (
+                        400,
+                        "Missing `hostPort` (e.g. 192.168.1.5:37123)".to_string(),
+                    )
+                })?;
+            let code = v
+                .get("code")
+                .and_then(|s| s.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| (400, "Missing pairing `code`".to_string()))?;
+            let msg = crate::adb_ops::wifi_pair(host_port, code).map_err(|e| {
+                hub.push_log("error", format!("Wi-Fi pair {} failed: {}", host_port, e));
+                (502, e)
+            })?;
+            hub.push_log("info", format!("Wi-Fi paired {}: {}", host_port, msg));
+            let out = json!({ "ok": true, "message": msg }).to_string();
+            write_http_response(stream, 200, "application/json", out.as_bytes())
+                .map_err(|e| (500, e))
+        }
+
+        ("POST", "/api/wifi/disconnect") => {
+            let v: Value = if body_str.trim().is_empty() {
+                json!({})
+            } else {
+                serde_json::from_str(body_str)
+                    .map_err(|e| (400, format!("Invalid JSON body: {}", e)))?
+            };
+            let disconnect_all = v
+                .get("disconnectAll")
+                .and_then(|b| b.as_bool())
+                .unwrap_or(false);
+            let host_port_opt = v
+                .get("hostPort")
+                .and_then(|s| s.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+
+            let (msg, target_label) = if disconnect_all {
+                let m = crate::adb_ops::wifi_disconnect_all().map_err(|e| {
+                    hub.push_log("error", format!("Wi-Fi disconnect all failed: {}", e));
+                    (502, e)
+                })?;
+                (m, "all".to_string())
+            } else if let Some(hp) = host_port_opt {
+                let m = crate::adb_ops::wifi_disconnect_target(hp).map_err(|e| {
+                    hub.push_log("error", format!("Wi-Fi disconnect {} failed: {}", hp, e));
+                    (502, e)
+                })?;
+                (m, hp.to_string())
+            } else {
+                let active = hub.active_serial();
+                if is_wireless_serial(&active) {
+                    let m = crate::adb_ops::wifi_disconnect_target(&active).map_err(|e| {
+                        hub.push_log(
+                            "error",
+                            format!("Wi-Fi disconnect {} failed: {}", active, e),
+                        );
+                        (502, e)
+                    })?;
+                    (m, active)
+                } else {
+                    return Err((
+                        400,
+                        "Active device is USB and no `hostPort` was provided. Enter a wireless `IP:Port` or pass `{\"disconnectAll\": true}`.".into(),
+                    ));
+                }
+            };
+
+            hub.push_log(
+                "info",
+                format!("Wi-Fi disconnect ({}): {}", target_label, msg),
+            );
+            if let Ok(devs) = list_adb_devices_detailed(true) {
+                hub.broadcast_devices_update(&devs);
+            }
+            let out = json!({
+                "ok": true,
+                "target": target_label,
+                "disconnectAll": disconnect_all,
+                "message": msg
+            })
+            .to_string();
+            write_http_response(stream, 200, "application/json", out.as_bytes())
+                .map_err(|e| (500, e))
+        }
+
+        ("POST", "/api/stream/quality") => {
+            let v: Value = serde_json::from_str(body_str)
+                .map_err(|e| (400, format!("Invalid JSON body: {}", e)))?;
+            let preset_opt = v.get("preset").and_then(|s| s.as_str());
+            let max_edge_opt = v
+                .get("maxEdge")
+                .and_then(|n| n.as_u64())
+                .and_then(|n| u32::try_from(n).ok());
+            let bitrate_opt = v
+                .get("bitrate")
+                .and_then(|n| n.as_u64())
+                .and_then(|n| u32::try_from(n).ok());
+            let fps_opt = v
+                .get("fps")
+                .and_then(|n| n.as_u64())
+                .and_then(|n| u32::try_from(n).ok());
+
+            let cur_prefs = hub.prefs.lock().unwrap().clone();
+            let (_preset, max_edge, bitrate, fps) = normalize_stream_quality(
+                preset_opt,
+                max_edge_opt,
+                bitrate_opt,
+                fps_opt,
+                &cur_prefs,
+            );
+
+            // Validate & send to Android daemon FIRST; persist prefs ONLY after confirmed ok:true (`P1-7`)
+            let serial = hub.active_serial();
+            let mut client = DaemonClient::connect_or_spawn(Some(&serial), hub.privilege)
+                .map_err(|e| (502, e))?;
+            let raw = client
+                .request(&format!(
+                    "stream_config\t{}\t{}\t{}",
+                    max_edge, bitrate, fps
+                ))
+                .map_err(|e| (502, e))?;
+            let ack = check_agent_ok(&raw).map_err(|e| (502, e))?;
+
+            let eff_max_edge = ack
+                .get("maxEdge")
+                .and_then(|n| n.as_u64())
+                .and_then(|n| u32::try_from(n).ok())
+                .unwrap_or(max_edge);
+            let eff_bitrate = ack
+                .get("bitrate")
+                .and_then(|n| n.as_u64())
+                .and_then(|n| u32::try_from(n).ok())
+                .unwrap_or(bitrate);
+            let eff_fps = ack
+                .get("fps")
+                .and_then(|n| n.as_u64())
+                .and_then(|n| u32::try_from(n).ok())
+                .unwrap_or(fps);
+            let eff_preset = classify_quality_preset(eff_max_edge, eff_bitrate, eff_fps);
+
+            let patch = json!({
+                "qualityPreset": eff_preset,
+                "maxEdge": eff_max_edge,
+                "bitrate": eff_bitrate,
+                "fps": eff_fps
+            });
+            if let Ok(merged) = update_and_persist_prefs(&patch) {
+                *hub.prefs.lock().unwrap() = merged;
+            } else {
+                let mut prefs = hub.prefs.lock().unwrap();
+                prefs.quality_preset = eff_preset.clone();
+                prefs.max_edge = eff_max_edge;
+                prefs.bitrate = eff_bitrate;
+                prefs.fps = eff_fps;
+            }
+
+            hub.push_log(
+                "info",
+                format!(
+                    "Stream quality -> {} ({}px · {:.1} Mbps · {}fps)",
+                    eff_preset,
+                    eff_max_edge,
+                    eff_bitrate as f64 / 1_000_000.0,
+                    eff_fps
+                ),
+            );
+            hub.broadcast_text(
+                &json!({
+                    "type": "stream_quality",
+                    "preset": eff_preset,
+                    "maxEdge": eff_max_edge,
+                    "bitrate": eff_bitrate,
+                    "fps": eff_fps
+                })
+                .to_string(),
+            );
+
+            let out = json!({
+                "ok": true,
+                "preset": eff_preset,
+                "maxEdge": eff_max_edge,
+                "bitrate": eff_bitrate,
+                "fps": eff_fps
+            })
+            .to_string();
+            write_http_response(stream, 200, "application/json", out.as_bytes())
+                .map_err(|e| (500, e))
+        }
+
+        ("POST", "/api/display/power") => {
+            let v: Value = serde_json::from_str(body_str)
+                .map_err(|e| (400, format!("Invalid JSON body: {}", e)))?;
+            if !check_session_epoch_or_409(stream, hub, &v)? {
+                return Ok(());
+            }
+            let mode = v
+                .get("mode")
+                .and_then(|s| s.as_str())
+                .map(str::trim)
+                .unwrap_or("");
+            if !matches!(mode, "off" | "on") {
+                return Err((
+                    400,
+                    "Invalid display power `mode`; expected 'off' or 'on'".into(),
+                ));
+            }
+            let serial = hub.active_serial();
+            let mut client = DaemonClient::connect_or_spawn(Some(&serial), hub.privilege)
+                .map_err(|e| (502, e))?;
+            let raw = client
+                .request(&format!("screen_power\t{}", mode))
+                .map_err(|e| (502, e))?;
+            let ack = check_agent_ok(&raw).map_err(|e| (502, e))?;
+
+            let off = ack
+                .get("screenPowerOff")
+                .and_then(|b| b.as_bool())
+                .unwrap_or(mode == "off");
+            hub.screen_power_off.store(off, Ordering::SeqCst);
+            hub.broadcast_text(&json!({ "type": "display_power", "off": off }).to_string());
+            hub.push_log(
+                "info",
+                if off {
+                    "Physical phone screen turned OFF (mirroring active)"
+                } else {
+                    "Physical phone screen turned ON"
+                },
+            );
+            let out = json!({ "ok": true, "mode": mode, "off": off }).to_string();
+            write_http_response(stream, 200, "application/json", out.as_bytes())
+                .map_err(|e| (500, e))
+        }
+
+        ("POST", "/api/display/rotate") => {
+            let v: Value = if body_str.trim().is_empty() {
+                json!({ "mode": "toggle" })
+            } else {
+                serde_json::from_str(body_str)
+                    .map_err(|e| (400, format!("Invalid JSON body: {}", e)))?
+            };
+            if !check_session_epoch_or_409(stream, hub, &v)? {
+                return Ok(());
+            }
+            let mode = v
+                .get("mode")
+                .and_then(|s| s.as_str())
+                .map(str::trim)
+                .unwrap_or("toggle");
+            if !matches!(mode, "toggle" | "0" | "90" | "180" | "270" | "auto") {
+                return Err((
+                    400,
+                    format!(
+                        "Invalid rotate `mode` '{}'; expected toggle|0|90|180|270|auto",
+                        mode
+                    ),
+                ));
+            }
+            let serial = hub.active_serial();
+            let mut client = DaemonClient::connect_or_spawn(Some(&serial), hub.privilege)
+                .map_err(|e| (502, e))?;
+            let raw = client
+                .request(&format!("rotate\t{}", mode))
+                .map_err(|e| (502, e))?;
+            check_agent_ok(&raw).map_err(|e| (502, e))?;
+            hub.push_log("info", format!("Display rotate -> {}", mode));
+            write_http_response(stream, 200, "application/json", raw.as_bytes())
+                .map_err(|e| (500, e))
+        }
+
+        ("POST", "/api/display/statusbar") => {
+            let v: Value = if body_str.trim().is_empty() {
+                json!({ "action": "expand" })
+            } else {
+                serde_json::from_str(body_str)
+                    .map_err(|e| (400, format!("Invalid JSON body: {}", e)))?
+            };
+            if !check_session_epoch_or_409(stream, hub, &v)? {
+                return Ok(());
+            }
+            let action = v
+                .get("action")
+                .and_then(|s| s.as_str())
+                .map(str::trim)
+                .unwrap_or("expand");
+            if !matches!(
+                action,
+                "expand" | "collapse" | "notifications" | "quick-settings"
+            ) {
+                return Err((
+                    400,
+                    format!(
+                        "Invalid statusbar `action` '{}'; expected expand|collapse|quick-settings",
+                        action
+                    ),
+                ));
+            }
+            let serial = hub.active_serial();
+            let msg = crate::adb_ops::sys_statusbar(Some(&serial), action).map_err(|e| (502, e))?;
+            let out = json!({ "ok": true, "action": action, "message": msg }).to_string();
+            write_http_response(stream, 200, "application/json", out.as_bytes())
+                .map_err(|e| (500, e))
+        }
+
+        ("GET", "/api/prefs") => {
+            let out = hub.prefs.lock().unwrap().to_json_response().to_string();
+            write_http_response(stream, 200, "application/json", out.as_bytes())
+                .map_err(|e| (500, e))
+        }
+
+        ("POST", "/api/prefs") => {
+            let v: Value = serde_json::from_str(body_str)
+                .map_err(|e| (400, format!("Invalid JSON body: {}", e)))?;
+            let pin_override = v.get("pinned").and_then(|b| b.as_bool());
+            let mut patch = serde_json::Map::new();
+            if let Some(pinned) = pin_override {
+                patch.insert("pinned".into(), json!(pinned));
+            }
+            if let Some(ms) = v.get("mouseShortcuts").and_then(|b| b.as_bool()) {
+                patch.insert("mouseShortcuts".into(), json!(ms));
+            }
+            if let Some(wp) = v
+                .get("wifiPort")
+                .and_then(|n| n.as_u64())
+                .and_then(|n| u16::try_from(n).ok())
+                .filter(|&p| p > 0)
+            {
+                patch.insert("wifiPort".into(), json!(wp));
+            }
+            let preset_opt = v.get("qualityPreset").and_then(|s| s.as_str());
+            let max_edge_opt = v
+                .get("maxEdge")
+                .and_then(|n| n.as_u64())
+                .and_then(|n| u32::try_from(n).ok());
+            let bitrate_opt = v
+                .get("bitrate")
+                .and_then(|n| n.as_u64())
+                .and_then(|n| u32::try_from(n).ok());
+            let fps_opt = v
+                .get("fps")
+                .and_then(|n| n.as_u64())
+                .and_then(|n| u32::try_from(n).ok());
+            if preset_opt.is_some()
+                || max_edge_opt.is_some()
+                || bitrate_opt.is_some()
+                || fps_opt.is_some()
+            {
+                let cur_prefs = hub.prefs.lock().unwrap().clone();
+                let (preset, m, b, f) = normalize_stream_quality(
+                    preset_opt,
+                    max_edge_opt,
+                    bitrate_opt,
+                    fps_opt,
+                    &cur_prefs,
+                );
+                patch.insert("qualityPreset".into(), json!(preset));
+                patch.insert("maxEdge".into(), json!(m));
+                patch.insert("bitrate".into(), json!(b));
+                patch.insert("fps".into(), json!(f));
+            }
+            let updated = update_and_persist_prefs(&Value::Object(patch)).map_err(|e| (500, e))?;
+            *hub.prefs.lock().unwrap() = updated.clone();
+            if let Some(pinned) = pin_override
+                && let Ok(guard) = hub.overlay_proxy.lock()
+                && let Some(proxy) = guard.as_ref()
+            {
+                let _ = proxy.send_event(crate::overlay_win::OverlayCmd::SetPinned(pinned));
+            }
+            hub.broadcast_text(
+                &json!({
+                    "type": "prefs_update",
+                    "pinned": updated.pinned,
+                    "mouseShortcuts": updated.mouse_shortcuts,
+                    "qualityPreset": updated.quality_preset,
+                    "maxEdge": updated.max_edge,
+                    "bitrate": updated.bitrate,
+                    "fps": updated.fps,
+                    "wifiPort": updated.wifi_port
+                })
+                .to_string(),
+            );
+            let out = updated.to_json_response().to_string();
+            write_http_response(stream, 200, "application/json", out.as_bytes())
+                .map_err(|e| (500, e))
+        }
+
+        ("GET", "/api/logs") => {
+            let logs: Vec<Value> = hub.logs.lock().unwrap().iter().cloned().collect();
+            let out = json!({ "ok": true, "logs": logs }).to_string();
+            write_http_response(stream, 200, "application/json", out.as_bytes())
+                .map_err(|e| (500, e))
         }
 
         ("POST", "/api/control") => {
@@ -2022,11 +4088,12 @@ fn dispatch_http_route(
                 since_epoch_ms: since,
                 owner_pid,
             };
+            let serial = hub.active_serial();
             {
                 let mut guard = hub.control.lock().unwrap();
                 *guard = new_state.clone();
             }
-            persist_control_gate_state(&hub.serial, &new_state);
+            persist_control_gate_state(&serial, &new_state);
 
             let mut delivered_via: Vec<&str> = vec!["overlay"];
             if mode == "handoff" {
@@ -2036,12 +4103,12 @@ fn dispatch_http_route(
                 {
                     let _ = proxy.send_event(crate::overlay_win::OverlayCmd::Attention);
                 }
-                if crate::adb_ops::post_android_handoff_notification(&hub.serial, &reason) {
+                if crate::adb_ops::post_android_handoff_notification(&serial, &reason) {
                     delivered_via.push("android_notification");
                 }
             } else if mode == "agent" {
                 // Always clear any lingering Android handoff notification on resume (`R2-P1-13`)
-                crate::adb_ops::cancel_android_handoff_notification(&hub.serial);
+                crate::adb_ops::cancel_android_handoff_notification(&serial);
             }
 
             let ws_msg = json!({
@@ -2055,7 +4122,7 @@ fn dispatch_http_route(
 
             let resp = json!({
                 "ok": true,
-                "serial": hub.serial,
+                "serial": serial,
                 "mode": mode,
                 "reason": reason,
                 "since_epoch_ms": since,
@@ -2068,20 +4135,41 @@ fn dispatch_http_route(
 
         ("POST", "/api/telemetry") => {
             if let Ok(mut v) = serde_json::from_str::<Value>(body_str) {
-                if let Some(obj) = v.as_object_mut() {
-                    obj.insert("type".into(), json!("agent_action"));
-                    obj.entry("actor".to_string())
-                        .or_insert_with(|| json!("agent"));
+                if v.get("type").and_then(|t| t.as_str()) == Some("display_power") {
+                    let off = v.get("off").and_then(|b| b.as_bool()).unwrap_or(false);
+                    hub.screen_power_off.store(off, Ordering::SeqCst);
+                    hub.broadcast_text(&json!({ "type": "display_power", "off": off }).to_string());
+                    hub.push_log(
+                        "info",
+                        if off {
+                            "Physical phone screen turned OFF (via CLI/MCP)"
+                        } else {
+                            "Physical phone screen turned ON (via CLI/MCP)"
+                        },
+                    );
+                } else {
+                    if let Some(obj) = v.as_object_mut() {
+                        obj.insert("type".into(), json!("agent_action"));
+                        obj.entry("actor".to_string())
+                            .or_insert_with(|| json!("agent"));
+                    }
+                    hub.broadcast_text(&v.to_string());
                 }
-                hub.broadcast_text(&v.to_string());
             }
             write_http_response(stream, 200, "application/json", br#"{"ok":true}"#)
                 .map_err(|e| (500, e))
         }
 
         ("GET", "/api/xray") | ("POST", "/api/xray") => {
+            if !body_str.trim().is_empty()
+                && let Ok(v) = serde_json::from_str::<Value>(body_str)
+                && !check_session_epoch_or_409(stream, hub, &v)?
+            {
+                return Ok(());
+            }
             let t0 = Instant::now();
-            let mut client = DaemonClient::connect_or_spawn(Some(&hub.serial), hub.privilege)
+            let serial = hub.active_serial();
+            let mut client = DaemonClient::connect_or_spawn(Some(&serial), hub.privilege)
                 .map_err(|e| (502, e))?;
             // Use `snapshot_readonly` so Live Deck X-Ray NEVER resets agent @ref liveNodes or epoch!
             let raw = client
@@ -2091,7 +4179,7 @@ fn dispatch_http_route(
             let rtt_ms = t0.elapsed().as_secs_f64() * 1000.0;
             let snap: RawSnapshot = serde_json::from_str(&raw)
                 .map_err(|e| (502, format!("Snapshot JSON error: {}", e)))?;
-            let compiled = compile_semantic_dom(&hub.serial, &snap, &[], false);
+            let compiled = compile_semantic_dom(&serial, &snap, &[], false);
 
             if snap.screen_w > 0 && snap.screen_h > 0 {
                 hub.update_viewport_and_notify_overlay(
@@ -2140,6 +4228,9 @@ fn dispatch_http_route(
         ("POST", "/api/act") => {
             let v: Value = serde_json::from_str(body_str)
                 .map_err(|e| (400, format!("Invalid JSON body: {}", e)))?;
+            if !check_session_epoch_or_409(stream, hub, &v)? {
+                return Ok(());
+            }
             let ref_id = v.get("ref_id").and_then(|n| n.as_u64()).unwrap_or(0) as usize;
             let req_scan_id = v.get("scan_id").and_then(|n| n.as_u64());
             let label = v
@@ -2177,12 +4268,13 @@ fn dispatch_http_route(
             };
 
             let _input_guard = hub.input_lock.lock().unwrap();
+            let serial = hub.active_serial();
             let t0 = Instant::now();
             let res_str = if let (Some(sock), Some(sel)) = (&el.cdp_socket, &el.cdp_selector) {
-                cdp::click_css_selector_in_target(&hub.serial, sock, el.target_id.as_deref(), sel)
+                cdp::click_css_selector_in_target(&serial, sock, el.target_id.as_deref(), sel)
                     .map_err(|e| (502, e))?
             } else {
-                let mut client = DaemonClient::connect_or_spawn(Some(&hub.serial), hub.privilege)
+                let mut client = DaemonClient::connect_or_spawn(Some(&serial), hub.privilege)
                     .map_err(|e| (502, e))?;
                 let raw = client
                     .request(&format!("tap\t{}\t{}", el.center[0], el.center[1]))
@@ -2214,11 +4306,18 @@ fn dispatch_http_route(
         ("POST", "/api/input") | ("POST", "/api/human-input") => {
             let v: Value = serde_json::from_str(body_str)
                 .map_err(|e| (400, format!("Invalid JSON body: {}", e)))?;
+            if !check_session_epoch_or_409(stream, hub, &v)? {
+                return Ok(());
+            }
             let op = v.get("op").and_then(|s| s.as_str()).unwrap_or("");
             // Serialize all device input injections per hub so concurrent HTTP workers never
             // reorder touch down/move/up or fast keystrokes (`R2-P1-07`)
             let _input_guard = hub.input_lock.lock().unwrap();
-            let mut client = DaemonClient::connect_or_spawn(Some(&hub.serial), hub.privilege)
+            if !check_session_epoch_or_409(stream, hub, &v)? {
+                return Ok(());
+            }
+            let serial = hub.active_serial();
+            let mut client = DaemonClient::connect_or_spawn(Some(&serial), hub.privilege)
                 .map_err(|e| (502, e))?;
 
             let resp = match op {
@@ -2333,6 +4432,15 @@ fn dispatch_http_route(
                     }
                 }
                 "wake" => {
+                    if hub.screen_power_off.load(Ordering::SeqCst)
+                        && let Ok(sp_raw) = client.request("screen_power\ton")
+                        && check_agent_ok(&sp_raw).is_ok()
+                    {
+                        hub.screen_power_off.store(false, Ordering::SeqCst);
+                        hub.broadcast_text(
+                            &json!({ "type": "display_power", "off": false }).to_string(),
+                        );
+                    }
                     let r = client.request("wake").map_err(|e| (502, e))?;
                     check_agent_ok(&r).map_err(|e| (502, e))?;
                     r
@@ -2351,6 +4459,9 @@ fn dispatch_http_route(
                 .ok()
                 .and_then(|v| v.get("user_dismissed").and_then(|b| b.as_bool()))
                 .unwrap_or(false);
+            // Run serialized cleanup FIRST (screen restore + gate release + discovery removal),
+            // emit HTTP 200 AFTER cleanup finishes, THEN trigger Tao exit (`P1-2`)!
+            hub.graceful_shutdown(user_dismissed);
             let _ = write_http_response(
                 stream,
                 200,
@@ -2367,7 +4478,6 @@ fn dispatch_http_route(
                 };
                 let _ = proxy.send_event(cmd);
             }
-            hub.graceful_shutdown(user_dismissed);
             Ok(())
         }
 
@@ -2419,14 +4529,29 @@ fn serve_websocket_client(
         stream_shutdown: ws_shutdown_sock,
     });
 
-    // Enqueue initial device info + authoritative control state before registering for stream frames
-    if let Ok(mut dclient) = DaemonClient::connect_or_spawn(Some(&hub.serial), hub.privilege)
+    // Enqueue initial device info + authoritative control/connection/power/prefs state before registering for stream frames
+    let init_serial = hub.active_serial();
+    let init_conn_state = hub.current_conn_state();
+    let init_session_epoch = hub.current_session_epoch();
+    if init_conn_state == "connected"
+        && let Ok(mut dclient) = DaemonClient::connect_or_spawn(Some(&init_serial), hub.privilege)
         && let Ok(info_str) = dclient.request("info")
         && let Ok(mut v) = serde_json::from_str::<Value>(&info_str)
     {
+        if let Some(off) = v.get("screenPowerOff").and_then(|b| b.as_bool()) {
+            hub.screen_power_off.store(off, Ordering::SeqCst);
+        }
         if let Some(obj) = v.as_object_mut() {
             obj.insert("type".into(), json!("device_info"));
-            obj.insert("serial".into(), json!(hub.serial));
+            obj.insert("serial".into(), json!(init_serial));
+            obj.insert("transport".into(), json!(infer_transport(&init_serial)));
+            obj.insert("hwSerial".into(), json!(hub.active_hw_serial()));
+            obj.insert("connState".into(), json!(init_conn_state));
+            obj.insert("sessionEpoch".into(), json!(init_session_epoch));
+            obj.entry("androidVersion".to_string())
+                .or_insert_with(|| json!(hub.active_android_version()));
+            obj.entry("screenPowerOff".to_string())
+                .or_insert_with(|| json!(hub.screen_power_off.load(Ordering::SeqCst)));
         }
         if let (Some(w), Some(h)) = (
             v.get("screenW").and_then(|n| n.as_u64()),
@@ -2440,9 +4565,15 @@ fn serve_websocket_client(
         let (pw, ph, rot) = *hub.viewport.lock().unwrap();
         let fallback_info = json!({
             "type": "device_info",
-            "serial": hub.serial,
-            "model": hub.model,
-            "rom": hub.rom,
+            "serial": init_serial,
+            "model": hub.active_model(),
+            "rom": hub.active_rom(),
+            "androidVersion": hub.active_android_version(),
+            "transport": infer_transport(&init_serial),
+            "hwSerial": hub.active_hw_serial(),
+            "connState": init_conn_state,
+            "sessionEpoch": init_session_epoch,
+            "screenPowerOff": hub.screen_power_off.load(Ordering::SeqCst),
             "screenW": pw,
             "screenH": ph,
             "rotation": rot
@@ -2461,6 +4592,46 @@ fn serve_websocket_client(
         })
         .to_string();
         client.push_control(encode_ws_frame(0x81, ctrl_msg.as_bytes()));
+    }
+    {
+        let conn_msg = json!({
+            "type": "connection_state",
+            "state": init_conn_state,
+            "serial": init_serial,
+            "sessionEpoch": init_session_epoch,
+            "message": if init_conn_state == "waiting_for_device" {
+                "Device disconnected — waiting to reconnect..."
+            } else if init_conn_state == "reconnecting" {
+                "Reconnecting stream..."
+            } else {
+                ""
+            }
+        })
+        .to_string();
+        client.push_control(encode_ws_frame(0x81, conn_msg.as_bytes()));
+    }
+    {
+        let power_msg = json!({
+            "type": "display_power",
+            "off": hub.screen_power_off.load(Ordering::SeqCst)
+        })
+        .to_string();
+        client.push_control(encode_ws_frame(0x81, power_msg.as_bytes()));
+    }
+    {
+        let p = hub.prefs.lock().unwrap().clone();
+        let prefs_msg = json!({
+            "type": "prefs_update",
+            "pinned": p.pinned,
+            "mouseShortcuts": p.mouse_shortcuts,
+            "qualityPreset": p.quality_preset,
+            "maxEdge": p.max_edge,
+            "bitrate": p.bitrate,
+            "fps": p.fps,
+            "wifiPort": p.wifi_port
+        })
+        .to_string();
+        client.push_control(encode_ws_frame(0x81, prefs_msg.as_bytes()));
     }
 
     // Atomically register subscriber + hydrate full GOP or launch shared video pump under ONE lock
@@ -2551,9 +4722,17 @@ fn serve_websocket_client(
 fn spawn_shared_video_pump(hub: &Arc<LiveHub>, my_epoch: u64) {
     let pump_hub = Arc::clone(hub);
     thread::spawn(move || {
-        let err_reason = run_shared_video_pump_inner(&pump_hub, my_epoch);
+        let (pump_serial, pump_session_epoch, err_reason) =
+            run_shared_video_pump_inner(&pump_hub, my_epoch);
 
-        let (restart_epoch, clients_to_close, err_frame) = {
+        enum PumpExitAction {
+            None,
+            Restart(u64),
+            BroadcastStreamError(String, String),
+            EnterWaitingForDevice(String),
+        }
+
+        let action = {
             let mut st = pump_hub.stream.lock().unwrap();
             if st.pump_epoch != my_epoch {
                 return;
@@ -2563,56 +4742,70 @@ fn spawn_shared_video_pump(hub: &Arc<LiveHub>, my_epoch: u64) {
             st.reset_gop_cache();
 
             if pump_hub.shutdown_flag.load(Ordering::SeqCst) {
-                (None, Vec::new(), None)
+                PumpExitAction::None
             } else if st.paused_for_visibility || st.visible_client_count() == 0 {
                 // Clean pause for minimized/hidden/zero viewers: keep hidden WS clients open!
-                (None, Vec::new(), None)
+                PumpExitAction::None
             } else if let Some((err_code, err_msg)) = err_reason {
-                // Unexpected upstream EOF/error while visible viewers are active: notify & close cleanly
+                // Keep WS viewers connected so hot-plug auto-recovery & device switcher work seamlessly!
+                if matches!(
+                    err_code.as_str(),
+                    "CAPTURE_FAILED" | "STREAM_ERROR" | "INVALID_HEADER"
+                ) {
+                    PumpExitAction::BroadcastStreamError(err_code, err_msg)
+                } else {
+                    PumpExitAction::EnterWaitingForDevice(err_msg)
+                }
+            } else if pump_hub.current_conn_state() == "connected"
+                && pump_hub.current_session_epoch() == pump_session_epoch
+            {
+                // Intentional stop overlapped with a viewer becoming visible: immediately restart pump!
+                st.pump_running = true;
+                st.pump_epoch = st.pump_epoch.wrapping_add(1);
+                PumpExitAction::Restart(st.pump_epoch)
+            } else {
+                PumpExitAction::None
+            }
+        };
+
+        match action {
+            PumpExitAction::None => {}
+            PumpExitAction::Restart(next_epoch) => {
+                spawn_shared_video_pump(&pump_hub, next_epoch);
+            }
+            PumpExitAction::BroadcastStreamError(err_code, err_msg) => {
+                pump_hub.push_log("error", format!("Stream error ({}): {}", err_code, err_msg));
                 let payload = json!({
                     "type": "stream_error",
                     "error": err_code,
                     "message": err_msg
                 })
                 .to_string();
-                let frame = encode_ws_frame(0x81, payload.as_bytes());
-                let clients = std::mem::take(&mut st.clients);
-                (None, clients, Some(frame))
-            } else {
-                // Intentional stop overlapped with a viewer becoming visible: immediately restart pump!
-                st.pump_running = true;
-                st.pump_epoch += 1;
-                (Some(st.pump_epoch), Vec::new(), None)
+                pump_hub.broadcast_text(&payload);
             }
-        };
-
-        if let Some(next_epoch) = restart_epoch {
-            spawn_shared_video_pump(&pump_hub, next_epoch);
-            return;
-        }
-        if !clients_to_close.is_empty() {
-            if let Some(frame) = err_frame {
-                for c in &clients_to_close {
-                    c.push_control(frame.clone());
-                }
-                thread::sleep(Duration::from_millis(35));
-            }
-            for c in clients_to_close {
-                c.close();
+            PumpExitAction::EnterWaitingForDevice(err_msg) => {
+                pump_hub.enter_waiting_for_device(
+                    &pump_serial,
+                    pump_session_epoch,
+                    "unplugged",
+                    &err_msg,
+                );
             }
         }
     });
 }
 
-fn connect_upstream_video_socket(hub: &LiveHub) -> Result<TcpStream, String> {
+fn connect_upstream_video_socket(hub: &LiveHub, serial: &str) -> Result<TcpStream, String> {
     let cached_port = *hub.video_fwd_port.lock().unwrap();
-    if let Ok(sock) = TcpStream::connect_timeout(
-        &SocketAddr::from(([127, 0, 0, 1], cached_port)),
-        Duration::from_millis(2000),
-    ) {
+    if cached_port > 0
+        && let Ok(sock) = TcpStream::connect_timeout(
+            &SocketAddr::from(([127, 0, 0, 1], cached_port)),
+            Duration::from_millis(2000),
+        )
+    {
         return Ok(sock);
     }
-    let fresh_port = ensure_video_forward_port(&hub.serial)?;
+    let fresh_port = ensure_video_forward_port(serial)?;
     *hub.video_fwd_port.lock().unwrap() = fresh_port;
     TcpStream::connect_timeout(
         &SocketAddr::from(([127, 0, 0, 1], fresh_port)),
@@ -2621,10 +4814,21 @@ fn connect_upstream_video_socket(hub: &LiveHub) -> Result<TcpStream, String> {
     .map_err(|e| format!("Video stream connect failed on :{}: {}", fresh_port, e))
 }
 
-fn run_shared_video_pump_inner(hub: &LiveHub, my_epoch: u64) -> Option<(String, String)> {
-    let mut video_sock = match connect_upstream_video_socket(hub) {
+fn run_shared_video_pump_inner(
+    hub: &LiveHub,
+    my_epoch: u64,
+) -> (String, u64, Option<(String, String)>) {
+    let pump_session_epoch = hub.current_session_epoch();
+    let pump_serial = hub.active_serial();
+    let mut video_sock = match connect_upstream_video_socket(hub, &pump_serial) {
         Ok(s) => s,
-        Err(e) => return Some(("CONNECT_FAILED".into(), e)),
+        Err(e) => {
+            return (
+                pump_serial,
+                pump_session_epoch,
+                Some(("CONNECT_FAILED".into(), e)),
+            );
+        }
     };
     video_sock.set_nodelay(true).ok();
     video_sock
@@ -2638,34 +4842,46 @@ fn run_shared_video_pump_inner(hub: &LiveHub, my_epoch: u64) -> Option<(String, 
         let mut st = hub.stream.lock().unwrap();
         if st.pump_epoch != my_epoch || st.paused_for_visibility || st.visible_client_count() == 0 {
             let _ = video_sock.shutdown(Shutdown::Both);
-            return None;
+            return (pump_serial, pump_session_epoch, None);
         }
         st.upstream_writer = Some(writer_clone);
     }
 
     // Authenticate upstream ADB video socket if daemon auth token is active (TECH-P0-02)
-    if let Some(tok) = daemon_auth_token(&hub.serial)
+    if let Some(tok) = daemon_auth_token(&pump_serial)
         && let Err(e) = video_sock
             .write_all(format!("auth {}\n", tok).as_bytes())
             .and_then(|_| video_sock.flush())
     {
-        return Some(("AUTH_WRITE_FAILED".into(), e.to_string()));
+        return (
+            pump_serial,
+            pump_session_epoch,
+            Some(("AUTH_WRITE_FAILED".into(), e.to_string())),
+        );
     }
 
     let mut vid_reader = BufReader::with_capacity(64 * 1024, video_sock);
     let mut hdr_line = String::new();
     match read_bounded_line(&mut vid_reader, &mut hdr_line, MAX_HTTP_HEADER_BYTES) {
         Ok(0) => {
-            return Some((
-                "VIDEO_EOF".into(),
-                "Device closed video socket before sending stream header".into(),
-            ));
+            return (
+                pump_serial,
+                pump_session_epoch,
+                Some((
+                    "VIDEO_EOF".into(),
+                    "Device closed video socket before sending stream header".into(),
+                )),
+            );
         }
         Err(e) => {
-            return Some((
-                "VIDEO_HEADER_ERROR".into(),
-                format!("Failed reading video header: {}", e),
-            ));
+            return (
+                pump_serial,
+                pump_session_epoch,
+                Some((
+                    "VIDEO_HEADER_ERROR".into(),
+                    format!("Failed reading video header: {}", e),
+                )),
+            );
         }
         Ok(_) => {}
     }
@@ -2674,10 +4890,14 @@ fn run_shared_video_pump_inner(hub: &LiveHub, my_epoch: u64) -> Option<(String, 
     let _ = vid_reader.get_ref().set_read_timeout(None);
 
     let Ok(mut hdr_v) = serde_json::from_str::<Value>(hdr_line.trim()) else {
-        return Some((
-            "INVALID_HEADER".into(),
-            format!("Malformed stream header: {}", hdr_line.trim()),
-        ));
+        return (
+            pump_serial,
+            pump_session_epoch,
+            Some((
+                "INVALID_HEADER".into(),
+                format!("Malformed stream header: {}", hdr_line.trim()),
+            )),
+        );
     };
 
     if let Some(err_code) = hdr_v.get("error").and_then(|v| v.as_str()) {
@@ -2686,7 +4906,11 @@ fn run_shared_video_pump_inner(hub: &LiveHub, my_epoch: u64) -> Option<(String, 
             .and_then(|v| v.as_str())
             .unwrap_or("Screen capture failed on device")
             .to_string();
-        return Some((err_code.to_string(), msg));
+        return (
+            pump_serial,
+            pump_session_epoch,
+            Some((err_code.to_string(), msg)),
+        );
     }
 
     let mut cur_gen = extract_stream_gen(&hdr_v, 1);
@@ -2695,7 +4919,7 @@ fn run_shared_video_pump_inner(hub: &LiveHub, my_epoch: u64) -> Option<(String, 
     {
         let mut st = hub.stream.lock().unwrap();
         if st.pump_epoch != my_epoch {
-            return None;
+            return (pump_serial, pump_session_epoch, None);
         }
         st.latest_stream_init = Some((cur_gen, init_str.clone()));
         st.latest_gop.clear();
@@ -2711,7 +4935,7 @@ fn run_shared_video_pump_inner(hub: &LiveHub, my_epoch: u64) -> Option<(String, 
 
     loop {
         if hub.shutdown_flag.load(Ordering::SeqCst) {
-            return None;
+            return (pump_serial, pump_session_epoch, None);
         }
         {
             let st = hub.stream.lock().unwrap();
@@ -2719,32 +4943,50 @@ fn run_shared_video_pump_inner(hub: &LiveHub, my_epoch: u64) -> Option<(String, 
                 || st.paused_for_visibility
                 || st.visible_client_count() == 0
             {
-                return None;
+                return (pump_serial, pump_session_epoch, None);
             }
         }
         if let Err(e) = vid_reader.read_exact(&mut chunk_hdr) {
             let st = hub.stream.lock().unwrap();
-            if st.paused_for_visibility || st.visible_client_count() == 0 {
-                return None;
+            if st.pump_epoch != my_epoch
+                || st.paused_for_visibility
+                || st.visible_client_count() == 0
+            {
+                return (pump_serial, pump_session_epoch, None);
             }
-            return Some(("VIDEO_EOF".into(), format!("Video stream closed: {}", e)));
+            return (
+                pump_serial,
+                pump_session_epoch,
+                Some(("VIDEO_EOF".into(), format!("Video stream closed: {}", e))),
+            );
         }
         let pkt_type = chunk_hdr[0];
         let payload_len =
             u32::from_be_bytes([chunk_hdr[1], chunk_hdr[2], chunk_hdr[3], chunk_hdr[4]]) as usize;
         if payload_len == 0 || payload_len > 8 * 1024 * 1024 {
-            return Some((
-                "INVALID_FRAME_LEN".into(),
-                format!("Invalid video packet length {}", payload_len),
-            ));
+            return (
+                pump_serial,
+                pump_session_epoch,
+                Some((
+                    "INVALID_FRAME_LEN".into(),
+                    format!("Invalid video packet length {}", payload_len),
+                )),
+            );
         }
         payload_buf.resize(payload_len, 0);
         if let Err(e) = vid_reader.read_exact(&mut payload_buf) {
             let st = hub.stream.lock().unwrap();
-            if st.paused_for_visibility || st.visible_client_count() == 0 {
-                return None;
+            if st.pump_epoch != my_epoch
+                || st.paused_for_visibility
+                || st.visible_client_count() == 0
+            {
+                return (pump_serial, pump_session_epoch, None);
             }
-            return Some(("VIDEO_EOF".into(), format!("Video frame truncated: {}", e)));
+            return (
+                pump_serial,
+                pump_session_epoch,
+                Some(("VIDEO_EOF".into(), format!("Video frame truncated: {}", e))),
+            );
         }
 
         match pkt_type {
@@ -2755,7 +4997,7 @@ fn run_shared_video_pump_inner(hub: &LiveHub, my_epoch: u64) -> Option<(String, 
                 let ws_bin = Arc::new(encode_ws_video_frame(pkt_type, cur_gen, &payload_buf));
                 let mut st = hub.stream.lock().unwrap();
                 if st.pump_epoch != my_epoch {
-                    return None;
+                    return (pump_serial, pump_session_epoch, None);
                 }
                 if is_key {
                     st.latest_gop.clear();
@@ -2773,11 +5015,31 @@ fn run_shared_video_pump_inner(hub: &LiveHub, my_epoch: u64) -> Option<(String, 
                     c.push_video(cur_gen, is_key, &ws_bin);
                 }
             }
-            // 2 = In-band stream_config JSON (orientation / display change!)
+            // 2 = In-band stream_config JSON (orientation / display / quality change!)
             2 => {
                 if let Ok(mut cfg_v) = serde_json::from_slice::<Value>(&payload_buf) {
                     cur_gen = extract_stream_gen(&cfg_v, cur_gen.wrapping_add(1).max(1));
                     apply_stream_metadata(hub, &mut cfg_v, "stream_config", cur_gen);
+                    if let (Some(m), Some(b), Some(f)) = (
+                        cfg_v
+                            .get("maxEdge")
+                            .and_then(|n| n.as_u64())
+                            .and_then(|n| u32::try_from(n).ok()),
+                        cfg_v
+                            .get("bitrate")
+                            .and_then(|n| n.as_u64())
+                            .and_then(|n| u32::try_from(n).ok()),
+                        cfg_v
+                            .get("fps")
+                            .and_then(|n| n.as_u64())
+                            .and_then(|n| u32::try_from(n).ok()),
+                    ) {
+                        let mut prefs = hub.prefs.lock().unwrap();
+                        prefs.max_edge = m;
+                        prefs.bitrate = b;
+                        prefs.fps = f;
+                        prefs.quality_preset = classify_quality_preset(m, b, f);
+                    }
                     let cfg_str = cfg_v.to_string();
                     let mut init_copy = cfg_v;
                     if let Some(obj) = init_copy.as_object_mut() {
@@ -2785,7 +5047,7 @@ fn run_shared_video_pump_inner(hub: &LiveHub, my_epoch: u64) -> Option<(String, 
                     }
                     let mut st = hub.stream.lock().unwrap();
                     if st.pump_epoch != my_epoch {
-                        return None;
+                        return (pump_serial, pump_session_epoch, None);
                     }
                     st.latest_stream_init = Some((cur_gen, init_copy.to_string()));
                     st.latest_gop.clear();
@@ -2796,7 +5058,7 @@ fn run_shared_video_pump_inner(hub: &LiveHub, my_epoch: u64) -> Option<(String, 
                     }
                 }
             }
-            // 3 = In-band stream_error JSON
+            // 3 = In-band stream_error JSON (continues live stream if `rolledBack == true` per `P1-7`!)
             3 => {
                 if let Ok(mut err_v) = serde_json::from_slice::<Value>(&payload_buf) {
                     if let Some(obj) = err_v.as_object_mut() {
@@ -2812,15 +5074,66 @@ fn run_shared_video_pump_inner(hub: &LiveHub, my_epoch: u64) -> Option<(String, 
                         .and_then(|v| v.as_str())
                         .unwrap_or("Device reported stream error")
                         .to_string();
+                    let rolled_back = err_v
+                        .get("rolledBack")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    if rolled_back {
+                        if let (Some(m), Some(b), Some(f)) = (
+                            err_v
+                                .get("maxEdge")
+                                .and_then(|n| n.as_u64())
+                                .and_then(|n| u32::try_from(n).ok()),
+                            err_v
+                                .get("bitrate")
+                                .and_then(|n| n.as_u64())
+                                .and_then(|n| u32::try_from(n).ok()),
+                            err_v
+                                .get("fps")
+                                .and_then(|n| n.as_u64())
+                                .and_then(|n| u32::try_from(n).ok()),
+                        ) {
+                            let preset = classify_quality_preset(m, b, f);
+                            let patch = json!({
+                                "qualityPreset": preset,
+                                "maxEdge": m,
+                                "bitrate": b,
+                                "fps": f
+                            });
+                            if let Ok(merged) = update_and_persist_prefs(&patch) {
+                                *hub.prefs.lock().unwrap() = merged;
+                            }
+                            hub.broadcast_text(
+                                &json!({
+                                    "type": "stream_quality",
+                                    "preset": preset,
+                                    "maxEdge": m,
+                                    "bitrate": b,
+                                    "fps": f
+                                })
+                                .to_string(),
+                            );
+                        }
+                        hub.push_log(
+                            "warn",
+                            format!("Quality rolled back ({}): {}", err_code, err_msg),
+                        );
+                        hub.broadcast_text(&err_v.to_string());
+                        continue;
+                    }
                     hub.broadcast_text(&err_v.to_string());
-                    return Some((err_code, err_msg));
+                    return (pump_serial, pump_session_epoch, Some((err_code, err_msg)));
                 }
             }
             other => {
-                return Some((
-                    "UNKNOWN_PACKET".into(),
-                    format!("Unknown video packet type {}", other),
-                ));
+                return (
+                    pump_serial,
+                    pump_session_epoch,
+                    Some((
+                        "UNKNOWN_PACKET".into(),
+                        format!("Unknown video packet type {}", other),
+                    )),
+                );
             }
         }
     }
@@ -2838,6 +5151,7 @@ fn apply_stream_metadata(hub: &LiveHub, v: &mut Value, msg_type: &str, stream_ge
     if let Some(obj) = v.as_object_mut() {
         obj.insert("type".into(), json!(msg_type));
         obj.insert("gen".into(), json!(stream_gen));
+        obj.insert("sessionEpoch".into(), json!(hub.current_session_epoch()));
     }
     let phys_w = v
         .get("physW")
@@ -3375,5 +5689,247 @@ mod tests {
         assert!(injected.contains("window.__DROIDDOM_TOKEN=\"tok123\""));
         assert!(!injected.contains("ser</script>"));
         assert!(injected.contains("ser<\\/script>"));
+    }
+
+    #[test]
+    fn user_prefs_roundtrip_and_sanitization() {
+        let tmp_path = env::temp_dir().join(format!(
+            "droiddom_test_prefs_{}_{}.json",
+            std::process::id(),
+            now_epoch_ms()
+        ));
+        let prefs = UserPrefs {
+            pinned: true,
+            mouse_shortcuts: false,
+            quality_preset: "hd".into(),
+            max_edge: 1440,
+            bitrate: 8_000_000,
+            fps: 60,
+            wifi_port: 5566,
+        };
+        let patch = serde_json::to_value(&prefs).unwrap();
+        update_and_persist_prefs_at(&tmp_path, &patch).unwrap();
+        let loaded = load_user_prefs_from(&tmp_path);
+        let _ = fs::remove_file(&tmp_path);
+        assert_eq!(loaded, prefs);
+
+        let dirty = UserPrefs {
+            pinned: false,
+            mouse_shortcuts: true,
+            quality_preset: "bogus".into(),
+            max_edge: 99999,
+            bitrate: 100,
+            fps: 240,
+            wifi_port: 0,
+        }
+        .sanitized();
+        assert_eq!(dirty.max_edge, MAX_STREAM_MAX_EDGE);
+        assert_eq!(dirty.bitrate, MIN_STREAM_BITRATE);
+        assert_eq!(dirty.fps, MAX_STREAM_FPS);
+        assert_eq!(dirty.wifi_port, 5555);
+        assert_eq!(dirty.quality_preset, "custom");
+    }
+
+    #[test]
+    fn stream_quality_presets_and_clamping() {
+        let def = UserPrefs::default();
+        assert_eq!(
+            normalize_stream_quality(Some("eco"), None, None, None, &def),
+            ("eco".to_string(), 720, 1_500_000, 30)
+        );
+        assert_eq!(
+            normalize_stream_quality(Some("balanced"), None, None, None, &def),
+            ("balanced".to_string(), 1080, 4_000_000, 60)
+        );
+        assert_eq!(
+            normalize_stream_quality(Some("hd"), None, None, None, &def),
+            ("hd".to_string(), 1440, 8_000_000, 60)
+        );
+        assert_eq!(
+            normalize_stream_quality(None, Some(100), Some(99_000_000), Some(5), &def),
+            (
+                "custom".to_string(),
+                MIN_STREAM_MAX_EDGE,
+                MAX_STREAM_BITRATE,
+                MIN_STREAM_FPS
+            )
+        );
+    }
+
+    #[test]
+    fn log_ring_buffer_caps_at_max_entries() {
+        let mut ring = VecDeque::new();
+        for i in 0..(MAX_HUB_LOGS + 35) {
+            push_log_entry(&mut ring, json!({ "idx": i }));
+        }
+        assert_eq!(ring.len(), MAX_HUB_LOGS);
+        assert_eq!(ring.front().unwrap()["idx"], json!(35));
+        assert_eq!(ring.back().unwrap()["idx"], json!(MAX_HUB_LOGS + 34));
+    }
+
+    #[test]
+    fn device_switch_state_and_hotplug_wifi_recovery_target() {
+        let hub = LiveHub {
+            serial: RwLock::new("USB12345".into()),
+            active_hw_serial: RwLock::new("HW-999".into()),
+            active_model: RwLock::new("Pixel_9".into()),
+            active_rom: RwLock::new("AOSP".into()),
+            active_android_version: RwLock::new("15".into()),
+            conn_state: RwLock::new("connected".into()),
+            session_epoch: AtomicU64::new(1),
+            screen_power_off: AtomicBool::new(false),
+            logs: Mutex::new(VecDeque::new()),
+            prefs: Mutex::new(UserPrefs::default()),
+            device_switch_lock: Mutex::new(()),
+            cleanup_state: (Mutex::new(CleanupPhase::Running), Condvar::new()),
+            privilege: PrivilegeMode::Auto,
+            port: 27980,
+            instance_id: "inst-test".into(),
+            token: "tok-test".into(),
+            owner_parent_pid: None,
+            video_fwd_port: Mutex::new(50000),
+            control: Mutex::new(ControlState::default_agent()),
+            viewport: Mutex::new((1080, 2400, 0)),
+            input_lock: Mutex::new(()),
+            xray_state: Mutex::new(None),
+            next_xray_scan_id: AtomicU64::new(0),
+            stream: Mutex::new(StreamCoordinator::new()),
+            next_client_id: AtomicU64::new(1),
+            active_conns: AtomicUsize::new(0),
+            shutdown_flag: AtomicBool::new(false),
+            overlay_proxy: Arc::new(Mutex::new(None)),
+        };
+
+        assert!(hub.set_conn_state("waiting_for_device"));
+        assert!(!hub.set_conn_state("waiting_for_device"));
+        assert_eq!(hub.current_conn_state(), "waiting_for_device");
+
+        let devices = vec![
+            AdbDeviceInfo {
+                serial: "USB12345".into(),
+                state: "offline".into(),
+                transport: "usb".into(),
+                model: "Pixel_9".into(),
+                product: "tokay".into(),
+                android_version: "15".into(),
+                hw_serial: "HW-999".into(),
+            },
+            AdbDeviceInfo {
+                serial: "192.168.1.50:5555".into(),
+                state: "device".into(),
+                transport: "wifi".into(),
+                model: "Pixel_9".into(),
+                product: "tokay".into(),
+                android_version: "15".into(),
+                hw_serial: "HW-999".into(),
+            },
+        ];
+
+        // When USB unplugs/goes offline, recovery seamlessly selects Wi-Fi counterpart by hw_serial
+        let recovered = find_recovery_target(&devices, "USB12345", "HW-999").unwrap();
+        assert_eq!(recovered.serial, "192.168.1.50:5555");
+        assert_eq!(recovered.transport, "wifi");
+
+        let prev = hub.apply_device_identity(
+            &recovered.serial,
+            &recovered.hw_serial,
+            &recovered.model,
+            "AOSP",
+            &recovered.android_version,
+        );
+        assert_eq!(prev, "USB12345");
+        assert_eq!(hub.active_serial(), "192.168.1.50:5555");
+        assert_eq!(hub.active_hw_serial(), "HW-999");
+
+        assert_eq!(
+            extract_wifi_target_from_message(
+                "Wi-Fi ADB ready & online at 192.168.1.50:5555 -> connected to 192.168.1.50:5555"
+            )
+            .as_deref(),
+            Some("192.168.1.50:5555")
+        );
+
+        assert!(is_wireless_serial("192.168.1.50:5555"));
+        assert!(is_wireless_serial("adb-XYZ._adb-tls-connect._tcp"));
+        assert!(!is_wireless_serial("7582f0ad"));
+    }
+
+    #[test]
+    fn prefs_merge_preserves_sibling_window_updates_and_unknown_fields() {
+        let tmp_path = env::temp_dir().join(format!(
+            "droiddom_test_prefs_merge_{}_{}.json",
+            std::process::id(),
+            now_epoch_ms()
+        ));
+        let initial = json!({
+            "pinned": true,
+            "mouseShortcuts": true,
+            "customExtraFlag": "keep-me"
+        });
+        atomic_write_file(&tmp_path, initial.to_string().as_bytes()).unwrap();
+
+        // Window 2 updates only mouseShortcuts; pinned=true & customExtraFlag MUST survive!
+        let merged =
+            update_and_persist_prefs_at(&tmp_path, &json!({ "mouseShortcuts": false })).unwrap();
+        assert!(merged.pinned);
+        assert!(!merged.mouse_shortcuts);
+
+        let raw: Value = serde_json::from_str(&fs::read_to_string(&tmp_path).unwrap()).unwrap();
+        let _ = fs::remove_file(&tmp_path);
+        assert_eq!(raw["pinned"], json!(true));
+        assert_eq!(raw["mouseShortcuts"], json!(false));
+        assert_eq!(raw["customExtraFlag"], json!("keep-me"));
+    }
+
+    #[test]
+    fn control_gate_migrates_across_usb_wifi_same_hw_and_resets_across_phones() {
+        let ts = now_epoch_ms();
+        let usb_ser = format!("TEST_USB_{}", ts);
+        let wifi_ser = format!("10.0.0.9:{}", (ts % 40000) + 10000);
+        let other_ser = format!("TEST_OTHER_{}", ts);
+
+        let handoff = ControlState {
+            mode: "handoff".into(),
+            reason: "Solve CAPTCHA".into(),
+            since_epoch_ms: ts,
+            owner_pid: 0,
+        };
+        persist_control_gate_state(&usb_ser, &handoff);
+        assert!(control_gate_file(&usb_ser).exists());
+
+        // Same physical hw_serial (USB -> Wi-Fi): handoff migrates atomically to Wi-Fi serial
+        let migrated = migrate_or_reset_control_gate(
+            &usb_ser,
+            "HW-SAME-1",
+            &wifi_ser,
+            "HW-SAME-1",
+            &handoff,
+            std::process::id(),
+        );
+        assert_eq!(migrated.mode, "handoff");
+        assert!(!control_gate_file(&usb_ser).exists());
+        assert!(control_gate_file(&wifi_ser).exists());
+
+        // Different physical hw_serial: user mode on old device is cleared to agent
+        let user_ctrl = ControlState {
+            mode: "user".into(),
+            reason: "Manual tap".into(),
+            since_epoch_ms: ts,
+            owner_pid: std::process::id(),
+        };
+        persist_control_gate_state(&wifi_ser, &user_ctrl);
+        let switched = migrate_or_reset_control_gate(
+            &wifi_ser,
+            "HW-SAME-1",
+            &other_ser,
+            "HW-DIFF-2",
+            &user_ctrl,
+            std::process::id(),
+        );
+        assert_eq!(switched.mode, "agent");
+        assert!(!control_gate_file(&wifi_ser).exists());
+        let _ = fs::remove_file(control_gate_file(&usb_ser));
+        let _ = fs::remove_file(control_gate_file(&wifi_ser));
+        let _ = fs::remove_file(control_gate_file(&other_ser));
     }
 }

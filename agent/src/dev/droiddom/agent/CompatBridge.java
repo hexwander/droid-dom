@@ -37,9 +37,11 @@ import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * Self-adapting reflection & hidden-API compatibility bridge for Android 10..17+ (API 29..37+).
@@ -91,6 +93,35 @@ public final class CompatBridge {
     private static Field fDiState;
     private static Field fDiLayerStack;
     private static Field fDiLogicalDensityDpi;
+    private static Field fDiAddress;
+    private static Field fDiUniqueId;
+
+    // Screen power control (Android 10..17+: DisplayControl + SurfaceControl reflection)
+    public static final int POWER_MODE_OFF = 0;
+    public static final int POWER_MODE_NORMAL = 2;
+    private static final long DEFAULT_POWER_OFF_LEASE_MS = 120_000L;
+    private static final long MIN_POWER_OFF_LEASE_MS = 15_000L;
+    private static final Object DISPLAY_POWER_INIT_LOCK = new Object();
+    private static volatile boolean sDisplayPowerInitDone = false;
+    private static Class<?> sDisplayControlClass;
+    private static Method mDcGetPhysicalDisplayIds;
+    private static Method mDcGetPhysicalDisplayToken;
+    private static Method mDcSetDisplayPowerMode;
+    private static Method mScGetPhysicalDisplayIds;
+    private static Method mScGetPhysicalDisplayToken;
+    private static Method mScGetInternalDisplayToken;
+    private static Method mScGetBuiltInDisplay;
+    private static Method mScSetDisplayPowerMode;
+
+    // WindowManager rotation freeze/thaw reflection cache (Android 10..17+)
+    private static Method mWmFreezeDisplayRotation3;
+    private static Method mWmFreezeDisplayRotation2;
+    private static Method mWmFreezeRotation2;
+    private static Method mWmFreezeRotation1;
+    private static Method mWmThawDisplayRotation2;
+    private static Method mWmThawDisplayRotation1;
+    private static Method mWmThawRotation1;
+    private static Method mWmThawRotation0;
 
     private static volatile boolean sClipboardAppopsGranted = false;
     private static volatile String sCachedSerialNo = null;
@@ -151,6 +182,12 @@ public final class CompatBridge {
             try {
                 fDiLogicalDensityDpi = diCls.getField("logicalDensityDpi");
             } catch (Throwable ignored) {}
+            try {
+                fDiAddress = diCls.getField("address");
+            } catch (Throwable ignored) {}
+            try {
+                fDiUniqueId = diCls.getField("uniqueId");
+            } catch (Throwable ignored) {}
         } catch (Throwable ignored) {}
 
         // DisplayManagerGlobal fallback cache
@@ -195,9 +232,36 @@ public final class CompatBridge {
             if (wmBinder != null) {
                 Class<?> iwmStub = Class.forName("android.view.IWindowManager$Stub");
                 sWindowManager = iwmStub.getMethod("asInterface", IBinder.class).invoke(null, wmBinder);
-                mIsKeyguardLocked = sWindowManager.getClass().getMethod("isKeyguardLocked");
+                Class<?> wmCls = sWindowManager.getClass();
                 try {
-                    mIsKeyguardSecure = sWindowManager.getClass().getMethod("isKeyguardSecure", int.class);
+                    mIsKeyguardLocked = wmCls.getMethod("isKeyguardLocked");
+                } catch (Throwable ignored) {}
+                try {
+                    mIsKeyguardSecure = wmCls.getMethod("isKeyguardSecure", int.class);
+                } catch (Throwable ignored) {}
+                try {
+                    mWmFreezeDisplayRotation3 = wmCls.getMethod("freezeDisplayRotation", int.class, int.class, String.class);
+                } catch (Throwable ignored) {}
+                try {
+                    mWmFreezeDisplayRotation2 = wmCls.getMethod("freezeDisplayRotation", int.class, int.class);
+                } catch (Throwable ignored) {}
+                try {
+                    mWmFreezeRotation2 = wmCls.getMethod("freezeRotation", int.class, String.class);
+                } catch (Throwable ignored) {}
+                try {
+                    mWmFreezeRotation1 = wmCls.getMethod("freezeRotation", int.class);
+                } catch (Throwable ignored) {}
+                try {
+                    mWmThawDisplayRotation2 = wmCls.getMethod("thawDisplayRotation", int.class, String.class);
+                } catch (Throwable ignored) {}
+                try {
+                    mWmThawDisplayRotation1 = wmCls.getMethod("thawDisplayRotation", int.class);
+                } catch (Throwable ignored) {}
+                try {
+                    mWmThawRotation1 = wmCls.getMethod("thawRotation", String.class);
+                } catch (Throwable ignored) {}
+                try {
+                    mWmThawRotation0 = wmCls.getMethod("thawRotation");
                 } catch (Throwable ignored) {}
             }
 
@@ -235,6 +299,14 @@ public final class CompatBridge {
     private final boolean nonToolMode;
 
     private volatile int lastActiveDisplayId = 0;
+
+    // Display power state tracking (per-display set + renewable safety lease)
+    private final Object displayPowerLock = new Object();
+    private final Set<Integer> poweredOffDisplays = new LinkedHashSet<>();
+    private final long powerOffLeaseMs = parsePowerOffLeaseMs();
+    private volatile long powerOffLeaseDeadlineMs = 0L;
+    private volatile String lastDisplayPowerError = null;
+    private volatile String lastRotateError = null;
 
     // Stateful live touch tracking for `touch down/move/up/cancel`
     private final Object touchStateLock = new Object();
@@ -337,6 +409,7 @@ public final class CompatBridge {
     }
 
     public void close() {
+        restoreDisplayPowerIfOff();
         try {
             Method disconnect = UiAutomation.class.getMethod("disconnect");
             disconnect.invoke(this.uiAutomation);
@@ -1034,6 +1107,545 @@ public final class CompatBridge {
         return true;
     }
 
+    public boolean isInteractive() {
+        return isScreenInteractive();
+    }
+
+    public boolean isScreenPowerOff() {
+        synchronized (displayPowerLock) {
+            return !this.poweredOffDisplays.isEmpty();
+        }
+    }
+
+    private static long parsePowerOffLeaseMs() {
+        String raw = System.getenv("DROIDDOM_SCREEN_POWER_LEASE_SEC");
+        if (raw == null || raw.trim().isEmpty()) {
+            return DEFAULT_POWER_OFF_LEASE_MS;
+        }
+        try {
+            long sec = Long.parseLong(raw.trim());
+            if (sec <= 0L) return 0L;
+            return Math.max(MIN_POWER_OFF_LEASE_MS, sec * 1000L);
+        } catch (NumberFormatException ignored) {
+            return DEFAULT_POWER_OFF_LEASE_MS;
+        }
+    }
+
+    public void renewDisplayPowerLease() {
+        synchronized (displayPowerLock) {
+            if (!this.poweredOffDisplays.isEmpty()) {
+                renewDisplayPowerLeaseLocked();
+            }
+        }
+    }
+
+    private void renewDisplayPowerLeaseLocked() {
+        if (this.powerOffLeaseMs > 0L) {
+            this.powerOffLeaseDeadlineMs = SystemClock.elapsedRealtime() + this.powerOffLeaseMs;
+        } else {
+            this.powerOffLeaseDeadlineMs = 0L;
+        }
+    }
+
+    public boolean isDisplayPowerLeaseExpired() {
+        synchronized (displayPowerLock) {
+            if (this.poweredOffDisplays.isEmpty()) return false;
+            long deadline = this.powerOffLeaseDeadlineMs;
+            return deadline > 0L && SystemClock.elapsedRealtime() >= deadline;
+        }
+    }
+
+    public String getLastDisplayPowerError() {
+        return this.lastDisplayPowerError;
+    }
+
+    public String getLastRotateError() {
+        return this.lastRotateError;
+    }
+
+    private static Method findMethodAccessible(Class<?> cls, String name, Class<?>... params) {
+        if (cls == null) return null;
+        try {
+            Method m = cls.getMethod(name, params);
+            m.setAccessible(true);
+            return m;
+        } catch (Throwable ignored) {}
+        try {
+            Method m = cls.getDeclaredMethod(name, params);
+            m.setAccessible(true);
+            return m;
+        } catch (Throwable ignored) {}
+        return null;
+    }
+
+    private static String describeThrowableShort(Throwable t) {
+        Throwable root = t;
+        while (root instanceof java.lang.reflect.InvocationTargetException && root.getCause() != null) {
+            root = root.getCause();
+        }
+        String msg = root.getMessage();
+        return root.getClass().getSimpleName() + (msg != null && !msg.isEmpty() ? ": " + msg : "");
+    }
+
+    private static void loadAndroidServersLibrary(Class<?> displayControlCls) {
+        Runtime rt = Runtime.getRuntime();
+        // Path 1 (scrcpy Android 14..17): Runtime.loadLibrary0(Class<?>, String)
+        try {
+            Method m = Runtime.class.getDeclaredMethod("loadLibrary0", Class.class, String.class);
+            m.setAccessible(true);
+            m.invoke(rt, displayControlCls, "android_servers");
+            return;
+        } catch (Throwable ignored) {}
+        // Path 2: Runtime.loadLibrary0(ClassLoader, String)
+        try {
+            Method m = Runtime.class.getDeclaredMethod("loadLibrary0", ClassLoader.class, String.class);
+            m.setAccessible(true);
+            m.invoke(rt, displayControlCls.getClassLoader(), "android_servers");
+            return;
+        } catch (Throwable ignored) {}
+        // Path 3: Runtime.loadLibrary0(ClassLoader, Class<?>, String)
+        try {
+            Method m = Runtime.class.getDeclaredMethod(
+                    "loadLibrary0", ClassLoader.class, Class.class, String.class);
+            m.setAccessible(true);
+            m.invoke(rt, displayControlCls.getClassLoader(), displayControlCls, "android_servers");
+            return;
+        } catch (Throwable ignored) {}
+        // Path 4: direct System.loadLibrary fallback
+        try {
+            System.loadLibrary("android_servers");
+        } catch (Throwable ignored) {}
+    }
+
+    private static Class<?> loadDisplayControlClass() {
+        // 1. Already visible in system/boot classloader
+        try {
+            Class<?> dcCls = Class.forName("com.android.server.display.DisplayControl");
+            loadAndroidServersLibrary(dcCls);
+            return dcCls;
+        } catch (Throwable ignored) {}
+
+        // 2. Android 14..17 (API 34+): ClassLoaderFactory.createClassLoader for /system/framework/services.jar
+        //    with isBundledApp=true so libandroid_servers.so linker namespace resolves cleanly.
+        try {
+            Class<?> clfCls = Class.forName("com.android.internal.os.ClassLoaderFactory");
+            Method createCl = clfCls.getDeclaredMethod(
+                    "createClassLoader",
+                    String.class, String.class, String.class,
+                    ClassLoader.class, int.class, boolean.class, String.class
+            );
+            createCl.setAccessible(true);
+            ClassLoader cl = (ClassLoader) createCl.invoke(
+                    null,
+                    "/system/framework/services.jar",
+                    null,
+                    null,
+                    ClassLoader.getSystemClassLoader(),
+                    0,
+                    true,
+                    null
+            );
+            if (cl != null) {
+                Class<?> dcCls = cl.loadClass("com.android.server.display.DisplayControl");
+                loadAndroidServersLibrary(dcCls);
+                return dcCls;
+            }
+        } catch (Throwable ignored) {}
+
+        // 3. Fallback: dalvik.system.PathClassLoader("/system/framework/services.jar", systemClassLoader)
+        try {
+            Class<?> pclCls = Class.forName("dalvik.system.PathClassLoader");
+            Constructor<?> ctor = pclCls.getConstructor(String.class, ClassLoader.class);
+            ClassLoader cl = (ClassLoader) ctor.newInstance(
+                    "/system/framework/services.jar",
+                    ClassLoader.getSystemClassLoader()
+            );
+            Class<?> dcCls = cl.loadClass("com.android.server.display.DisplayControl");
+            loadAndroidServersLibrary(dcCls);
+            return dcCls;
+        } catch (Throwable ignored) {}
+
+        return null;
+    }
+
+    private static void ensureDisplayPowerReflection() {
+        if (sDisplayPowerInitDone) return;
+        synchronized (DISPLAY_POWER_INIT_LOCK) {
+            if (sDisplayPowerInitDone) return;
+            try {
+                Class<?> scCls = Class.forName("android.view.SurfaceControl");
+                mScSetDisplayPowerMode = findMethodAccessible(scCls, "setDisplayPowerMode", IBinder.class, int.class);
+                mScGetPhysicalDisplayIds = findMethodAccessible(scCls, "getPhysicalDisplayIds");
+                mScGetPhysicalDisplayToken = findMethodAccessible(scCls, "getPhysicalDisplayToken", long.class);
+                mScGetInternalDisplayToken = findMethodAccessible(scCls, "getInternalDisplayToken");
+                mScGetBuiltInDisplay = findMethodAccessible(scCls, "getBuiltInDisplay", int.class);
+            } catch (Throwable ignored) {}
+
+            // On Android 14+ (API 34+), or if SurfaceControl lacks physical token methods, load DisplayControl
+            if (Build.VERSION.SDK_INT >= 34
+                    || (mScGetPhysicalDisplayIds == null && mScGetInternalDisplayToken == null)) {
+                Class<?> dcCls = loadDisplayControlClass();
+                if (dcCls != null) {
+                    sDisplayControlClass = dcCls;
+                    mDcGetPhysicalDisplayIds = findMethodAccessible(dcCls, "getPhysicalDisplayIds");
+                    mDcGetPhysicalDisplayToken = findMethodAccessible(dcCls, "getPhysicalDisplayToken", long.class);
+                    mDcSetDisplayPowerMode = findMethodAccessible(dcCls, "setDisplayPowerMode", IBinder.class, int.class);
+                }
+            }
+            sDisplayPowerInitDone = true;
+        }
+    }
+
+    private static Object getRawDisplayInfo(int displayId) {
+        if (sDisplayManagerService != null && mIDmGetDisplayInfo != null) {
+            try {
+                Object di = mIDmGetDisplayInfo.invoke(sDisplayManagerService, displayId);
+                if (di != null) return di;
+            } catch (Throwable ignored) {}
+        }
+        if (sDisplayManagerGlobal != null && mDmgGetDisplayInfo != null) {
+            try {
+                Object di = mDmgGetDisplayInfo.invoke(sDisplayManagerGlobal, displayId);
+                if (di != null) return di;
+            } catch (Throwable ignored) {}
+        }
+        return null;
+    }
+
+    private static Long extractPhysicalDisplayIdFromInfo(int displayId) {
+        Object di = getRawDisplayInfo(displayId);
+        if (di == null) return null;
+        if (fDiAddress != null) {
+            try {
+                Object addr = fDiAddress.get(di);
+                if (addr != null) {
+                    Method getPhysId = findMethodAccessible(addr.getClass(), "getPhysicalDisplayId");
+                    if (getPhysId != null) {
+                        Object val = getPhysId.invoke(addr);
+                        if (val instanceof Long) return (Long) val;
+                    }
+                }
+            } catch (Throwable ignored) {}
+        }
+        if (fDiUniqueId != null) {
+            try {
+                Object uidObj = fDiUniqueId.get(di);
+                if (uidObj instanceof String) {
+                    String uid = (String) uidObj;
+                    if (uid.startsWith("local:")) {
+                        return Long.parseLong(uid.substring(6).trim());
+                    }
+                }
+            } catch (Throwable ignored) {}
+        }
+        return null;
+    }
+
+    public static long[] getPhysicalDisplayIds() {
+        ensureDisplayPowerReflection();
+        Method first = Build.VERSION.SDK_INT >= 34 ? mDcGetPhysicalDisplayIds : mScGetPhysicalDisplayIds;
+        Method second = Build.VERSION.SDK_INT >= 34 ? mScGetPhysicalDisplayIds : mDcGetPhysicalDisplayIds;
+        if (first != null) {
+            try {
+                Object r = first.invoke(null);
+                if (r instanceof long[] && ((long[]) r).length > 0) return (long[]) r;
+            } catch (Throwable ignored) {}
+        }
+        if (second != null) {
+            try {
+                Object r = second.invoke(null);
+                if (r instanceof long[] && ((long[]) r).length > 0) return (long[]) r;
+            } catch (Throwable ignored) {}
+        }
+        return null;
+    }
+
+    private static IBinder getPhysicalDisplayTokenById(long physicalDisplayId) {
+        ensureDisplayPowerReflection();
+        Method first = Build.VERSION.SDK_INT >= 34 ? mDcGetPhysicalDisplayToken : mScGetPhysicalDisplayToken;
+        Method second = Build.VERSION.SDK_INT >= 34 ? mScGetPhysicalDisplayToken : mDcGetPhysicalDisplayToken;
+        if (first != null) {
+            try {
+                Object tok = first.invoke(null, physicalDisplayId);
+                if (tok instanceof IBinder) return (IBinder) tok;
+            } catch (Throwable ignored) {}
+        }
+        if (second != null) {
+            try {
+                Object tok = second.invoke(null, physicalDisplayId);
+                if (tok instanceof IBinder) return (IBinder) tok;
+            } catch (Throwable ignored) {}
+        }
+        return null;
+    }
+
+    public static IBinder resolvePhysicalDisplayToken(int displayId) {
+        ensureDisplayPowerReflection();
+        // 1. Exact physical ID mapped from live DisplayInfo (REQUIRED for non-default displayId > 0)
+        Long physId = extractPhysicalDisplayIdFromInfo(displayId);
+        if (physId != null) {
+            IBinder tok = getPhysicalDisplayTokenById(physId);
+            if (tok != null) return tok;
+            if (displayId > 0) {
+                return null;
+            }
+        } else if (displayId > 0) {
+            // Never guess ids[displayId] or ids[0] for an unmapped non-default display
+            return null;
+        }
+        // 2. Default display (displayId <= 0): enumerate physical display IDs
+        long[] ids = getPhysicalDisplayIds();
+        if (ids != null && ids.length > 0) {
+            IBinder tok = getPhysicalDisplayTokenById(ids[0]);
+            if (tok != null) return tok;
+        }
+        // 3. Android 10..13 fallback: SurfaceControl.getInternalDisplayToken()
+        if (mScGetInternalDisplayToken != null) {
+            try {
+                Object tok = mScGetInternalDisplayToken.invoke(null);
+                if (tok instanceof IBinder) return (IBinder) tok;
+            } catch (Throwable ignored) {}
+        }
+        // 4. Legacy fallback: SurfaceControl.getBuiltInDisplay(0)
+        if (mScGetBuiltInDisplay != null) {
+            try {
+                Object tok = mScGetBuiltInDisplay.invoke(null, 0);
+                if (tok instanceof IBinder) return (IBinder) tok;
+            } catch (Throwable ignored) {}
+        }
+        return null;
+    }
+
+    private static void invokeSetDisplayPowerModeRaw(IBinder token, int mode) throws Exception {
+        ensureDisplayPowerReflection();
+        if (mScSetDisplayPowerMode != null) {
+            mScSetDisplayPowerMode.invoke(null, token, mode);
+            return;
+        }
+        if (mDcSetDisplayPowerMode != null) {
+            mDcSetDisplayPowerMode.invoke(null, token, mode);
+            return;
+        }
+        throw new UnsupportedOperationException("setDisplayPowerMode method not found on SurfaceControl or DisplayControl");
+    }
+
+    /**
+     * Toggles physical panel power mode (POWER_MODE_OFF=0 / POWER_MODE_NORMAL=2) while keeping
+     * Android interactive and SurfaceFlinger VirtualDisplay mirroring active.
+     * Tracks powered-off panels in poweredOffDisplays and removes entries ONLY on confirmed restore.
+     */
+    public boolean setDisplayPowerMode(int displayId, boolean on) {
+        synchronized (displayPowerLock) {
+            ensureDisplayPowerReflection();
+            if (on && displayId < 0) {
+                if (!this.poweredOffDisplays.isEmpty()) {
+                    return restoreAllPoweredOffDisplays();
+                }
+                int targetDisp = resolveActiveDisplayId(-1);
+                return setSingleDisplayPowerModeLocked(targetDisp, true);
+            }
+            int targetDisp = displayId >= 0 ? displayId : resolveActiveDisplayId(-1);
+            return setSingleDisplayPowerModeLocked(targetDisp, on);
+        }
+    }
+
+    private boolean setSingleDisplayPowerModeLocked(int targetDisp, boolean on) {
+        IBinder token = resolvePhysicalDisplayToken(targetDisp);
+        if (token == null) {
+            if (targetDisp > 0) {
+                this.lastDisplayPowerError = "No exact physical display mapping found for non-default display "
+                        + targetDisp + " (sdk=" + Build.VERSION.SDK_INT + ")";
+            } else {
+                this.lastDisplayPowerError = "Cannot resolve physical display token for display "
+                        + targetDisp + " (sdk=" + Build.VERSION.SDK_INT
+                        + ", dc=" + (sDisplayControlClass != null) + ")";
+            }
+            return false;
+        }
+        int mode = on ? POWER_MODE_NORMAL : POWER_MODE_OFF;
+        try {
+            invokeSetDisplayPowerModeRaw(token, mode);
+            this.lastDisplayPowerError = null;
+            if (!on) {
+                this.poweredOffDisplays.add(targetDisp);
+                renewDisplayPowerLeaseLocked();
+            } else {
+                this.poweredOffDisplays.remove(targetDisp);
+                if (this.poweredOffDisplays.isEmpty()) {
+                    this.powerOffLeaseDeadlineMs = 0L;
+                }
+            }
+            return true;
+        } catch (Throwable t) {
+            this.lastDisplayPowerError = "setDisplayPowerMode(" + (on ? "on" : "off")
+                    + ", display=" + targetDisp + ") failed: " + describeThrowableShort(t);
+            return false;
+        }
+    }
+
+    /**
+     * Restores every display currently tracked in poweredOffDisplays.
+     * Entries are removed ONLY when setDisplayPowerMode(id, true) succeeds.
+     * Returns true iff all tracked displays were restored cleanly.
+     */
+    public boolean restoreAllPoweredOffDisplays() {
+        synchronized (displayPowerLock) {
+            if (this.poweredOffDisplays.isEmpty()) {
+                this.powerOffLeaseDeadlineMs = 0L;
+                return true;
+            }
+            List<Integer> snapshot = new ArrayList<>(this.poweredOffDisplays);
+            String firstErr = null;
+            for (int dispId : snapshot) {
+                if (!setSingleDisplayPowerModeLocked(dispId, true)) {
+                    if (firstErr == null) {
+                        firstErr = this.lastDisplayPowerError;
+                    }
+                }
+            }
+            if (firstErr != null) {
+                this.lastDisplayPowerError = firstErr;
+            }
+            if (this.poweredOffDisplays.isEmpty()) {
+                this.powerOffLeaseDeadlineMs = 0L;
+                return true;
+            }
+            return false;
+        }
+    }
+
+    /**
+     * Safety guarantee alias: restores all currently tracked powered-off displays.
+     * Safe to invoke multiple times from quit handler, close(), mirror EOF, lease watchdog, and shutdown hook.
+     */
+    public void restoreDisplayPowerIfOff() {
+        restoreAllPoweredOffDisplays();
+    }
+
+    /**
+     * Controls screen rotation across Android 10..17+:
+     * mode = "toggle" | "0" | "90" | "180" | "270" | "auto".
+     * Returns resulting rotation index (0..3) on success, or -1 on failure.
+     */
+    public int rotateScreen(String mode) {
+        if (mode == null || mode.trim().isEmpty()) {
+            this.lastRotateError = "Empty rotate mode";
+            return -1;
+        }
+        String norm = mode.trim().toLowerCase(Locale.ROOT);
+        int dispId = resolveActiveDisplayId(-1);
+        if ("auto".equals(norm)) {
+            if (!thawDisplayRotation(dispId)) {
+                this.lastRotateError = "Failed to thaw rotation on display " + dispId;
+                return -1;
+            }
+            this.lastRotateError = null;
+            int[] metrics = getDisplayMetrics(dispId);
+            return metrics[2] & 3;
+        }
+
+        int targetRot;
+        switch (norm) {
+            case "toggle": {
+                int[] metrics = getDisplayMetrics(dispId);
+                targetRot = (metrics[2] + 1) & 3;
+                break;
+            }
+            case "0":
+                targetRot = 0;
+                break;
+            case "90":
+                targetRot = 1;
+                break;
+            case "180":
+                targetRot = 2;
+                break;
+            case "270":
+                targetRot = 3;
+                break;
+            default:
+                this.lastRotateError = "Invalid rotate mode '" + mode + "' (expected toggle|0|90|180|270|auto)";
+                return -1;
+        }
+
+        if (!freezeDisplayRotation(dispId, targetRot)) {
+            this.lastRotateError = "Failed to freeze rotation=" + targetRot + " on display " + dispId;
+            return -1;
+        }
+        this.lastRotateError = null;
+        return targetRot;
+    }
+
+    private static boolean freezeDisplayRotation(int dispId, int rotation) {
+        if (sWindowManager != null) {
+            if (mWmFreezeDisplayRotation3 != null) {
+                try {
+                    mWmFreezeDisplayRotation3.invoke(sWindowManager, dispId, rotation, "droiddom");
+                    return true;
+                } catch (Throwable ignored) {}
+            }
+            if (mWmFreezeDisplayRotation2 != null) {
+                try {
+                    mWmFreezeDisplayRotation2.invoke(sWindowManager, dispId, rotation);
+                    return true;
+                } catch (Throwable ignored) {}
+            }
+            if (dispId == 0 && mWmFreezeRotation2 != null) {
+                try {
+                    mWmFreezeRotation2.invoke(sWindowManager, rotation, "droiddom");
+                    return true;
+                } catch (Throwable ignored) {}
+            }
+            if (dispId == 0 && mWmFreezeRotation1 != null) {
+                try {
+                    mWmFreezeRotation1.invoke(sWindowManager, rotation);
+                    return true;
+                } catch (Throwable ignored) {}
+            }
+        }
+        if (dispId > 0) {
+            if (runQuietCmd(new String[]{"wm", "user-rotation", "-d", String.valueOf(dispId), "lock", String.valueOf(rotation)})) {
+                return true;
+            }
+        }
+        return runQuietCmd(new String[]{"wm", "user-rotation", "lock", String.valueOf(rotation)});
+    }
+
+    private static boolean thawDisplayRotation(int dispId) {
+        if (sWindowManager != null) {
+            if (mWmThawDisplayRotation2 != null) {
+                try {
+                    mWmThawDisplayRotation2.invoke(sWindowManager, dispId, "droiddom");
+                    return true;
+                } catch (Throwable ignored) {}
+            }
+            if (mWmThawDisplayRotation1 != null) {
+                try {
+                    mWmThawDisplayRotation1.invoke(sWindowManager, dispId);
+                    return true;
+                } catch (Throwable ignored) {}
+            }
+            if (dispId == 0 && mWmThawRotation1 != null) {
+                try {
+                    mWmThawRotation1.invoke(sWindowManager, "droiddom");
+                    return true;
+                } catch (Throwable ignored) {}
+            }
+            if (dispId == 0 && mWmThawRotation0 != null) {
+                try {
+                    mWmThawRotation0.invoke(sWindowManager);
+                    return true;
+                } catch (Throwable ignored) {}
+            }
+        }
+        if (dispId > 0) {
+            if (runQuietCmd(new String[]{"wm", "user-rotation", "-d", String.valueOf(dispId), "free"})) {
+                return true;
+            }
+        }
+        return runQuietCmd(new String[]{"wm", "user-rotation", "free"});
+    }
+
     public static boolean isKeyguardLocked() {
         if (sWindowManager != null && mIsKeyguardLocked != null) {
             try {
@@ -1081,6 +1693,7 @@ public final class CompatBridge {
      * Wakes the display if off/dozing and dismisses non-PIN swipe keyguard.
      */
     public String wakeAndDismissIfPossible() {
+        restoreDisplayPowerIfOff();
         if (!isScreenInteractive()) {
             injectKeyCode(224); // KEYCODE_WAKEUP
             try {

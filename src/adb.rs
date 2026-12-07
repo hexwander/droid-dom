@@ -1,12 +1,12 @@
-use crate::adb_ops::{run_adb_raw_timeout, run_adb_timeout};
+use crate::adb_ops::{apply_no_window, run_adb_raw_timeout, run_adb_timeout};
 use serde_json::Value;
-use std::collections::HashMap;
 use std::collections::hash_map::RandomState;
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs::{self, OpenOptions};
 use std::hash::{BuildHasher, Hasher};
 use std::io::{BufRead, BufReader, Write};
-use std::net::{Shutdown, SocketAddr, TcpStream};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -27,6 +27,7 @@ const SPAWN_LOCK_MALFORMED_GRACE_SECS: u64 = 2;
 
 static AGENT_FINGERPRINT_CACHE: OnceLock<String> = OnceLock::new();
 static ROOT_FLAVOR_CACHE: OnceLock<Mutex<HashMap<String, RootFlavor>>> = OnceLock::new();
+static DEVICE_META_CACHE: OnceLock<Mutex<HashMap<String, (String, String)>>> = OnceLock::new();
 static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 static TOKEN_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -926,10 +927,148 @@ impl DaemonClient {
     }
 }
 
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct AdbDeviceInfo {
+    pub serial: String,
+    pub state: String,     // "device" | "offline" | "unauthorized" | ...
+    pub transport: String, // "usb" | "wifi"
+    pub model: String,
+    pub product: String,
+    pub android_version: String,
+    pub hw_serial: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct AdbDeviceEntry {
     serial: String,
     state: String,
+}
+
+fn infer_transport(serial: &str) -> &'static str {
+    if serial.contains(':') || serial.contains("._tcp") {
+        "wifi"
+    } else {
+        "usb"
+    }
+}
+
+fn parse_adb_devices_l_output(stdout: &str) -> Vec<AdbDeviceInfo> {
+    let mut devices = Vec::new();
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with("List of devices") || trimmed.starts_with('*')
+        {
+            continue;
+        }
+        let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+        if tokens.len() < 2 {
+            continue;
+        }
+        let serial = tokens[0];
+        if validate_serial(serial).is_err() {
+            continue;
+        }
+        let (state, meta_start) =
+            if tokens[1] == "no" && tokens.get(2).copied() == Some("permissions") {
+                ("no permissions".to_string(), 3)
+            } else {
+                (tokens[1].to_string(), 2)
+            };
+
+        let mut model = String::new();
+        let mut product = String::new();
+        let mut device_codename = String::new();
+        for &tok in &tokens[meta_start..] {
+            if let Some(val) = tok.strip_prefix("model:") {
+                model = val.to_string();
+            } else if let Some(val) = tok.strip_prefix("product:") {
+                product = val.to_string();
+            } else if let Some(val) = tok.strip_prefix("device:") {
+                device_codename = val.to_string();
+            }
+        }
+        if product.is_empty() && !device_codename.is_empty() {
+            product = device_codename;
+        }
+
+        devices.push(AdbDeviceInfo {
+            serial: serial.to_string(),
+            state,
+            transport: infer_transport(serial).to_string(),
+            model,
+            product,
+            android_version: String::new(),
+            hw_serial: String::new(),
+        });
+    }
+    devices
+}
+
+fn parse_device_meta_output(raw: &str) -> (String, String) {
+    if let Some((ver, hw)) = raw.split_once('|') {
+        (ver.trim().to_string(), hw.trim().to_string())
+    } else {
+        let mut lines = raw.lines();
+        let ver = lines.next().map(str::trim).unwrap_or("").to_string();
+        let hw = lines.next().map(str::trim).unwrap_or("").to_string();
+        (ver, hw)
+    }
+}
+
+fn fetch_device_meta(serial: &str) -> Option<(String, String)> {
+    const META_CMD: &str = r#"v="$(getprop ro.build.version.release)"; s="$(getprop ro.serialno)"; if [ -z "$s" ] || [ "$s" = "unknown" ]; then s="$(getprop ro.boot.serialno)"; fi; printf '%s|%s\n' "$v" "$s""#;
+    let out = run_adb_timeout(&["-s", serial, "shell", META_CMD], 2500).ok()?;
+    let (ver, hw) = parse_device_meta_output(&out);
+    if ver.is_empty() && hw.is_empty() {
+        None
+    } else {
+        Some((ver, hw))
+    }
+}
+
+/// Lists all attached ADB devices (`adb devices -l`) with transport/model/product metadata.
+/// When `enrich_online` is true, populates cached `android_version` (`ro.build.version.release`)
+/// and `hw_serial` (`ro.serialno`) for online devices (`state == "device"`).
+pub fn list_adb_devices_detailed(enrich_online: bool) -> Result<Vec<AdbDeviceInfo>, String> {
+    let stdout = run_adb_timeout(&["devices", "-l"], 4000)?;
+    let mut devices = parse_adb_devices_l_output(&stdout);
+
+    let online_serials: HashSet<&str> = devices
+        .iter()
+        .filter(|d| d.state == "device")
+        .map(|d| d.serial.as_str())
+        .collect();
+
+    if let Some(cache) = DEVICE_META_CACHE.get()
+        && let Ok(mut guard) = cache.lock()
+    {
+        guard.retain(|k, _| online_serials.contains(k.as_str()));
+    }
+
+    if enrich_online {
+        let cache = DEVICE_META_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        for dev in &mut devices {
+            if dev.state != "device" {
+                continue;
+            }
+            let cached = cache
+                .lock()
+                .ok()
+                .and_then(|guard| guard.get(&dev.serial).cloned());
+            if let Some((ver, hw)) = cached {
+                dev.android_version = ver;
+                dev.hw_serial = hw;
+            } else if let Some((ver, hw)) = fetch_device_meta(&dev.serial) {
+                if let Ok(mut guard) = cache.lock() {
+                    guard.insert(dev.serial.clone(), (ver.clone(), hw.clone()));
+                }
+                dev.android_version = ver;
+                dev.hw_serial = hw;
+            }
+        }
+    }
+
+    Ok(devices)
 }
 
 fn parse_adb_devices_output(stdout: &str) -> Vec<AdbDeviceEntry> {
@@ -1182,12 +1321,87 @@ fn setup_adb_forward(serial: &str) -> Result<u16, String> {
     setup_adb_forward_target(serial, DEVICE_TCP_TARGET)
 }
 
+fn is_local_port_listening(port: u16) -> bool {
+    if port == 0 {
+        return false;
+    }
+    // Non-intrusive check: if we CAN bind 127.0.0.1:<port>, no ADB forward listener is active there.
+    // Unlike TcpStream::connect, this never opens a socket to the phone's video server (tcp:27919).
+    TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], port))).is_err()
+}
+
 pub fn ensure_video_forward_port(serial: &str) -> Result<u16, String> {
     validate_serial(serial)?;
-    if let Some(existing) = find_forward_for_target(serial, DEVICE_VIDEO_TCP_TARGET) {
+    if let Some(existing) = find_forward_for_target(serial, DEVICE_VIDEO_TCP_TARGET)
+        && is_local_port_listening(existing)
+    {
         return Ok(existing);
     }
     setup_adb_forward_target(serial, DEVICE_VIDEO_TCP_TARGET)
+}
+
+/// Forces a fresh ADB TCP forward for the device's H.264 video port (`tcp:27919`), pruning stale forwards first.
+#[allow(dead_code)]
+pub fn reset_video_forward_port(serial: &str) -> Result<u16, String> {
+    setup_adb_forward_target(serial, DEVICE_VIDEO_TCP_TARGET)
+}
+
+fn clear_device_local_caches(serial: &str) {
+    if let Some(cache) = ROOT_FLAVOR_CACHE.get()
+        && let Ok(mut guard) = cache.lock()
+    {
+        guard.remove(serial);
+    }
+    if let Some(cache) = DEVICE_META_CACHE.get()
+        && let Ok(mut guard) = cache.lock()
+    {
+        guard.remove(serial);
+    }
+    if validate_serial(serial).is_ok() {
+        let _ = fs::remove_file(fastpath_cache_file(serial));
+        let _ = fs::remove_file(token_file_path(serial));
+    }
+}
+
+fn list_all_forwards_for_serial_fast(serial: &str, timeout_ms: u64) -> Vec<u16> {
+    if validate_serial(serial).is_err() {
+        return Vec::new();
+    }
+    let Ok(text) = run_adb_timeout(&["forward", "--list"], timeout_ms) else {
+        return Vec::new();
+    };
+    let mut ports = Vec::new();
+    for line in text.lines() {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.len() >= 3
+            && parts[0] == serial
+            && (parts[2] == DEVICE_TCP_TARGET || parts[2] == DEVICE_VIDEO_TCP_TARGET)
+            && let Some(port_str) = parts[1].strip_prefix("tcp:")
+            && let Ok(p) = port_str.parse::<u16>()
+        {
+            ports.push(p);
+        }
+    }
+    ports
+}
+
+/// Clears cached root flavor, device metadata, fast-path connection JSON, daemon auth token,
+/// and stale ADB TCP forwards for `serial` so a hot-plug reconnect establishes a clean session.
+pub fn invalidate_device_caches(serial: &str) {
+    let trimmed = serial.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    clear_device_local_caches(trimmed);
+    if validate_serial(trimmed).is_err() {
+        return;
+    }
+    for p in list_all_forwards_for_serial_fast(trimmed, 1200) {
+        let port_spec = format!("tcp:{}", p);
+        if run_adb_timeout(&["-s", trimmed, "forward", "--remove", &port_spec], 1000).is_err() {
+            let _ = run_adb_timeout(&["forward", "--remove", &port_spec], 1000);
+        }
+    }
 }
 
 fn push_embedded_jar(serial: &str) -> Result<(), String> {
@@ -1240,7 +1454,9 @@ fn spawn_remote_daemon(serial: &str, flavor: RootFlavor, auth_token: &str) -> Re
     };
 
     let wrapped = flavor.wrap_shell_cmd(&inner_start);
-    let mut child = Command::new("adb")
+    let mut cmd = Command::new("adb");
+    apply_no_window(&mut cmd);
+    let mut child = cmd
         .args(["-s", serial, "shell", &wrapped])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -1311,9 +1527,8 @@ pub fn stop_daemon(serial_opt: Option<&str>) -> Result<String, String> {
     let kill_cmd =
         flavor.wrap_shell_cmd("pkill -f dev.droiddom.agent.Main >/dev/null 2>&1 || true");
     let _ = run_adb_timeout(&["-s", &serial, "shell", &kill_cmd], 4000);
-    let _ = fs::remove_file(fastpath_cache_file(&serial));
+    clear_device_local_caches(&serial);
     let _ = fs::remove_file(legacy_default_fastpath_file());
-    let _ = fs::remove_file(token_file_path(&serial));
     Ok(serial)
 }
 
@@ -1551,5 +1766,159 @@ R5CR001\tunauthorized
         );
 
         let _ = fs::remove_file(&base);
+    }
+
+    #[test]
+    fn test_parse_adb_devices_l_output_variants() {
+        let raw = "\
+* daemon not running; starting now at tcp:5037\r\n\
+* daemon started successfully\r\n\
+List of devices attached\r\n\
+R5CR123456A            device usb:1-2.3 product:q2qxxx model:SM_F926B device:q2q transport_id:1\r\n\
+192.168.1.5:5555       device product:coral model:Pixel_4_XL device:coral transport_id:2\r\n\
+[fe80::1]:5555         device product:panther model:Pixel_7 device:panther transport_id:3\r\n\
+[2001:db8::dead:beef]:37245 device product:husky model:Pixel_8_Pro device:husky transport_id:4\r\n\
+adb-R5CR123-abc._adb-tls-connect._tcp device product:oriole model:Pixel_6 device:oriole transport_id:5\r\n\
+192.168.1.9:5555       offline transport_id:6\r\n\
+R5CR999999B            unauthorized usb:1-3 transport_id:7\r\n\
+emulator-5554          device model:sdk_gphone64 device:emu64xa transport_id:8\r\n\
+R5CR777777C            no permissions (user in plugdev group) usb:1-4 transport_id:9\r\n\
+\r\n";
+
+        let devices = parse_adb_devices_l_output(raw);
+        assert_eq!(devices.len(), 9);
+
+        assert_eq!(
+            devices[0],
+            AdbDeviceInfo {
+                serial: "R5CR123456A".into(),
+                state: "device".into(),
+                transport: "usb".into(),
+                model: "SM_F926B".into(),
+                product: "q2qxxx".into(),
+                android_version: String::new(),
+                hw_serial: String::new(),
+            }
+        );
+        assert_eq!(devices[1].serial, "192.168.1.5:5555");
+        assert_eq!(devices[1].state, "device");
+        assert_eq!(devices[1].transport, "wifi");
+        assert_eq!(devices[1].model, "Pixel_4_XL");
+        assert_eq!(devices[1].product, "coral");
+
+        assert_eq!(devices[2].serial, "[fe80::1]:5555");
+        assert_eq!(devices[2].transport, "wifi");
+        assert_eq!(devices[2].model, "Pixel_7");
+        assert_eq!(devices[2].product, "panther");
+
+        assert_eq!(devices[3].serial, "[2001:db8::dead:beef]:37245");
+        assert_eq!(devices[3].transport, "wifi");
+        assert_eq!(devices[3].model, "Pixel_8_Pro");
+        assert_eq!(devices[3].product, "husky");
+
+        assert_eq!(devices[4].serial, "adb-R5CR123-abc._adb-tls-connect._tcp");
+        assert_eq!(devices[4].transport, "wifi");
+        assert_eq!(devices[4].model, "Pixel_6");
+
+        assert_eq!(devices[5].serial, "192.168.1.9:5555");
+        assert_eq!(devices[5].state, "offline");
+        assert_eq!(devices[5].transport, "wifi");
+        assert!(devices[5].model.is_empty());
+        assert!(devices[5].product.is_empty());
+
+        assert_eq!(devices[6].serial, "R5CR999999B");
+        assert_eq!(devices[6].state, "unauthorized");
+        assert_eq!(devices[6].transport, "usb");
+        assert!(devices[6].model.is_empty());
+
+        assert_eq!(devices[7].serial, "emulator-5554");
+        assert_eq!(devices[7].transport, "usb");
+        assert_eq!(devices[7].model, "sdk_gphone64");
+        assert_eq!(devices[7].product, "emu64xa");
+
+        assert_eq!(devices[8].serial, "R5CR777777C");
+        assert_eq!(devices[8].state, "no permissions");
+        assert_eq!(devices[8].transport, "usb");
+    }
+
+    #[test]
+    fn test_parse_device_meta_output_variants() {
+        assert_eq!(
+            parse_device_meta_output("14|R5CR123456A\n"),
+            ("14".into(), "R5CR123456A".into())
+        );
+        assert_eq!(
+            parse_device_meta_output("15|\r\n"),
+            ("15".into(), String::new())
+        );
+        assert_eq!(
+            parse_device_meta_output("|HW999"),
+            (String::new(), "HW999".into())
+        );
+        assert_eq!(
+            parse_device_meta_output("16\nR5CR_LINE2\n"),
+            ("16".into(), "R5CR_LINE2".into())
+        );
+    }
+
+    #[test]
+    fn test_invalidate_device_caches_clears_memory_and_disk_state() {
+        let pid = std::process::id();
+        let target_serial = format!("TEST_HOTPLUG_TARGET_{}", pid);
+        let keep_serial = format!("TEST_HOTPLUG_KEEP_{}", pid);
+
+        let root_cache = ROOT_FLAVOR_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        let meta_cache = DEVICE_META_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        {
+            let mut g = root_cache.lock().unwrap();
+            g.insert(target_serial.clone(), RootFlavor::SuDashC);
+            g.insert(keep_serial.clone(), RootFlavor::DirectAdbRoot);
+        }
+        {
+            let mut g = meta_cache.lock().unwrap();
+            g.insert(target_serial.clone(), ("15".into(), "HW_TARGET".into()));
+            g.insert(keep_serial.clone(), ("14".into(), "HW_KEEP".into()));
+        }
+
+        let target_fast = fastpath_cache_file(&target_serial);
+        let target_tok = token_file_path(&target_serial);
+        let keep_fast = fastpath_cache_file(&keep_serial);
+        let keep_tok = token_file_path(&keep_serial);
+        atomic_write_file(&target_fast, b"{}").unwrap();
+        atomic_write_file(&target_tok, b"deadbeef000011112222333344445555").unwrap();
+        atomic_write_file(&keep_fast, b"{}").unwrap();
+        atomic_write_file(&keep_tok, b"cafebabe000011112222333344445555").unwrap();
+
+        invalidate_device_caches(&target_serial);
+
+        {
+            let g = root_cache.lock().unwrap();
+            assert!(!g.contains_key(&target_serial));
+            assert_eq!(g.get(&keep_serial), Some(&RootFlavor::DirectAdbRoot));
+        }
+        {
+            let g = meta_cache.lock().unwrap();
+            assert!(!g.contains_key(&target_serial));
+            assert_eq!(
+                g.get(&keep_serial),
+                Some(&("14".to_string(), "HW_KEEP".to_string()))
+            );
+        }
+        assert!(!target_fast.exists());
+        assert!(!target_tok.exists());
+        assert!(keep_fast.exists());
+        assert!(keep_tok.exists());
+
+        // Cleanup sibling test fixtures
+        clear_device_local_caches(&keep_serial);
+        assert!(!keep_fast.exists());
+        assert!(!keep_tok.exists());
+
+        // Verify non-intrusive local port listening probe
+        assert!(!is_local_port_listening(0));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let bound_port = listener.local_addr().unwrap().port();
+        assert!(is_local_port_listening(bound_port));
+        drop(listener);
     }
 }

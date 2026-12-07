@@ -1,6 +1,6 @@
 use crate::adb::{
-    DaemonClient, PrivilegeMode, atomic_write_file, check_agent_ok, resolve_serial,
-    state_cache_path_for_scope,
+    AdbDeviceInfo, DaemonClient, PrivilegeMode, atomic_write_file, check_agent_ok,
+    list_adb_devices_detailed, resolve_serial, state_cache_path_for_scope,
 };
 use crate::adb_ops;
 use crate::cdp;
@@ -363,6 +363,237 @@ pub(crate) fn validate_port_u64(raw: u64) -> Result<u16, String> {
     Ok(port)
 }
 
+pub(crate) fn validate_screen_power_mode(raw: &str) -> Result<&'static str, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "off" => Ok("off"),
+        "on" => Ok("on"),
+        other => Err(format!(
+            "Invalid screen-power mode '{}'. Expected 'off' or 'on'.",
+            other
+        )),
+    }
+}
+
+pub(crate) fn validate_rotate_mode(raw: &str) -> Result<&'static str, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "toggle" => Ok("toggle"),
+        "0" => Ok("0"),
+        "90" => Ok("90"),
+        "180" => Ok("180"),
+        "270" => Ok("270"),
+        "auto" => Ok("auto"),
+        other => Err(format!(
+            "Invalid rotate mode '{}'. Expected one of: toggle, 0, 90, 180, 270, auto.",
+            other
+        )),
+    }
+}
+
+fn android_system_daemon_command(
+    action: &str,
+    target: Option<&str>,
+) -> Result<Option<String>, String> {
+    match action {
+        "screen_off" => Ok(Some("screen_power\toff".to_string())),
+        "screen_on" => Ok(Some("screen_power\ton".to_string())),
+        "rotate" => {
+            let mode = validate_rotate_mode(target.unwrap_or("toggle"))?;
+            Ok(Some(format!("rotate\t{}", mode)))
+        }
+        _ => Ok(None),
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct EnrichedDeviceRow {
+    pub serial: String,
+    pub ok: bool,
+    pub state: String,
+    pub transport: String,
+    pub model: String,
+    pub android_version: String,
+    pub android_sdk: String,
+    pub rom: String,
+    pub privilege: String,
+    pub screen: String,
+    pub warm_rtt_ms: f64,
+    pub webview_sockets: usize,
+    pub hw_serial: String,
+    pub note: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum WifiDisconnectPlan {
+    Target(String),
+    All,
+}
+
+pub(crate) fn is_wireless_serial(serial: &str) -> bool {
+    let s = serial.trim();
+    s.contains(':') || s.contains("_adb-tls-connect._tcp") || s.contains("._tcp")
+}
+
+pub(crate) fn resolve_wifi_disconnect_plan(
+    host_port: Option<&str>,
+    serial: Option<&str>,
+    disconnect_all: bool,
+) -> Result<WifiDisconnectPlan, String> {
+    let hp = host_port.map(str::trim).filter(|s| !s.is_empty());
+    let ser = serial.map(str::trim).filter(|s| !s.is_empty());
+
+    if disconnect_all {
+        if hp.is_some() {
+            return Err(
+                "Cannot combine `--all` / `all: true` with a specific `host_port`; omit `host_port` to disconnect all wireless ADB devices."
+                    .into(),
+            );
+        }
+        return Ok(WifiDisconnectPlan::All);
+    }
+
+    if let Some(target) = hp {
+        return Ok(WifiDisconnectPlan::Target(target.to_string()));
+    }
+
+    if let Some(s) = ser {
+        if is_wireless_serial(s) {
+            return Ok(WifiDisconnectPlan::Target(s.to_string()));
+        }
+        return Err(format!(
+            "Target serial '{}' is a USB device, not a wireless ADB endpoint. Pass an explicit `<ip:port>` target (or `--all` / `all: true` to disconnect all wireless devices).",
+            s
+        ));
+    }
+
+    Err(
+        "Refusing to disconnect all wireless ADB devices implicitly. Pass an explicit `<ip:port>` (or a wireless `-s <serial>`), or pass `--all` / `all: true` to disconnect every wireless device."
+            .into(),
+    )
+}
+
+fn infer_transport(serial: &str) -> &'static str {
+    if is_wireless_serial(serial) {
+        "wifi"
+    } else {
+        "usb"
+    }
+}
+
+fn extract_android_version_from_sdk(android_sdk: &str) -> String {
+    let trimmed = android_sdk.trim();
+    if let Some(rest) = trimmed.strip_prefix("Android ") {
+        let ver = rest.split_whitespace().next().unwrap_or("");
+        if !ver.is_empty() && ver != "?" && ver != "-" {
+            return ver.to_string();
+        }
+    }
+    String::new()
+}
+
+fn merge_fleet_with_adb_details(
+    fleet_rows: Vec<fleet::FleetDeviceRow>,
+    adb_details: Vec<AdbDeviceInfo>,
+) -> Vec<EnrichedDeviceRow> {
+    let mut details_by_serial: HashMap<String, AdbDeviceInfo> = HashMap::new();
+    for info in &adb_details {
+        details_by_serial.insert(info.serial.clone(), info.clone());
+    }
+
+    let mut seen = BTreeSet::new();
+    let mut merged = Vec::with_capacity(fleet_rows.len().max(adb_details.len()));
+
+    for row in fleet_rows {
+        seen.insert(row.serial.clone());
+        let info = details_by_serial.get(&row.serial);
+        let transport = info
+            .map(|d| d.transport.clone())
+            .filter(|t| !t.is_empty())
+            .unwrap_or_else(|| infer_transport(&row.serial).to_string());
+        let state = info
+            .map(|d| d.state.clone())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "device".to_string());
+        let model = if !row.model.is_empty() && row.model != "-" {
+            row.model
+        } else {
+            info.map(|d| d.model.clone())
+                .filter(|m| !m.is_empty())
+                .unwrap_or_else(|| "-".to_string())
+        };
+        let android_version = info
+            .map(|d| d.android_version.clone())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| extract_android_version_from_sdk(&row.android_sdk));
+        let hw_serial = info.map(|d| d.hw_serial.clone()).unwrap_or_default();
+
+        merged.push(EnrichedDeviceRow {
+            serial: row.serial,
+            ok: row.ok,
+            state,
+            transport,
+            model,
+            android_version,
+            android_sdk: row.android_sdk,
+            rom: row.rom,
+            privilege: row.privilege,
+            screen: row.screen,
+            warm_rtt_ms: row.warm_rtt_ms,
+            webview_sockets: row.webview_sockets,
+            hw_serial,
+            note: row.note,
+        });
+    }
+
+    for info in adb_details {
+        if seen.contains(&info.serial) || info.state == "device" {
+            continue;
+        }
+        let transport = if info.transport.is_empty() {
+            infer_transport(&info.serial).to_string()
+        } else {
+            info.transport
+        };
+        let model = if info.model.is_empty() {
+            "-".to_string()
+        } else {
+            info.model
+        };
+        let note = format!("ADB state: {}", info.state);
+        merged.push(EnrichedDeviceRow {
+            serial: info.serial,
+            ok: false,
+            state: info.state,
+            transport,
+            model,
+            android_version: info.android_version,
+            android_sdk: "-".to_string(),
+            rom: "-".to_string(),
+            privilege: "-".to_string(),
+            screen: "-".to_string(),
+            warm_rtt_ms: 0.0,
+            webview_sockets: 0,
+            hw_serial: info.hw_serial,
+            note,
+        });
+    }
+
+    merged
+}
+
+pub(crate) fn list_enriched_fleet_devices(
+    privilege: PrivilegeMode,
+    fix_oem: bool,
+) -> Result<Vec<EnrichedDeviceRow>, String> {
+    let adb_details = list_adb_devices_detailed(true)?;
+    let has_online = adb_details.iter().any(|d| d.state == "device");
+    let fleet_rows = if has_online {
+        fleet::inspect_fleet_parallel(privilege, fix_oem)?
+    } else {
+        Vec::new()
+    };
+    Ok(merge_fleet_with_adb_details(fleet_rows, adb_details))
+}
+
 pub(crate) fn check_daemon_action_ok(resp_json: &str, surface: &str) -> Result<Value, String> {
     match check_agent_ok(resp_json) {
         Ok(val) => Ok(val),
@@ -560,7 +791,7 @@ fn process_single_rpc_request(session: &mut McpSession, req: &Value) -> Option<V
                     "instructions": MCP_SERVER_INSTRUCTIONS,
                     "serverInfo": {
                         "name": "droiddom",
-                        "version": "0.3.0"
+                        "version": env!("CARGO_PKG_VERSION")
                     }
                 }
             })
@@ -652,7 +883,8 @@ DroidDOM Android automation rules:
 1. Snapshot grammar: `@id [role:flags] \"label\" -> url #res (cx,cy)`. Header shows `screen=WxH rot=<deg> <portrait|landscape>` and `epoch`.
 2. `@ref` lifetime: every `@id` is bound to the latest snapshot epoch and expires on the next `android_snapshot` or screen change; if `STALE_REF` is returned, re-run `android_snapshot` before retrying.
 3. Coordinate space: `android_tap` and `android_swipe` ALWAYS take raw physical display pixels (matching `screen=WxH` in `android_snapshot` and `physical` in `android_screenshot`). When reading `android_screenshot` images, divide image coordinates by `scale` before calling `android_tap`/`android_swipe`.
-4. Human handoff: call `android_handoff` (pass `wait: true` to block until resumed) on CAPTCHA, 2FA, login, or payment screens; use `android_control_status` to inspect current control mode. All mutating and sensitive read tools fail with `[DROID_USER_IN_CONTROL]` while human control is active.";
+4. Human handoff: call `android_handoff` (pass `wait: true` to block until resumed) on CAPTCHA, 2FA, login, or payment screens; use `android_control_status` to inspect current control mode. All mutating and sensitive read tools fail with `[DROID_USER_IN_CONTROL]` while human control is active.
+5. Display & multi-device: `android_list_devices` reports `transport` (`usb`|`wifi`), `state`, `model`, and `android_version`; pass `serial` when multiple devices are attached. Use `android_system` with `screen_off`/`screen_on` for Screen-Off Mirroring or `rotate` (`toggle`|`0`|`90`|`180`|`270`|`auto`) to control screen orientation.";
 
 fn is_known_tool(name: &str) -> bool {
     matches!(
@@ -805,7 +1037,7 @@ fn mcp_tool_definitions() -> Value {
     json!([
         {
             "name": "android_list_devices",
-            "description": "List connected Android devices with model, SDK, ROM, privilege tier, screen size, warm ping RTT, and WebView sockets.",
+            "description": "List attached Android devices with USB/Wi-Fi transport, ADB state (`device`/`offline`/`unauthorized`), model, Android version, SDK, ROM, privilege tier, screen size, warm ping RTT, and WebView sockets.",
             "annotations": { "readOnlyHint": true },
             "inputSchema": { "type": "object", "properties": {} }
         },
@@ -1044,29 +1276,46 @@ fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "android_wifi_adb",
-            "description": "Manage Wireless ADB (`enable` USB-to-Wi-Fi, `pair`, `connect`, `disconnect`, `ip`).",
+            "description": "Manage Wireless ADB (`enable` USB-to-Wi-Fi, `pair`, `connect`, `disconnect` [targeted by `host_port`/wireless `serial`, or `all: true` for all], `ip`).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "serial": { "type": "string" },
                     "action": { "type": "string", "enum": ["enable", "pair", "connect", "disconnect", "ip"] },
-                    "host_port": { "type": "string", "description": "ip:port endpoint for pair/connect/disconnect" },
+                    "host_port": { "type": "string", "description": "ip:port endpoint for pair/connect/disconnect (for disconnect, falls back to wireless `serial` if omitted)" },
                     "code": { "type": "string", "description": "6-digit pairing code for Android 11+ pair" },
-                    "port": { "type": "integer", "default": 5555, "minimum": 1, "maximum": 65535 }
+                    "port": { "type": "integer", "default": 5555, "minimum": 1, "maximum": 65535 },
+                    "all": { "type": "boolean", "default": false, "description": "Set true with action='disconnect' to explicitly disconnect ALL wireless ADB devices" }
                 },
                 "required": ["action"]
             }
         },
         {
             "name": "android_system",
-            "description": "Control statusbar (`notifications`, `quick-settings`, `collapse`) or run `logcat`, `prop`, or bounded `shell`.",
+            "description": "Control statusbar (`notifications`, `quick-settings`, `collapse`), display power (`screen_off` for Screen-Off Mirroring, `screen_on`), screen rotation (`rotate` with `target` in `toggle|0|90|180|270|auto`), or run `logcat`, `prop`, or bounded `shell`.",
             "annotations": { "destructiveHint": true },
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "serial": { "type": "string" },
-                    "action": { "type": "string", "enum": ["notifications", "quick-settings", "collapse", "logcat", "prop", "shell"] },
-                    "target": { "type": "string", "description": "Property key (prop), package filter (logcat), or command (shell)" },
+                    "action": {
+                        "type": "string",
+                        "enum": [
+                            "notifications",
+                            "quick-settings",
+                            "collapse",
+                            "screen_off",
+                            "screen_on",
+                            "rotate",
+                            "logcat",
+                            "prop",
+                            "shell"
+                        ]
+                    },
+                    "target": {
+                        "type": "string",
+                        "description": "Rotate mode (`toggle`|`0`|`90`|`180`|`270`|`auto`, default `toggle`), property key (`prop`), package filter (`logcat`), or command (`shell`)"
+                    },
                     "lines": { "type": "integer", "default": 80, "minimum": 1, "maximum": 500 },
                     "crash_only": { "type": "boolean", "default": false }
                 },
@@ -1098,7 +1347,7 @@ fn handle_tool_call(
     args: &Value,
 ) -> Result<String, String> {
     if tool_name == "android_list_devices" {
-        let rows = fleet::inspect_fleet_parallel(session.privilege, false)?;
+        let rows = list_enriched_fleet_devices(session.privilege, false)?;
         return serde_json::to_string_pretty(&rows).map_err(|e| e.to_string());
     }
 
@@ -1359,6 +1608,41 @@ fn handle_tool_call(
             };
         }
 
+        if act == "disconnect" {
+            let disconnect_all = args.get("all").and_then(|v| v.as_bool()).unwrap_or(false);
+            let plan = resolve_wifi_disconnect_plan(hp, target_serial, disconnect_all)?;
+            return match plan {
+                WifiDisconnectPlan::Target(target) => {
+                    if crate::adb::validate_serial(&target).is_ok() {
+                        live::enforce_live_control_gate(&target)?;
+                    }
+                    if let Some(s) = target_serial
+                        && s != target
+                        && crate::adb::validate_serial(s).is_ok()
+                    {
+                        live::enforce_live_control_gate(s)?;
+                    }
+                    adb_ops::wifi_disconnect_target(&target)
+                }
+                WifiDisconnectPlan::All => {
+                    if let Ok(devs) = list_adb_devices_detailed(false) {
+                        for d in devs {
+                            if d.transport == "wifi"
+                                && crate::adb::validate_serial(&d.serial).is_ok()
+                            {
+                                live::enforce_live_control_gate(&d.serial)?;
+                            }
+                        }
+                    } else if let Some(s) = target_serial
+                        && crate::adb::validate_serial(s).is_ok()
+                    {
+                        live::enforce_live_control_gate(s)?;
+                    }
+                    adb_ops::wifi_disconnect_all()
+                }
+            };
+        }
+
         if let Some(s) = target_serial.or(hp)
             && crate::adb::validate_serial(s).is_ok()
         {
@@ -1370,7 +1654,6 @@ fn handle_tool_call(
         return match act {
             "pair" => adb_ops::wifi_pair(hp.ok_or("Missing host_port")?, code),
             "connect" => adb_ops::wifi_connect(hp.ok_or("Missing host_port")?),
-            "disconnect" => adb_ops::wifi_disconnect(hp),
             _ => Err(format!("Unknown android_wifi_adb action: {}", act)),
         };
     }
@@ -1402,6 +1685,49 @@ fn handle_tool_call(
             "notifications" | "quick-settings" | "collapse" => {
                 check_mcp_gate(&serial, session, true)?;
                 adb_ops::sys_statusbar(Some(&serial), act)
+            }
+            "screen_off" | "screen_on" | "rotate" => {
+                let daemon_cmd = android_system_daemon_command(
+                    act,
+                    tgt.or_else(|| args.get("mode").and_then(|v| v.as_str())),
+                )?
+                .ok_or_else(|| format!("Unknown android_system action: {}", act))?;
+                check_mcp_gate(&serial, session, true)?;
+                let mut client = DaemonClient::connect_or_spawn(Some(&serial), session.privilege)?;
+                let t0 = Instant::now();
+                let resp = client.request(&daemon_cmd)?;
+                check_daemon_action_ok(&resp, "mcp")?;
+                let rtt_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                if matches!(act, "screen_off" | "screen_on") {
+                    live::emit_live_telemetry(
+                        &client.serial,
+                        json!({
+                            "type": "display_power",
+                            "off": act == "screen_off"
+                        }),
+                    );
+                }
+                let (op, label) = match act {
+                    "screen_off" => ("screen_power", "MCP Screen Off".to_string()),
+                    "screen_on" => ("screen_power", "MCP Screen On".to_string()),
+                    _ => (
+                        "rotate",
+                        format!(
+                            "MCP Rotate {}",
+                            daemon_cmd.split('\t').nth(1).unwrap_or("toggle")
+                        ),
+                    ),
+                };
+                send_mcp_telemetry(
+                    &client.serial,
+                    session.ui_mode,
+                    json!({
+                        "op": op,
+                        "label": label,
+                        "latency_ms": rtt_ms
+                    }),
+                );
+                Ok(resp)
             }
             "logcat" => adb_ops::sys_logcat(Some(&serial), lines, crash, tgt),
             "prop" => adb_ops::sys_prop(Some(&serial), tgt),
@@ -2145,5 +2471,247 @@ mod tests {
             handoff["inputSchema"]["properties"]["timeout_s"]["maximum"],
             300
         );
+    }
+
+    #[test]
+    fn test_screen_power_and_rotate_validation_and_commands() {
+        assert_eq!(validate_screen_power_mode("off").unwrap(), "off");
+        assert_eq!(validate_screen_power_mode(" ON ").unwrap(), "on");
+        assert!(validate_screen_power_mode("sleep").is_err());
+        assert!(validate_screen_power_mode("").is_err());
+
+        for mode in ["toggle", "0", "90", "180", "270", "auto"] {
+            assert_eq!(validate_rotate_mode(mode).unwrap(), mode);
+        }
+        assert_eq!(validate_rotate_mode(" AUTO ").unwrap(), "auto");
+        assert!(validate_rotate_mode("45").is_err());
+        assert!(validate_rotate_mode("360").is_err());
+        assert!(validate_rotate_mode("").is_err());
+
+        assert_eq!(
+            android_system_daemon_command("screen_off", None).unwrap(),
+            Some("screen_power\toff".to_string())
+        );
+        assert_eq!(
+            android_system_daemon_command("screen_on", None).unwrap(),
+            Some("screen_power\ton".to_string())
+        );
+        assert_eq!(
+            android_system_daemon_command("rotate", None).unwrap(),
+            Some("rotate\ttoggle".to_string())
+        );
+        assert_eq!(
+            android_system_daemon_command("rotate", Some("90")).unwrap(),
+            Some("rotate\t90".to_string())
+        );
+        assert_eq!(
+            android_system_daemon_command("rotate", Some("auto")).unwrap(),
+            Some("rotate\tauto".to_string())
+        );
+        assert!(android_system_daemon_command("rotate", Some("45")).is_err());
+        assert_eq!(
+            android_system_daemon_command("prop", Some("ro.product.model")).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn test_android_system_schema_and_rotate_error_via_rpc() {
+        let tools = mcp_tool_definitions();
+        let arr = tools.as_array().unwrap();
+        assert_eq!(arr.len(), 20, "MCP tool count must remain compact at 20");
+
+        let sys_tool = arr.iter().find(|t| t["name"] == "android_system").unwrap();
+        let actions: Vec<&str> = sys_tool["inputSchema"]["properties"]["action"]["enum"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert!(actions.contains(&"screen_off"));
+        assert!(actions.contains(&"screen_on"));
+        assert!(actions.contains(&"rotate"));
+
+        let mut session = McpSession::new(None, PrivilegeMode::Auto, UiMode::Headless, 0);
+        let bad_rotate_req = json!({
+            "jsonrpc": "2.0",
+            "id": 42,
+            "method": "tools/call",
+            "params": {
+                "name": "android_system",
+                "arguments": {
+                    "serial": "FAKE_SERIAL_01",
+                    "action": "rotate",
+                    "target": "45"
+                }
+            }
+        });
+        let resp = process_rpc_payload(&mut session, &bad_rotate_req).unwrap();
+        assert_eq!(resp["result"]["isError"], true);
+        let err_text = resp["result"]["content"][0]["text"].as_str().unwrap_or("");
+        assert!(
+            err_text.contains("Invalid rotate mode"),
+            "unexpected error text: {}",
+            err_text
+        );
+    }
+
+    #[test]
+    fn test_merge_fleet_with_adb_details_preserves_transport_and_offline_devices() {
+        let fleet_rows = vec![
+            fleet::FleetDeviceRow {
+                serial: "7582f0ad".into(),
+                ok: true,
+                model: "Xiaomi 25102RKBEC".into(),
+                android_sdk: "Android 17 (API 37)".into(),
+                rom: "HyperOS".into(),
+                privilege: "adb-root (uid=0)".into(),
+                screen: "1200x2608".into(),
+                warm_rtt_ms: 0.9,
+                webview_sockets: 1,
+                note: "Ready".into(),
+            },
+            fleet::FleetDeviceRow {
+                serial: "192.168.1.50:5555".into(),
+                ok: false,
+                model: "-".into(),
+                android_sdk: "Android 16 (API 36)".into(),
+                rom: "-".into(),
+                privilege: "shell (uid=2000)".into(),
+                screen: "-".into(),
+                warm_rtt_ms: 0.0,
+                webview_sockets: 0,
+                note: "ERROR: timeout".into(),
+            },
+        ];
+
+        let adb_details = vec![
+            AdbDeviceInfo {
+                serial: "7582f0ad".into(),
+                state: "device".into(),
+                transport: "usb".into(),
+                model: "25102RKBEC".into(),
+                product: "mi_flagship".into(),
+                android_version: "17".into(),
+                hw_serial: "7582f0ad".into(),
+            },
+            AdbDeviceInfo {
+                serial: "192.168.1.50:5555".into(),
+                state: "device".into(),
+                transport: "wifi".into(),
+                model: "PLQ110".into(),
+                product: "op15".into(),
+                android_version: String::new(),
+                hw_serial: "HW_OP15".into(),
+            },
+            AdbDeviceInfo {
+                serial: "OFFLINE_01".into(),
+                state: "unauthorized".into(),
+                transport: "usb".into(),
+                model: String::new(),
+                product: String::new(),
+                android_version: String::new(),
+                hw_serial: String::new(),
+            },
+        ];
+
+        let merged = merge_fleet_with_adb_details(fleet_rows, adb_details);
+        assert_eq!(merged.len(), 3);
+
+        assert_eq!(merged[0].serial, "7582f0ad");
+        assert_eq!(merged[0].transport, "usb");
+        assert_eq!(merged[0].state, "device");
+        assert_eq!(merged[0].model, "Xiaomi 25102RKBEC");
+        assert_eq!(merged[0].android_version, "17");
+        assert_eq!(merged[0].hw_serial, "7582f0ad");
+        assert!(merged[0].ok);
+
+        assert_eq!(merged[1].serial, "192.168.1.50:5555");
+        assert_eq!(merged[1].transport, "wifi");
+        assert_eq!(merged[1].state, "device");
+        assert_eq!(merged[1].model, "PLQ110");
+        assert_eq!(merged[1].android_version, "16");
+        assert_eq!(merged[1].hw_serial, "HW_OP15");
+        assert!(!merged[1].ok);
+
+        assert_eq!(merged[2].serial, "OFFLINE_01");
+        assert_eq!(merged[2].transport, "usb");
+        assert_eq!(merged[2].state, "unauthorized");
+        assert_eq!(merged[2].model, "-");
+        assert!(!merged[2].ok);
+        assert!(merged[2].note.contains("unauthorized"));
+    }
+
+    #[test]
+    fn test_wifi_disconnect_plan_and_rpc_safety() {
+        assert!(is_wireless_serial("192.168.1.50:5555"));
+        assert!(is_wireless_serial("[::1]:5555"));
+        assert!(is_wireless_serial(
+            "adb-7582f0ad-abc123._adb-tls-connect._tcp"
+        ));
+        assert!(!is_wireless_serial("7582f0ad"));
+
+        assert_eq!(
+            resolve_wifi_disconnect_plan(Some("192.168.1.50:5555"), Some("7582f0ad"), false)
+                .unwrap(),
+            WifiDisconnectPlan::Target("192.168.1.50:5555".into())
+        );
+        assert_eq!(
+            resolve_wifi_disconnect_plan(None, Some("192.168.1.50:5555"), false).unwrap(),
+            WifiDisconnectPlan::Target("192.168.1.50:5555".into())
+        );
+        assert_eq!(
+            resolve_wifi_disconnect_plan(
+                None,
+                Some("adb-7582f0ad-abc123._adb-tls-connect._tcp"),
+                false
+            )
+            .unwrap(),
+            WifiDisconnectPlan::Target("adb-7582f0ad-abc123._adb-tls-connect._tcp".into())
+        );
+        assert_eq!(
+            resolve_wifi_disconnect_plan(None, None, true).unwrap(),
+            WifiDisconnectPlan::All
+        );
+        assert!(resolve_wifi_disconnect_plan(None, Some("7582f0ad"), false).is_err());
+        assert!(resolve_wifi_disconnect_plan(None, None, false).is_err());
+        assert!(resolve_wifi_disconnect_plan(Some("192.168.1.50:5555"), None, true).is_err());
+
+        let tools = mcp_tool_definitions();
+        let wifi_tool = tools
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "android_wifi_adb")
+            .unwrap();
+        assert_eq!(
+            wifi_tool["inputSchema"]["properties"]["all"]["type"],
+            "boolean"
+        );
+
+        let mut session = McpSession::new(None, PrivilegeMode::Auto, UiMode::Headless, 0);
+        let implicit_all = json!({
+            "jsonrpc": "2.0",
+            "id": 70,
+            "method": "tools/call",
+            "params": {
+                "name": "android_wifi_adb",
+                "arguments": { "action": "disconnect" }
+            }
+        });
+        let resp = process_rpc_payload(&mut session, &implicit_all).unwrap();
+        assert_eq!(resp["result"]["isError"], true);
+
+        let usb_serial_disc = json!({
+            "jsonrpc": "2.0",
+            "id": 71,
+            "method": "tools/call",
+            "params": {
+                "name": "android_wifi_adb",
+                "arguments": { "action": "disconnect", "serial": "7582f0ad" }
+            }
+        });
+        let resp2 = process_rpc_payload(&mut session, &usb_serial_disc).unwrap();
+        assert_eq!(resp2["result"]["isError"], true);
     }
 }

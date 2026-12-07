@@ -5,6 +5,7 @@ use crate::adb::{
 use serde_json::Value;
 use std::env;
 use std::io::Read;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
@@ -261,25 +262,164 @@ fn validate_no_option_injection(arg: &str, label: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Returns `true` when an ADB serial uses a wireless transport (`host:port`, `[ipv6]:port`, or Android 11+ mDNS `._tcp`).
+pub fn is_wireless_serial(serial: &str) -> bool {
+    let trimmed = serial.trim();
+    trimmed.contains(':') || trimmed.contains("._tcp")
+}
+
+fn validate_wifi_port(port_str: &str, raw_endpoint: &str) -> Result<u16, String> {
+    if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!(
+            "Invalid Wi-Fi ADB endpoint '{}': port must be an integer in 1..=65535",
+            raw_endpoint
+        ));
+    }
+    let port = port_str.parse::<u16>().map_err(|_| {
+        format!(
+            "Invalid Wi-Fi ADB endpoint '{}': port must be between 1 and 65535",
+            raw_endpoint
+        )
+    })?;
+    if port == 0 {
+        return Err(format!(
+            "Invalid Wi-Fi ADB endpoint '{}': port must be between 1 and 65535",
+            raw_endpoint
+        ));
+    }
+    Ok(port)
+}
+
+fn validate_wifi_host(host: &str, raw_endpoint: &str) -> Result<(), String> {
+    if host.is_empty() || host.len() > 253 {
+        return Err(format!(
+            "Invalid Wi-Fi ADB endpoint '{}': host must be 1..=253 characters",
+            raw_endpoint
+        ));
+    }
+    if host.starts_with('.') || host.ends_with('.') || host.contains("..") {
+        return Err(format!(
+            "Invalid Wi-Fi ADB endpoint '{}': malformed host '{}'",
+            raw_endpoint, host
+        ));
+    }
+    let labels: Vec<&str> = host.split('.').collect();
+    for label in &labels {
+        if label.is_empty()
+            || label.len() > 63
+            || label.starts_with('-')
+            || label.ends_with('-')
+            || !label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return Err(format!(
+                "Invalid Wi-Fi ADB endpoint '{}': invalid host '{}'",
+                raw_endpoint, host
+            ));
+        }
+    }
+    if labels.iter().all(|l| l.bytes().all(|b| b.is_ascii_digit()))
+        && host.parse::<Ipv4Addr>().is_err()
+    {
+        return Err(format!(
+            "Invalid Wi-Fi ADB endpoint '{}': invalid IPv4 address '{}'",
+            raw_endpoint, host
+        ));
+    }
+    Ok(())
+}
+
 fn validate_wifi_endpoint(host_port: &str) -> Result<String, String> {
     let trimmed = host_port.trim();
     validate_no_option_injection(trimmed, "Wi-Fi endpoint")?;
-    if !trimmed
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b':' | b'-' | b'[' | b']'))
-    {
+    if trimmed.bytes().any(|b| b.is_ascii_whitespace()) {
         return Err(format!(
-            "Invalid Wi-Fi ADB endpoint '{}': expected host:port",
+            "Invalid Wi-Fi ADB endpoint '{}': whitespace is not allowed",
             host_port
         ));
     }
-    if !trimmed.contains(':') {
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        let Some((addr, port_str)) = rest.split_once("]:") else {
+            return Err(format!(
+                "Invalid Wi-Fi ADB endpoint '{}': bracketed IPv6 must use [ipv6]:port",
+                host_port
+            ));
+        };
+        if addr.parse::<Ipv6Addr>().is_err() {
+            return Err(format!(
+                "Invalid Wi-Fi ADB endpoint '{}': invalid IPv6 address '[{}]'",
+                host_port, addr
+            ));
+        }
+        let _ = validate_wifi_port(port_str, host_port)?;
+        return Ok(trimmed.to_string());
+    }
+    if trimmed.contains('[') || trimmed.contains(']') {
+        return Err(format!(
+            "Invalid Wi-Fi ADB endpoint '{}': unexpected brackets in host:port",
+            host_port
+        ));
+    }
+    let Some((host, port_str)) = trimmed.split_once(':') else {
         return Err(format!(
             "Invalid Wi-Fi ADB endpoint '{}': missing ':port' (e.g. 192.168.1.5:5555)",
             host_port
         ));
+    };
+    if port_str.contains(':') {
+        return Err(format!(
+            "Invalid Wi-Fi ADB endpoint '{}': expected host:port (wrap IPv6 addresses in brackets like [::1]:5555)",
+            host_port
+        ));
+    }
+    validate_wifi_host(host, host_port)?;
+    let _ = validate_wifi_port(port_str, host_port)?;
+    Ok(trimmed.to_string())
+}
+
+fn validate_wifi_pairing_code(code: &str) -> Result<String, String> {
+    let trimmed = code.trim();
+    validate_no_option_injection(trimmed, "pairing code")?;
+    if trimmed.len() != 6 || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!(
+            "Invalid Wi-Fi ADB pairing code '{}': expected a 6-digit numeric code (e.g. 482910)",
+            code
+        ));
     }
     Ok(trimmed.to_string())
+}
+
+fn validate_wifi_disconnect_target(target: &str) -> Result<String, String> {
+    let trimmed = target.trim();
+    if trimmed.is_empty() {
+        return Err(
+            "Wi-Fi disconnect requires a target endpoint (e.g. 192.168.1.5:5555) or wireless serial; use explicit disconnect-all to disconnect every wireless device."
+                .into(),
+        );
+    }
+    validate_no_option_injection(trimmed, "Wi-Fi disconnect target")?;
+    if !is_wireless_serial(trimmed) {
+        return Err(format!(
+            "Refusing Wi-Fi disconnect on non-wireless serial '{}': expected host:port (e.g. 192.168.1.5:5555) or wireless mDNS serial",
+            target
+        ));
+    }
+    if trimmed.contains(':') {
+        return validate_wifi_endpoint(trimmed);
+    }
+    validate_serial(trimmed)?;
+    Ok(trimmed.to_string())
+}
+
+fn ensure_usb_serial_for_wifi_enable(serial: &str) -> Result<(), String> {
+    if is_wireless_serial(serial) {
+        return Err(format!(
+            "Device '{}' is already connected over wireless ADB; USB -> Wi-Fi enable only applies to USB-connected devices.",
+            serial
+        ));
+    }
+    Ok(())
 }
 
 fn parse_png_dimensions(bytes: &[u8]) -> Option<(i64, i64)> {
@@ -566,6 +706,20 @@ fn read_pipe_bounded<R: Read>(mut reader: R, max_bytes: usize) -> Vec<u8> {
     out
 }
 
+/// Prevents Windows from flashing a console window when spawning background CLI tools (`adb`, etc.).
+pub fn apply_no_window(cmd: &mut Command) {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = cmd;
+    }
+}
+
 pub(crate) fn run_adb_raw_timeout(args: &[&str], timeout_ms: u64) -> Result<AdbRawOutput, String> {
     run_adb_raw_timeout_with_limit(args, timeout_ms, DEFAULT_ADB_PIPE_LIMIT_BYTES)
 }
@@ -575,7 +729,9 @@ pub(crate) fn run_adb_raw_timeout_with_limit(
     timeout_ms: u64,
     max_bytes: usize,
 ) -> Result<AdbRawOutput, String> {
-    let mut child = Command::new("adb")
+    let mut cmd = Command::new("adb");
+    apply_no_window(&mut cmd);
+    let mut child = cmd
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -943,6 +1099,7 @@ pub fn wifi_enable_and_connect(serial_opt: Option<&str>, port: u16) -> Result<St
         return Err("Wi-Fi ADB port must be between 1 and 65535".into());
     }
     let serial = resolve_serial(serial_opt)?;
+    ensure_usb_serial_for_wifi_enable(&serial)?;
     let ip = get_device_wifi_ip(&serial)?;
     let port_str = port.to_string();
     let _ = run_adb_timeout(&["-s", &serial, "tcpip", &port_str], 6000)?;
@@ -959,9 +1116,8 @@ pub fn wifi_enable_and_connect(serial_opt: Option<&str>, port: u16) -> Result<St
 
 pub fn wifi_pair(host_port: &str, code: &str) -> Result<String, String> {
     let clean_hp = validate_wifi_endpoint(host_port)?;
-    let clean_code = code.trim();
-    validate_no_option_injection(clean_code, "pairing code")?;
-    let out = run_adb_timeout(&["pair", &clean_hp, clean_code], 12_000)?;
+    let clean_code = validate_wifi_pairing_code(code)?;
+    let out = run_adb_timeout(&["pair", &clean_hp, &clean_code], 12_000)?;
     check_adb_wifi_output("pair", &out)?;
     Ok(out)
 }
@@ -974,13 +1130,30 @@ pub fn wifi_connect(host_port: &str) -> Result<String, String> {
     Ok(out)
 }
 
+/// Strictly disconnects a single wireless ADB target (`host:port`, `[ipv6]:port`, or mDNS wireless serial).
+/// Refuses empty or non-wireless USB serials so accidental calls can never drop every wireless device.
+pub fn wifi_disconnect_target(target: &str) -> Result<String, String> {
+    let clean_target = validate_wifi_disconnect_target(target)?;
+    let out = run_adb_timeout(&["disconnect", &clean_target], 5000)?;
+    check_adb_wifi_output("disconnect", &out)?;
+    Ok(out)
+}
+
+/// Explicitly disconnects ALL wireless ADB targets (`adb disconnect`).
+pub fn wifi_disconnect_all() -> Result<String, String> {
+    let out = run_adb_timeout(&["disconnect"], 5000)?;
+    check_adb_wifi_output("disconnect", &out)?;
+    Ok(out)
+}
+
+/// Backward-compatible wrapper: disconnects a specific wireless endpoint when `Some(target)` is given,
+/// or explicitly disconnects all wireless devices only when `None` is passed.
+/// Empty/whitespace-only `Some("")` is rejected rather than silently dropping all wireless devices.
+#[allow(dead_code)]
 pub fn wifi_disconnect(host_port: Option<&str>) -> Result<String, String> {
     match host_port {
-        Some(hp) if !hp.trim().is_empty() => {
-            let clean_hp = validate_wifi_endpoint(hp)?;
-            run_adb_timeout(&["disconnect", &clean_hp], 5000)
-        }
-        _ => run_adb_timeout(&["disconnect"], 5000),
+        Some(hp) => wifi_disconnect_target(hp),
+        None => wifi_disconnect_all(),
     }
 }
 
@@ -1170,5 +1343,163 @@ mod tests {
 
         let already = format_handoff_notification_body("Done? Run droiddom resume");
         assert_eq!(already.matches("droiddom resume").count(), 1);
+    }
+
+    #[test]
+    fn test_apply_no_window_configures_command() {
+        let mut cmd = Command::new("adb");
+        apply_no_window(&mut cmd);
+        assert_eq!(cmd.get_program(), "adb");
+    }
+
+    #[test]
+    fn test_wifi_endpoint_strict_validation() {
+        assert_eq!(
+            validate_wifi_endpoint("192.168.1.5:5555").unwrap(),
+            "192.168.1.5:5555"
+        );
+        assert_eq!(
+            validate_wifi_endpoint(" 10.0.0.42:37245 ").unwrap(),
+            "10.0.0.42:37245"
+        );
+        assert_eq!(
+            validate_wifi_endpoint("pixel-8.local:5555").unwrap(),
+            "pixel-8.local:5555"
+        );
+        assert_eq!(
+            validate_wifi_endpoint("localhost:5555").unwrap(),
+            "localhost:5555"
+        );
+        assert_eq!(validate_wifi_endpoint("[::1]:5555").unwrap(), "[::1]:5555");
+        assert_eq!(
+            validate_wifi_endpoint("[fe80::1]:5555").unwrap(),
+            "[fe80::1]:5555"
+        );
+        assert_eq!(
+            validate_wifi_endpoint("[2001:db8::dead:beef]:65535").unwrap(),
+            "[2001:db8::dead:beef]:65535"
+        );
+
+        for invalid in [
+            "",
+            "   ",
+            "-s",
+            "-192.168.1.5:5555",
+            "192.168.1.5",
+            ":5555",
+            "192.168.1.5:",
+            "192.168.1.5:0",
+            "192.168.1.5:65536",
+            "192.168.1.5:99999",
+            "192.168.1.5:+5555",
+            "192.168.1.5:abc",
+            "192.168.1.5:5555;id",
+            "192.168.1.5 :5555",
+            "192.168.1.5: 5555",
+            "999.999.999.999:5555",
+            "192.168.1:5555",
+            "bad..host:5555",
+            ".bad.host:5555",
+            "bad-.host:5555",
+            "fe80::1:5555",
+            "[::1]",
+            "[::1]:0",
+            "[::1]:65536",
+            "[notipv6]:5555",
+            "[]:5555",
+            "foo[1]:5555",
+        ] {
+            assert!(
+                validate_wifi_endpoint(invalid).is_err(),
+                "expected endpoint '{}' to be rejected",
+                invalid
+            );
+        }
+    }
+
+    #[test]
+    fn test_wifi_pairing_code_validation() {
+        assert_eq!(validate_wifi_pairing_code("482910").unwrap(), "482910");
+        assert_eq!(validate_wifi_pairing_code(" 001234 ").unwrap(), "001234");
+
+        for invalid in [
+            "",
+            "12345",
+            "1234567",
+            "12345a",
+            "abcdef",
+            "-12345",
+            "123 456",
+            "123456;id",
+        ] {
+            assert!(
+                validate_wifi_pairing_code(invalid).is_err(),
+                "expected pairing code '{}' to be rejected",
+                invalid
+            );
+        }
+        // `wifi_pair` must fail validation immediately before spawning adb.
+        assert!(wifi_pair("192.168.1.5:37000", "12345").is_err());
+        assert!(wifi_pair("192.168.1.5:0", "123456").is_err());
+    }
+
+    #[test]
+    fn test_wifi_disconnect_target_and_already_wireless_guards() {
+        assert!(is_wireless_serial("192.168.1.5:5555"));
+        assert!(is_wireless_serial("[fe80::1]:5555"));
+        assert!(is_wireless_serial("adb-R5CR123-abc._adb-tls-connect._tcp"));
+        assert!(!is_wireless_serial("R5CR123456A"));
+        assert!(!is_wireless_serial("emulator-5554"));
+
+        assert_eq!(
+            validate_wifi_disconnect_target("192.168.1.5:5555").unwrap(),
+            "192.168.1.5:5555"
+        );
+        assert_eq!(
+            validate_wifi_disconnect_target("[fe80::1]:5555").unwrap(),
+            "[fe80::1]:5555"
+        );
+        assert_eq!(
+            validate_wifi_disconnect_target("adb-R5CR123-abc._adb-tls-connect._tcp").unwrap(),
+            "adb-R5CR123-abc._adb-tls-connect._tcp"
+        );
+
+        for invalid in [
+            "",
+            "   ",
+            "R5CR123456A",
+            "emulator-5554",
+            "-s",
+            "192.168.1.5",
+            "192.168.1.5:0",
+            "192.168.1.5:65536",
+            "bad serial._tcp",
+        ] {
+            assert!(
+                wifi_disconnect_target(invalid).is_err(),
+                "expected wifi_disconnect_target('{}') to be rejected",
+                invalid
+            );
+        }
+        // Empty Some("") must NEVER silently disconnect all wireless devices.
+        assert!(wifi_disconnect(Some("")).is_err());
+        assert!(wifi_disconnect(Some("   ")).is_err());
+        assert!(wifi_disconnect(Some("R5CR123456A")).is_err());
+
+        // Already-wireless serials must be rejected immediately by `wifi_enable_and_connect`.
+        for wireless in [
+            "192.168.1.5:5555",
+            "[fe80::1]:5555",
+            "adb-R5CR123-abc._adb-tls-connect._tcp",
+        ] {
+            let err = wifi_enable_and_connect(Some(wireless), 5555).unwrap_err();
+            assert!(
+                err.contains("already connected over wireless ADB"),
+                "unexpected err for '{}': {}",
+                wireless,
+                err
+            );
+        }
+        assert!(ensure_usb_serial_for_wifi_enable("R5CR123456A").is_ok());
     }
 }

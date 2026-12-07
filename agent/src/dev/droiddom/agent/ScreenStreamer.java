@@ -37,6 +37,7 @@ import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
@@ -56,17 +57,53 @@ public final class ScreenStreamer {
     private static final int PKT_RECONFIG = 2;
     private static final int PKT_ERROR = 3;
 
-    private static final int MAX_EDGE = 1280;
-    private static final int BIT_RATE = 2_800_000;
-    private static final int FRAME_RATE = 60;
+    public static final int DEFAULT_MAX_EDGE = 1280;
+    public static final int DEFAULT_BIT_RATE = 2_800_000;
+    public static final int DEFAULT_FRAME_RATE = 60;
+    private static final int MIN_MAX_EDGE = 480;
+    private static final int MAX_MAX_EDGE = 2160;
+    private static final int MIN_BIT_RATE = 500_000;
+    private static final int MAX_BIT_RATE = 12_000_000;
+    private static final int MIN_FRAME_RATE = 10;
+    private static final int MAX_FRAME_RATE = 60;
     private static final int I_FRAME_INTERVAL_SEC = 5;
     private static final long DEQUEUE_TIMEOUT_US = 100_000L;
     private static final long POLL_INTERVAL_MS = 250L;
     private static final long DELAYED_SYNC_MS = 120L;
 
+    /**
+     * Immutable, revision-tagged stream quality snapshot to prevent torn reads across threads.
+     */
+    public static final class StreamQuality {
+        public final int maxEdge;
+        public final int bitrate;
+        public final int fps;
+        public final long rev;
+
+        public StreamQuality(int maxEdge, int bitrate, int fps, long rev) {
+            this.maxEdge = maxEdge;
+            this.bitrate = bitrate;
+            this.fps = fps;
+            this.rev = rev;
+        }
+
+        public boolean sameParams(StreamQuality other) {
+            return other != null
+                    && this.maxEdge == other.maxEdge
+                    && this.bitrate == other.bitrate
+                    && this.fps == other.fps;
+        }
+    }
+
     private final CompatBridge bridge;
     private final int videoPort;
     private final String authToken;
+
+    private final Object qualityLock = new Object();
+    private final AtomicLong qualityRevSeq = new AtomicLong(1L);
+    private volatile StreamQuality targetQuality =
+            new StreamQuality(DEFAULT_MAX_EDGE, DEFAULT_BIT_RATE, DEFAULT_FRAME_RATE, 1L);
+    private volatile StreamQuality lastGoodQuality = this.targetQuality;
 
     private final Object sessionLock = new Object();
     private volatile ActiveSession currentSession;
@@ -79,6 +116,38 @@ public final class ScreenStreamer {
         this.videoPort = videoPort;
         String tok = System.getenv("DROIDDOM_TOKEN");
         this.authToken = (tok != null && !tok.isEmpty()) ? tok : null;
+    }
+
+    public StreamQuality getTargetQuality() {
+        return this.targetQuality;
+    }
+
+    public int getTargetMaxEdge() {
+        return this.targetQuality.maxEdge;
+    }
+
+    public int getTargetBitrate() {
+        return this.targetQuality.bitrate;
+    }
+
+    public int getTargetMaxFps() {
+        return this.targetQuality.fps;
+    }
+
+    /**
+     * Dynamically updates stream quality targets atomically (clamped to safe hardware bounds) and
+     * bumps the revision so any active streaming session rebuilds MediaCodec + VirtualDisplay and
+     * emits a type-2 stream_config packet + fresh IDR keyframe (rolling back on codec failure).
+     */
+    public int[] updateQuality(int maxEdge, int bitrate, int fps) {
+        int clampedEdge = Math.max(MIN_MAX_EDGE, Math.min(MAX_MAX_EDGE, maxEdge));
+        int clampedBitrate = Math.max(MIN_BIT_RATE, Math.min(MAX_BIT_RATE, bitrate));
+        int clampedFps = Math.max(MIN_FRAME_RATE, Math.min(MAX_FRAME_RATE, fps));
+        synchronized (qualityLock) {
+            long rev = this.qualityRevSeq.incrementAndGet();
+            this.targetQuality = new StreamQuality(clampedEdge, clampedBitrate, clampedFps, rev);
+        }
+        return new int[]{clampedEdge, clampedBitrate, clampedFps};
     }
 
     public boolean hasActiveSession() {
@@ -167,17 +236,28 @@ public final class ScreenStreamer {
 
         activeSessionCount.incrementAndGet();
         Main.touchActivity();
+        bridge.renewDisplayPowerLease();
         try {
             streamToClient(mine);
         } finally {
+            boolean wasLastSession;
+            int remaining;
             synchronized (sessionLock) {
+                remaining = activeSessionCount.decrementAndGet();
                 if (currentSession == mine) {
                     currentSession = null;
+                    wasLastSession = (remaining == 0);
+                } else {
+                    wasLastSession = false;
                 }
             }
-            activeSessionCount.decrementAndGet();
             mine.requestStop();
             mine.exited.countDown();
+            // P1-1 safety: restore physical display power promptly on mirror EOF/crash/unplug
+            // when no replacement mirror session has taken over.
+            if (wasLastSession && bridge.isScreenPowerOff()) {
+                bridge.restoreAllPoweredOffDisplays();
+            }
         }
     }
 
@@ -280,16 +360,47 @@ public final class ScreenStreamer {
             int curLayerStack = metrics.length > 4 ? metrics[4] : 0;
 
             int gen = 1;
-            int[] encSize = computeEncodedSize(curPhysW, curPhysH, MAX_EDGE);
+            StreamQuality curQuality = this.targetQuality;
+            int[] encSize = computeEncodedSize(curPhysW, curPhysH, curQuality.maxEdge);
             int encW = encSize[0];
             int encH = encSize[1];
 
             try {
-                pipeline = EncoderPipeline.start(encW, encH, curPhysW, curPhysH, dispId, curLayerStack);
+                pipeline = EncoderPipeline.start(
+                        encW, encH, curPhysW, curPhysH, dispId, curLayerStack, curQuality.bitrate, curQuality.fps);
                 activePipelineRef.set(pipeline);
+                this.lastGoodQuality = curQuality;
             } catch (Throwable t) {
-                sendInitialError(out, "CAPTURE_FAILED", describeThrowable(t));
-                return;
+                StreamQuality fallbackQuality = this.lastGoodQuality;
+                if (fallbackQuality != null && !curQuality.sameParams(fallbackQuality)) {
+                    try {
+                        StreamQuality rolled;
+                        synchronized (qualityLock) {
+                            rolled = new StreamQuality(
+                                    fallbackQuality.maxEdge,
+                                    fallbackQuality.bitrate,
+                                    fallbackQuality.fps,
+                                    this.qualityRevSeq.incrementAndGet());
+                            if (this.targetQuality.rev == curQuality.rev) {
+                                this.targetQuality = rolled;
+                            }
+                            this.lastGoodQuality = rolled;
+                        }
+                        curQuality = rolled;
+                        encSize = computeEncodedSize(curPhysW, curPhysH, curQuality.maxEdge);
+                        encW = encSize[0];
+                        encH = encSize[1];
+                        pipeline = EncoderPipeline.start(
+                                encW, encH, curPhysW, curPhysH, dispId, curLayerStack, curQuality.bitrate, curQuality.fps);
+                        activePipelineRef.set(pipeline);
+                    } catch (Throwable t2) {
+                        sendInitialError(out, "CAPTURE_FAILED", describeThrowable(t2));
+                        return;
+                    }
+                } else {
+                    sendInitialError(out, "CAPTURE_FAILED", describeThrowable(t));
+                    return;
+                }
             }
 
             MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
@@ -305,43 +416,52 @@ public final class ScreenStreamer {
             while (!session.stopped.get() && !s.isClosed() && !serverStopped.get()) {
                 long nowMs = SystemClock.uptimeMillis();
 
-                // Tri-layer rotation / display-size change check (push flag OR 250ms safety-net poll)
-                if (displayChanged.getAndSet(false) || (nowMs - lastPollMs) >= POLL_INTERVAL_MS) {
-                    lastPollMs = nowMs;
-                    int[] latest = bridge.getDisplayMetrics(dispId);
-                    int newW = latest[0];
-                    int newH = latest[1];
-                    int newRot = latest[2];
-                    int newLayerStack = latest.length > 4 ? latest[4] : curLayerStack;
+                // Tri-layer rotation / display-size change check + atomic dynamic stream quality hot-reconfig
+                StreamQuality desiredQuality = this.targetQuality;
+                boolean qualDirty = (desiredQuality.rev != curQuality.rev);
+                boolean dispDirty = displayChanged.getAndSet(false) || (nowMs - lastPollMs) >= POLL_INTERVAL_MS;
+                if (qualDirty || dispDirty) {
+                    int newW = curPhysW;
+                    int newH = curPhysH;
+                    int newRot = curRot;
+                    int newLayerStack = curLayerStack;
 
-                    // Guard race where rotation updates before DisplayManagerService commits swapped W/H
-                    if (((newRot % 2) != (curRot % 2)) && newW == curPhysW && newH == curPhysH) {
-                        for (int retry = 0; retry < 3 && !session.stopped.get(); retry++) {
-                            try {
-                                Thread.sleep(35L);
-                            } catch (InterruptedException ie) {
-                                Thread.currentThread().interrupt();
-                                break;
-                            }
-                            latest = bridge.getDisplayMetrics(dispId);
-                            newW = latest[0];
-                            newH = latest[1];
-                            newRot = latest[2];
-                            newLayerStack = latest.length > 4 ? latest[4] : curLayerStack;
-                            if (newW != curPhysW || newH != curPhysH) {
-                                break;
+                    if (dispDirty) {
+                        lastPollMs = nowMs;
+                        bridge.renewDisplayPowerLease();
+                        int[] latest = bridge.getDisplayMetrics(dispId);
+                        newW = latest[0];
+                        newH = latest[1];
+                        newRot = latest[2];
+                        newLayerStack = latest.length > 4 ? latest[4] : curLayerStack;
+
+                        // Guard race where rotation updates before DisplayManagerService commits swapped W/H
+                        if (((newRot % 2) != (curRot % 2)) && newW == curPhysW && newH == curPhysH) {
+                            for (int retry = 0; retry < 3 && !session.stopped.get(); retry++) {
+                                try {
+                                    Thread.sleep(35L);
+                                } catch (InterruptedException ie) {
+                                    Thread.currentThread().interrupt();
+                                    break;
+                                }
+                                latest = bridge.getDisplayMetrics(dispId);
+                                newW = latest[0];
+                                newH = latest[1];
+                                newRot = latest[2];
+                                newLayerStack = latest.length > 4 ? latest[4] : curLayerStack;
+                                if (newW != curPhysW || newH != curPhysH) {
+                                    break;
+                                }
                             }
                         }
                     }
 
-                    if (newW != curPhysW || newH != curPhysH || newRot != curRot) {
-                        curPhysW = newW;
-                        curPhysH = newH;
-                        curRot = newRot;
-                        curLayerStack = newLayerStack;
-                        encSize = computeEncodedSize(curPhysW, curPhysH, MAX_EDGE);
-                        encW = encSize[0];
-                        encH = encSize[1];
+                    boolean displayDiff = (newW != curPhysW || newH != curPhysH || newRot != curRot);
+                    if (displayDiff || qualDirty) {
+                        StreamQuality prevGood = this.lastGoodQuality != null ? this.lastGoodQuality : curQuality;
+                        int[] nextEncSize = computeEncodedSize(newW, newH, desiredQuality.maxEdge);
+                        int nextEncW = nextEncSize[0];
+                        int nextEncH = nextEncSize[1];
 
                         activePipelineRef.set(null);
                         pipeline.closeQuietly();
@@ -349,15 +469,65 @@ public final class ScreenStreamer {
 
                         gen++;
                         try {
-                            pipeline = EncoderPipeline.start(encW, encH, curPhysW, curPhysH, dispId, curLayerStack);
+                            pipeline = EncoderPipeline.start(
+                                    nextEncW, nextEncH, newW, newH, dispId, newLayerStack,
+                                    desiredQuality.bitrate, desiredQuality.fps);
                             activePipelineRef.set(pipeline);
+                            curPhysW = newW;
+                            curPhysH = newH;
+                            curRot = newRot;
+                            curLayerStack = newLayerStack;
+                            curQuality = desiredQuality;
+                            this.lastGoodQuality = desiredQuality;
+                            encW = nextEncW;
+                            encH = nextEncH;
                         } catch (Throwable t) {
-                            if (!greetingSent) {
-                                sendInitialError(out, "CAPTURE_FAILED", describeThrowable(t));
+                            if (qualDirty) {
+                                // P1-7 rollback: unsupported codec tuple must never kill the live stream
+                                StreamQuality rolled;
+                                synchronized (qualityLock) {
+                                    rolled = new StreamQuality(
+                                            prevGood.maxEdge,
+                                            prevGood.bitrate,
+                                            prevGood.fps,
+                                            this.qualityRevSeq.incrementAndGet());
+                                    if (this.targetQuality.rev == desiredQuality.rev) {
+                                        this.targetQuality = rolled;
+                                    }
+                                    this.lastGoodQuality = rolled;
+                                }
+                                int[] rbSize = computeEncodedSize(newW, newH, rolled.maxEdge);
+                                try {
+                                    pipeline = EncoderPipeline.start(
+                                            rbSize[0], rbSize[1], newW, newH, dispId, newLayerStack,
+                                            rolled.bitrate, rolled.fps);
+                                    activePipelineRef.set(pipeline);
+                                    curPhysW = newW;
+                                    curPhysH = newH;
+                                    curRot = newRot;
+                                    curLayerStack = newLayerStack;
+                                    curQuality = rolled;
+                                    encW = rbSize[0];
+                                    encH = rbSize[1];
+                                    if (greetingSent) {
+                                        sendRollbackErrorPacket(out, "QUALITY_ROLLBACK", describeThrowable(t), rolled);
+                                    }
+                                } catch (Throwable rbErr) {
+                                    if (!greetingSent) {
+                                        sendInitialError(out, "CAPTURE_FAILED", describeThrowable(rbErr));
+                                    } else {
+                                        sendErrorPacket(out, "CAPTURE_FAILED", describeThrowable(rbErr));
+                                    }
+                                    return;
+                                }
                             } else {
-                                sendErrorPacket(out, "CAPTURE_FAILED", describeThrowable(t));
+                                if (!greetingSent) {
+                                    sendInitialError(out, "CAPTURE_FAILED", describeThrowable(t));
+                                } else {
+                                    sendErrorPacket(out, "CAPTURE_FAILED", describeThrowable(t));
+                                }
+                                return;
                             }
-                            return;
                         }
 
                         avcConfig.reset();
@@ -390,7 +560,7 @@ public final class ScreenStreamer {
                         MediaFormat outFmt = pipeline.codec.getOutputFormat();
                         if (avcConfig.updateFromFormat(outFmt) && !genHeaderSent && avcConfig.hasSps()) {
                             emitConfigHeader(out, greetingSent, gen, encW, encH, curPhysW, curPhysH, curRot,
-                                    avcConfig.getCodecString());
+                                    avcConfig.getCodecString(), curQuality.maxEdge, curQuality.bitrate, curQuality.fps);
                             genHeaderSent = true;
                             greetingSent = true;
                         }
@@ -415,14 +585,14 @@ public final class ScreenStreamer {
                             avcConfig.updateFromAnnexB(scratch, size);
                             if (!genHeaderSent && avcConfig.hasSps()) {
                                 emitConfigHeader(out, greetingSent, gen, encW, encH, curPhysW, curPhysH, curRot,
-                                        avcConfig.getCodecString());
+                                        avcConfig.getCodecString(), curQuality.maxEdge, curQuality.bitrate, curQuality.fps);
                                 genHeaderSent = true;
                                 greetingSent = true;
                             }
                         } else {
                             if (!genHeaderSent) {
                                 emitConfigHeader(out, greetingSent, gen, encW, encH, curPhysW, curPhysH, curRot,
-                                        avcConfig.getCodecString());
+                                        avcConfig.getCodecString(), curQuality.maxEdge, curQuality.bitrate, curQuality.fps);
                                 genHeaderSent = true;
                                 greetingSent = true;
                             }
@@ -476,8 +646,19 @@ public final class ScreenStreamer {
         }
     }
 
-    private static String buildConfigJson(int encW, int encH, int physW, int physH, int rot, String codecTag, int gen) {
-        return new JsonWriter(160)
+    private static String buildConfigJson(
+            int encW,
+            int encH,
+            int physW,
+            int physH,
+            int rot,
+            String codecTag,
+            int gen,
+            int maxEdge,
+            int bitrate,
+            int fps
+    ) {
+        return new JsonWriter(224)
                 .beginObj()
                 .kv("w", encW)
                 .kv("h", encH)
@@ -486,6 +667,9 @@ public final class ScreenStreamer {
                 .kv("rotation", rot)
                 .kvAlways("codec", codecTag)
                 .kv("gen", gen)
+                .kv("maxEdge", maxEdge)
+                .kv("bitrate", bitrate)
+                .kv("fps", fps)
                 .endObj()
                 .toString();
     }
@@ -499,9 +683,12 @@ public final class ScreenStreamer {
             int physW,
             int physH,
             int rot,
-            String codecTag
+            String codecTag,
+            int maxEdge,
+            int bitrate,
+            int fps
     ) throws IOException {
-        String json = buildConfigJson(encW, encH, physW, physH, rot, codecTag, gen);
+        String json = buildConfigJson(encW, encH, physW, physH, rot, codecTag, gen, maxEdge, bitrate, fps);
         if (!greetingSent) {
             // Always send Line-1 newline-terminated JSON greeting first, even if early rotation bumped gen > 1
             out.write((json + "\n").getBytes(StandardCharsets.UTF_8));
@@ -534,6 +721,31 @@ public final class ScreenStreamer {
                     .beginObj()
                     .kvAlways("error", code)
                     .kvAlways("message", msg)
+                    .endObj()
+                    .toString();
+            byte[] payload = json.getBytes(StandardCharsets.UTF_8);
+            out.writeByte(PKT_ERROR);
+            out.writeInt(payload.length);
+            out.write(payload);
+            out.flush();
+        } catch (Throwable ignored) {}
+    }
+
+    private static void sendRollbackErrorPacket(
+            DataOutputStream out,
+            String code,
+            String msg,
+            StreamQuality rolledBackTo
+    ) {
+        try {
+            String json = new JsonWriter(256)
+                    .beginObj()
+                    .kvAlways("error", code)
+                    .kvAlways("message", msg)
+                    .kv("rolledBack", true)
+                    .kv("maxEdge", rolledBackTo.maxEdge)
+                    .kv("bitrate", rolledBackTo.bitrate)
+                    .kv("fps", rolledBackTo.fps)
                     .endObj()
                     .toString();
             byte[] payload = json.getBytes(StandardCharsets.UTF_8);
@@ -742,20 +954,22 @@ public final class ScreenStreamer {
                 int physW,
                 int physH,
                 int dispId,
-                int layerStack
+                int layerStack,
+                int bitrate,
+                int maxFps
         ) throws Exception {
             MediaCodec codec = null;
             Surface surface = null;
             CaptureDisplay capture = null;
             try {
                 codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC);
-                MediaFormat format = buildEncoderFormat(encW, encH, true);
+                MediaFormat format = buildEncoderFormat(encW, encH, bitrate, maxFps, true);
                 try {
                     codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
                 } catch (Throwable firstErr) {
                     // Retry without vendor-optional max-fps-to-encoder key if rejected
                     codec.reset();
-                    MediaFormat fallbackFmt = buildEncoderFormat(encW, encH, false);
+                    MediaFormat fallbackFmt = buildEncoderFormat(encW, encH, bitrate, maxFps, false);
                     codec.configure(fallbackFmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
                 }
                 surface = codec.createInputSurface();
@@ -778,16 +992,22 @@ public final class ScreenStreamer {
             }
         }
 
-        private static MediaFormat buildEncoderFormat(int encW, int encH, boolean includeMaxFps) {
+        private static MediaFormat buildEncoderFormat(
+                int encW,
+                int encH,
+                int bitrate,
+                int maxFps,
+                boolean includeMaxFps
+        ) {
             MediaFormat format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, encW, encH);
             format.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
-            format.setInteger(MediaFormat.KEY_BIT_RATE, BIT_RATE);
-            format.setInteger(MediaFormat.KEY_FRAME_RATE, FRAME_RATE);
+            format.setInteger(MediaFormat.KEY_BIT_RATE, bitrate);
+            format.setInteger(MediaFormat.KEY_FRAME_RATE, maxFps);
             format.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, I_FRAME_INTERVAL_SEC);
             // Intentionally omit KEY_REPEAT_PREVIOUS_FRAME_AFTER for true 0fps static-screen idle!
             if (includeMaxFps) {
                 try {
-                    format.setFloat("max-fps-to-encoder", (float) FRAME_RATE);
+                    format.setFloat("max-fps-to-encoder", (float) maxFps);
                 } catch (Throwable ignored) {}
             }
             return format;
