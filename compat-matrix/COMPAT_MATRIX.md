@@ -1,5 +1,13 @@
 # Android Framework Signature Compatibility Matrix
 
+## Verification Scope
+
+- **Signature-verified hardware (table below)**: 5 physical Android 15–17 (`API 35–37`) devices dumped directly via `droiddom fleet compat-report` under rooted (`adb-root` / `KernelSU`) test setups.
+- **API-compatible target range**: DroidDOM targets Android 10–17 (`API 29–37`) across both unrooted `shell (uid=2000)` and rooted (`adb-root`, `Magisk`, `KernelSU`, `APatch`) privilege tiers using reflection fallbacks on older APIs (`API 29–34` are API-targeted rather than represented by signature dumps below).
+- **On-device agent footprint (`v0.4.0`)**: Zero-APK `~64 KB` (`65,238` bytes) resident `droiddom-agent.jar` launched via `app_process` over token-authenticated loopback TCP.
+- **Host ADB verification & desktop launch**: Verify 4-tier zero-conflict ADB resolution without an attached phone via `droiddom doctor --host-only --json`, or launch the 60fps floating Live Deck via `droiddom live` (or by double-clicking single-file `droiddom.exe` on Windows).
+- **Streaming framerate cap**: Desktop overlay presets cap at `60fps` (`Eco 720p/30fps`, `Balanced 1080p/60fps`, `HD 1440p/60fps`).
+
 | Device | Android / SDK | OS Build | Looper Ctor | Connect Flags | Multi-Display | Tri-State Checked | Expanded State | Supplemental Desc | Data Sensitive | Embedded Host Win |
 | :--- | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | **Redmi 25102RKBEC** | Android 17 (`API 37`) | `CP2A.260605.016` | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes |
