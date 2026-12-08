@@ -3,9 +3,13 @@ package dev.droiddom.agent;
 import android.accessibilityservice.AccessibilityServiceInfo;
 import android.app.UiAutomation;
 import android.content.ClipData;
+import android.content.ClipDescription;
+import android.content.Context;
 import android.graphics.Bitmap;
 import android.graphics.Point;
 import android.graphics.Rect;
+import android.media.MediaScannerConnection;
+import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
@@ -18,6 +22,7 @@ import android.util.Base64;
 import android.util.SparseArray;
 import android.view.Display;
 import android.view.InputDevice;
+import android.view.InputEvent;
 import android.view.KeyCharacterMap;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
@@ -25,11 +30,14 @@ import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityNodeInfo;
 import android.view.accessibility.AccessibilityWindowInfo;
 
+import org.json.JSONObject;
+
 import java.io.BufferedReader;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.FileReader;
+import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
@@ -42,6 +50,11 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Self-adapting reflection & hidden-API compatibility bridge for Android 10..17+ (API 29..37+).
@@ -66,13 +79,18 @@ public final class CompatBridge {
     private static Method mClearCache;
     private static Method mSysPropGet;
     private static Method mMotionEventSetDisplayId;
+    private static Method mKeyEventSetDisplayId;
+    private static Method mWinGetDisplayId;
     private static Field fSourceNodeId;
 
     private static Object sWindowManager;
     private static Method mIsKeyguardLocked;
     private static Method mIsKeyguardSecure;
-    private static Object sPowerManager;
-    private static Method mIsInteractive;
+    private static volatile Object sPowerManager;
+    private static volatile Method mIsInteractive;
+    private static volatile Method mPmWakeUp4;
+    private static volatile Method mPmWakeUp3;
+    private static final int WAKE_REASON_APPLICATION = 2;
     private static Object sTrustManager;
     private static Method mIsDeviceLocked;
 
@@ -95,14 +113,19 @@ public final class CompatBridge {
     private static Field fDiLogicalDensityDpi;
     private static Field fDiAddress;
     private static Field fDiUniqueId;
+    private static Field fDiType;
+    private static Field fDiName;
 
     // Screen power control (Android 10..17+: DisplayControl + SurfaceControl reflection)
     public static final int POWER_MODE_OFF = 0;
     public static final int POWER_MODE_NORMAL = 2;
+    private static final int DISPLAY_TYPE_VIRTUAL = 5;
+    private static final String MIRROR_VIRTUAL_DISPLAY_NAME = "droiddom-live";
     private static final long DEFAULT_POWER_OFF_LEASE_MS = 120_000L;
     private static final long MIN_POWER_OFF_LEASE_MS = 15_000L;
     private static final Object DISPLAY_POWER_INIT_LOCK = new Object();
     private static volatile boolean sDisplayPowerInitDone = false;
+    private static volatile boolean sDisplayControlLoadAttempted = false;
     private static Class<?> sDisplayControlClass;
     private static Method mDcGetPhysicalDisplayIds;
     private static Method mDcGetPhysicalDisplayToken;
@@ -122,6 +145,11 @@ public final class CompatBridge {
     private static Method mWmThawDisplayRotation1;
     private static Method mWmThawRotation1;
     private static Method mWmThawRotation0;
+    private static Method mWmIsDisplayRotationFrozen;
+    private static Method mWmIsRotationFrozen;
+
+    // Daemon-wide lock serializing clip_get, clip_set, and injectTextAtFocus paste transactions
+    private static final Object CLIPBOARD_LOCK = new Object();
 
     private static volatile boolean sClipboardAppopsGranted = false;
     private static volatile String sCachedSerialNo = null;
@@ -165,6 +193,16 @@ public final class CompatBridge {
             mMotionEventSetDisplayId = MotionEvent.class.getMethod("setDisplayId", int.class);
         } catch (Throwable ignored) {}
         try {
+            mKeyEventSetDisplayId = KeyEvent.class.getMethod("setDisplayId", int.class);
+        } catch (Throwable ignored) {
+            try {
+                mKeyEventSetDisplayId = InputEvent.class.getMethod("setDisplayId", int.class);
+            } catch (Throwable ignored2) {}
+        }
+        try {
+            mWinGetDisplayId = AccessibilityWindowInfo.class.getMethod("getDisplayId");
+        } catch (Throwable ignored) {}
+        try {
             fSourceNodeId = AccessibilityNodeInfo.class.getDeclaredField("mSourceNodeId");
             fSourceNodeId.setAccessible(true);
         } catch (Throwable ignored) {}
@@ -187,6 +225,12 @@ public final class CompatBridge {
             } catch (Throwable ignored) {}
             try {
                 fDiUniqueId = diCls.getField("uniqueId");
+            } catch (Throwable ignored) {}
+            try {
+                fDiType = diCls.getField("type");
+            } catch (Throwable ignored) {}
+            try {
+                fDiName = diCls.getField("name");
             } catch (Throwable ignored) {}
         } catch (Throwable ignored) {}
 
@@ -263,13 +307,30 @@ public final class CompatBridge {
                 try {
                     mWmThawRotation0 = wmCls.getMethod("thawRotation");
                 } catch (Throwable ignored) {}
+                try {
+                    mWmIsDisplayRotationFrozen = wmCls.getMethod("isDisplayRotationFrozen", int.class);
+                } catch (Throwable ignored) {}
+                try {
+                    mWmIsRotationFrozen = wmCls.getMethod("isRotationFrozen");
+                } catch (Throwable ignored) {}
             }
 
             Object pmBinder = getSvc.invoke(null, "power");
             if (pmBinder != null) {
                 Class<?> ipmStub = Class.forName("android.os.IPowerManager$Stub");
                 sPowerManager = ipmStub.getMethod("asInterface", IBinder.class).invoke(null, pmBinder);
-                mIsInteractive = sPowerManager.getClass().getMethod("isInteractive");
+                if (sPowerManager != null) {
+                    Class<?> pmCls = sPowerManager.getClass();
+                    try {
+                        mIsInteractive = pmCls.getMethod("isInteractive");
+                    } catch (Throwable ignored) {}
+                    try {
+                        mPmWakeUp4 = pmCls.getMethod("wakeUp", long.class, int.class, String.class, String.class);
+                    } catch (Throwable ignored) {}
+                    try {
+                        mPmWakeUp3 = pmCls.getMethod("wakeUp", long.class, String.class, String.class);
+                    } catch (Throwable ignored) {}
+                }
             }
 
             Object tmBinder = getSvc.invoke(null, "trust");
@@ -293,6 +354,104 @@ public final class CompatBridge {
         }
     }
 
+    public static final class ClipboardReadResult {
+        public final boolean ok;
+        public final String text;
+        public final long timestamp;
+        public final boolean hasNonText;
+        public final String label;
+        public final ClipData rawClip;
+        public final String err;
+
+        private ClipboardReadResult(
+                boolean ok,
+                String text,
+                long timestamp,
+                boolean hasNonText,
+                String label,
+                ClipData rawClip,
+                String err
+        ) {
+            this.ok = ok;
+            this.text = text != null ? text : "";
+            this.timestamp = timestamp;
+            this.hasNonText = hasNonText;
+            this.label = label != null ? label : "";
+            this.rawClip = rawClip;
+            this.err = err;
+        }
+
+        public static ClipboardReadResult success(String text) {
+            return new ClipboardReadResult(true, text, 0L, false, "", null, null);
+        }
+
+        public static ClipboardReadResult success(
+                String text,
+                long timestamp,
+                boolean hasNonText,
+                String label,
+                ClipData rawClip
+        ) {
+            return new ClipboardReadResult(true, text, timestamp, hasNonText, label, rawClip, null);
+        }
+
+        public static ClipboardReadResult failure(String err) {
+            return new ClipboardReadResult(false, "", 0L, false, "", null,
+                    (err != null && !err.isEmpty()) ? err : "CLIPBOARD_READ_FAILED");
+        }
+    }
+
+    public static final class MediaScanResult {
+        public final boolean scanned;
+        public final String uri;
+        public final String err;
+
+        public MediaScanResult(boolean scanned, String uri, String err) {
+            this.scanned = scanned;
+            this.uri = uri != null ? uri : "";
+            this.err = err;
+        }
+    }
+
+    public static final class WakeResult {
+        public final boolean ok;
+        public final boolean wakeRequested;
+        public final boolean interactive;
+        public final boolean displayOn;
+        public final String screenState;
+        public final String err;
+
+        public WakeResult(
+                boolean ok,
+                boolean wakeRequested,
+                boolean interactive,
+                boolean displayOn,
+                String screenState,
+                String err
+        ) {
+            this.ok = ok;
+            this.wakeRequested = wakeRequested;
+            this.interactive = interactive;
+            this.displayOn = displayOn;
+            this.screenState = screenState != null ? screenState : "SCREEN_DOZING_OR_OFF";
+            this.err = err;
+        }
+    }
+
+    private static final class PhysicalDisplayTarget {
+        final String key;
+        final Long physicalId;
+        final IBinder token;
+        final int logicalDisplayId;
+
+        PhysicalDisplayTarget(String key, Long physicalId, IBinder token, int logicalDisplayId) {
+            this.key = key;
+            this.physicalId = physicalId;
+            this.token = token;
+            this.logicalDisplayId = logicalDisplayId;
+        }
+    }
+
     private final HandlerThread handlerThread;
     private final Handler binderHandler;
     private final UiAutomation uiAutomation;
@@ -300,13 +459,29 @@ public final class CompatBridge {
 
     private volatile int lastActiveDisplayId = 0;
 
-    // Display power state tracking (per-display set + renewable safety lease)
+    // Display power state tracking (exact physical panel identity map + renewable safety lease)
     private final Object displayPowerLock = new Object();
-    private final Set<Integer> poweredOffDisplays = new LinkedHashSet<>();
+    private final Map<String, PhysicalDisplayTarget> poweredOffPanels = new LinkedHashMap<>();
     private final long powerOffLeaseMs = parsePowerOffLeaseMs();
     private volatile long powerOffLeaseDeadlineMs = 0L;
     private volatile String lastDisplayPowerError = null;
     private volatile String lastRotateError = null;
+
+    // Rotation freeze ownership tracking so DroidDOM restores auto-rotate on exit
+    private final Object rotationLock = new Object();
+    private final Set<Integer> frozenRotationDisplays = new LinkedHashSet<>();
+    private volatile boolean rotationFrozenByDroidDom = false;
+
+    // Atomic input preemption state for sub-millisecond automated gesture cancellation (X-BUG-P1-05)
+    private final AtomicLong inputEpoch = new AtomicLong(0L);
+    private final AtomicBoolean abortGesture = new AtomicBoolean(false);
+    private final Object activeGestureLock = new Object();
+    private boolean autoGestureActive = false;
+    private boolean autoGestureCancelEmitted = false;
+    private long autoGestureDownTime = -1L;
+    private int autoGestureDisplayId = 0;
+    private float autoGestureLastX = 0.0f;
+    private float autoGestureLastY = 0.0f;
 
     // Stateful live touch tracking for `touch down/move/up/cancel`
     private final Object touchStateLock = new Object();
@@ -410,6 +585,7 @@ public final class CompatBridge {
 
     public void close() {
         restoreDisplayPowerIfOff();
+        restoreRotationIfFrozenByDroidDom();
         try {
             Method disconnect = UiAutomation.class.getMethod("disconnect");
             disconnect.invoke(this.uiAutomation);
@@ -443,20 +619,72 @@ public final class CompatBridge {
         return new int[]{0};
     }
 
+    public boolean hasDisplay(int displayId) {
+        if (displayId < 0) return false;
+        int[] ids = getDisplayIds();
+        for (int id : ids) {
+            if (id == displayId) return true;
+        }
+        return false;
+    }
+
+    private static boolean isMirrorVirtualDisplay(int displayId) {
+        Object di = getRawDisplayInfo(displayId);
+        if (di == null) return false;
+        if (fDiName != null) {
+            try {
+                Object name = fDiName.get(di);
+                if (MIRROR_VIRTUAL_DISPLAY_NAME.equals(name)) {
+                    return true;
+                }
+            } catch (Throwable ignored) {}
+        }
+        return false;
+    }
+
+    private static boolean isVirtualDisplay(int displayId) {
+        Object di = getRawDisplayInfo(displayId);
+        if (di == null) return false;
+        if (fDiType != null) {
+            try {
+                return fDiType.getInt(di) == DISPLAY_TYPE_VIRTUAL;
+            } catch (Throwable ignored) {}
+        }
+        return false;
+    }
+
     public int resolveActiveDisplayId(int requestedDisplayId) {
         if (requestedDisplayId >= 0) {
+            if (!hasDisplay(requestedDisplayId)) {
+                return -1;
+            }
             this.lastActiveDisplayId = requestedDisplayId;
             return requestedDisplayId;
         }
         int[] ids = getDisplayIds();
+        int firstNonVirtual = -1;
+        int firstNonMirror = -1;
+        // Pass 1: prefer a non-virtual physical display that is STATE_ON
         for (int id : ids) {
-            int[] m = getDisplayMetrics(id);
-            if (m[3] == Display.STATE_ON) {
-                this.lastActiveDisplayId = id;
-                return id;
+            if (isMirrorVirtualDisplay(id)) continue;
+            if (firstNonMirror < 0) firstNonMirror = id;
+            boolean virtualDisp = isVirtualDisplay(id);
+            if (!virtualDisp && firstNonVirtual < 0) firstNonVirtual = id;
+            if (!virtualDisp) {
+                int[] m = getDisplayMetrics(id);
+                if (m[3] == Display.STATE_ON) {
+                    this.lastActiveDisplayId = id;
+                    return id;
+                }
             }
         }
-        int fallback = ids.length > 0 ? ids[0] : 0;
+        // Pass 2: fallback to any non-virtual display (e.g., display 0 when phone is sleeping)
+        if (firstNonVirtual >= 0) {
+            this.lastActiveDisplayId = firstNonVirtual;
+            return firstNonVirtual;
+        }
+        // Pass 3: any non-mirror display
+        int fallback = firstNonMirror >= 0 ? firstNonMirror : (ids.length > 0 ? ids[0] : 0);
         this.lastActiveDisplayId = fallback;
         return fallback;
     }
@@ -527,6 +755,15 @@ public final class CompatBridge {
         }
     }
 
+    public static int getWindowDisplayId(AccessibilityWindowInfo win) {
+        if (win == null || mWinGetDisplayId == null) return -1;
+        try {
+            Object v = mWinGetDisplayId.invoke(win);
+            if (v instanceof Integer) return (Integer) v;
+        } catch (Throwable ignored) {}
+        return -1;
+    }
+
     public List<AccessibilityWindowInfo> getInteractiveWindows(int targetDisplayId) {
         return getInteractiveWindows(targetDisplayId, true);
     }
@@ -537,15 +774,25 @@ public final class CompatBridge {
             clearAccessibilityCache();
         }
         List<AccessibilityWindowInfo> result = new ArrayList<>();
+        boolean queriedAllDisplays = false;
         if (mGetWindowsOnAllDisplays != null) {
             try {
                 Object raw = mGetWindowsOnAllDisplays.invoke(this.uiAutomation);
                 if (raw instanceof SparseArray) {
+                    queriedAllDisplays = true;
                     SparseArray<List<AccessibilityWindowInfo>> perDisplay =
                             (SparseArray<List<AccessibilityWindowInfo>>) raw;
                     if (targetDisplayId >= 0) {
-                        List<AccessibilityWindowInfo> list = perDisplay.get(targetDisplayId);
-                        if (list != null) result.addAll(list);
+                        for (int i = 0; i < perDisplay.size(); i++) {
+                            int dispKey = perDisplay.keyAt(i);
+                            List<AccessibilityWindowInfo> list = perDisplay.valueAt(i);
+                            if (list == null) continue;
+                            if (dispKey == targetDisplayId) {
+                                result.addAll(list);
+                            } else {
+                                TreeCollector.safeRecycleWindows(list);
+                            }
+                        }
                     } else {
                         for (int i = 0; i < perDisplay.size(); i++) {
                             List<AccessibilityWindowInfo> list = perDisplay.valueAt(i);
@@ -555,10 +802,25 @@ public final class CompatBridge {
                 }
             } catch (Throwable ignored) {}
         }
-        if (result.isEmpty()) {
+        // Only fall back to global getWindows() when getWindowsOnAllDisplays wasn't used
+        // (or when requesting all displays < 0). NEVER fall back to global tree for a missing/empty explicit displayId!
+        if (result.isEmpty() && (!queriedAllDisplays || targetDisplayId < 0)) {
             try {
                 List<AccessibilityWindowInfo> list = this.uiAutomation.getWindows();
-                if (list != null) result.addAll(list);
+                if (list != null) {
+                    if (targetDisplayId < 0) {
+                        result.addAll(list);
+                    } else {
+                        for (AccessibilityWindowInfo w : list) {
+                            int wDisp = getWindowDisplayId(w);
+                            if (wDisp == targetDisplayId || (wDisp < 0 && targetDisplayId == 0)) {
+                                result.add(w);
+                            } else {
+                                TreeCollector.safeRecycleWindow(w);
+                            }
+                        }
+                    }
+                }
             } catch (Throwable ignored) {}
         }
         return result;
@@ -761,15 +1023,33 @@ public final class CompatBridge {
             serial = getSysProp("ro.boot.serialno", "").trim();
         }
         if (serial.isEmpty()) {
+            java.lang.Process p = null;
             try {
-                java.lang.Process p = Runtime.getRuntime().exec(new String[]{"/system/bin/getprop", "ro.serialno"});
-                try (BufferedReader br = new BufferedReader(
-                        new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8))) {
-                    String line = br.readLine();
-                    if (line != null) serial = line.trim();
+                ProcessBuilder pb = new ProcessBuilder("/system/bin/getprop", "ro.serialno");
+                pb.redirectError(new File("/dev/null"));
+                p = pb.start();
+                try {
+                    p.getOutputStream().close();
+                } catch (Throwable ignored) {}
+                if (p.waitFor(2L, TimeUnit.SECONDS)) {
+                    try (BufferedReader br = new BufferedReader(
+                            new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8))) {
+                        String line = br.readLine();
+                        if (line != null) serial = line.trim();
+                    }
+                } else {
+                    p.destroyForcibly();
+                    try {
+                        p.waitFor(200L, TimeUnit.MILLISECONDS);
+                    } catch (Throwable ignored) {}
                 }
-                p.waitFor();
-            } catch (Throwable ignored) {}
+            } catch (Throwable ignored) {
+                if (p != null) {
+                    try {
+                        p.destroyForcibly();
+                    } catch (Throwable ignored2) {}
+                }
+            }
         }
         if (!serial.isEmpty()) {
             sCachedSerialNo = serial;
@@ -800,9 +1080,17 @@ public final class CompatBridge {
     }
 
     private static void applyDisplayId(MotionEvent ev, int dispId) {
-        if (dispId > 0 && mMotionEventSetDisplayId != null) {
+        if (dispId >= 0 && mMotionEventSetDisplayId != null) {
             try {
                 mMotionEventSetDisplayId.invoke(ev, dispId);
+            } catch (Throwable ignored) {}
+        }
+    }
+
+    private static void applyDisplayId(KeyEvent ev, int dispId) {
+        if (dispId >= 0 && mKeyEventSetDisplayId != null) {
+            try {
+                mKeyEventSetDisplayId.invoke(ev, dispId);
             } catch (Throwable ignored) {}
         }
     }
@@ -812,20 +1100,155 @@ public final class CompatBridge {
     }
 
     public boolean injectTap(float x, float y, int dispId) {
+        int targetDisp = dispId >= 0 ? dispId : this.lastActiveDisplayId;
         long now = SystemClock.uptimeMillis();
         MotionEvent down = MotionEvent.obtain(now, now, MotionEvent.ACTION_DOWN, x, y, 0);
         down.setSource(InputDevice.SOURCE_TOUCHSCREEN);
-        applyDisplayId(down, dispId);
+        applyDisplayId(down, targetDisp);
         boolean ok1 = this.uiAutomation.injectInputEvent(down, true);
         down.recycle();
 
         long upTime = Math.max(now, SystemClock.uptimeMillis());
         MotionEvent up = MotionEvent.obtain(now, upTime, MotionEvent.ACTION_UP, x, y, 0);
         up.setSource(InputDevice.SOURCE_TOUCHSCREEN);
-        applyDisplayId(up, dispId);
+        applyDisplayId(up, targetDisp);
         boolean ok2 = this.uiAutomation.injectInputEvent(up, true);
         up.recycle();
         return ok1 && ok2;
+    }
+
+    public static final int SET_TEXT_OK = 1;
+    public static final int SET_TEXT_FAILED = 0;
+    public static final int SET_TEXT_STALE = -1;
+
+    public long getInputEpoch() {
+        return this.inputEpoch.get();
+    }
+
+    public boolean isAbortGesture() {
+        return this.abortGesture.get();
+    }
+
+    /**
+     * Immediately preempts any in-flight automated multi-step gesture (`swipe` / `long_press`):
+     * increments atomic inputEpoch, sets abortGesture=true, wakes sleeping gesture loops in <1ms,
+     * and emits MotionEvent.ACTION_CANCEL if an automated touch gesture is currently active.
+     */
+    public long abortInput() {
+        long newEpoch = this.inputEpoch.incrementAndGet();
+        this.abortGesture.set(true);
+        long cancelDownTime = -1L;
+        int cancelDispId = 0;
+        float cancelX = 0.0f;
+        float cancelY = 0.0f;
+        boolean shouldEmitCancel = false;
+        synchronized (activeGestureLock) {
+            if (autoGestureActive && !autoGestureCancelEmitted && autoGestureDownTime >= 0L) {
+                shouldEmitCancel = true;
+                autoGestureCancelEmitted = true;
+                cancelDownTime = autoGestureDownTime;
+                cancelDispId = autoGestureDisplayId;
+                cancelX = autoGestureLastX;
+                cancelY = autoGestureLastY;
+            }
+            activeGestureLock.notifyAll();
+        }
+        if (shouldEmitCancel) {
+            emitTouchCancelEvent(cancelDownTime, cancelX, cancelY, cancelDispId);
+        }
+        return newEpoch;
+    }
+
+    /**
+     * Preempts an active automated gesture when an explicit human touch-down arrives,
+     * ensuring the automated swipe/long-press releases INPUT_LOCK in <1ms.
+     */
+    public boolean preemptActiveAutomatedGesture() {
+        boolean active;
+        synchronized (activeGestureLock) {
+            active = autoGestureActive;
+        }
+        if (active) {
+            abortInput();
+            return true;
+        }
+        return false;
+    }
+
+    private void emitTouchCancelEvent(long downTime, float x, float y, int dispId) {
+        long evTime = Math.max(downTime, SystemClock.uptimeMillis());
+        MotionEvent cancel = MotionEvent.obtain(downTime, evTime, MotionEvent.ACTION_CANCEL, x, y, 0);
+        cancel.setSource(InputDevice.SOURCE_TOUCHSCREEN);
+        applyDisplayId(cancel, dispId);
+        try {
+            this.uiAutomation.injectInputEvent(cancel, true);
+        } finally {
+            cancel.recycle();
+        }
+    }
+
+    private long beginAutomatedGesture() {
+        synchronized (activeGestureLock) {
+            this.abortGesture.set(false);
+            return this.inputEpoch.get();
+        }
+    }
+
+    private boolean isGestureAborted(long expectedEpoch) {
+        return this.abortGesture.get() || this.inputEpoch.get() != expectedEpoch;
+    }
+
+    private boolean registerAutomatedGestureDown(long downTime, int dispId, float x, float y, long expectedEpoch) {
+        synchronized (activeGestureLock) {
+            if (isGestureAborted(expectedEpoch)) {
+                autoGestureActive = false;
+                autoGestureCancelEmitted = true;
+                autoGestureDownTime = -1L;
+                return false;
+            }
+            autoGestureActive = true;
+            autoGestureCancelEmitted = false;
+            autoGestureDownTime = downTime;
+            autoGestureDisplayId = dispId;
+            autoGestureLastX = x;
+            autoGestureLastY = y;
+            return true;
+        }
+    }
+
+    private boolean sleepInterruptibleForGesture(long durationMs, long expectedEpoch) {
+        if (durationMs <= 0L) {
+            return !isGestureAborted(expectedEpoch);
+        }
+        long deadline = SystemClock.uptimeMillis() + durationMs;
+        synchronized (activeGestureLock) {
+            while (!isGestureAborted(expectedEpoch) && !autoGestureCancelEmitted) {
+                long rem = deadline - SystemClock.uptimeMillis();
+                if (rem <= 0L) {
+                    return true;
+                }
+                try {
+                    activeGestureLock.wait(rem);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    return false;
+                }
+            }
+            return false;
+        }
+    }
+
+    private void cancelAutomatedGestureIfNeeded(long downTime, float x, float y, int dispId) {
+        boolean needCancel;
+        synchronized (activeGestureLock) {
+            needCancel = !autoGestureCancelEmitted;
+            autoGestureCancelEmitted = true;
+            autoGestureActive = false;
+            autoGestureDownTime = -1L;
+        }
+        if (needCancel) {
+            emitTouchCancelEvent(downTime, x, y, dispId);
+        }
     }
 
     public boolean injectLongPress(int x, int y, int durationMs) {
@@ -833,33 +1256,53 @@ public final class CompatBridge {
     }
 
     public boolean injectLongPress(float x, float y, int durationMs, int dispId) {
+        int targetDisp = dispId >= 0 ? dispId : this.lastActiveDisplayId;
         int clampedMs = Math.max(100, Math.min(5000, durationMs));
+        long myEpoch = beginAutomatedGesture();
+
         long downTime = SystemClock.uptimeMillis();
         MotionEvent down = MotionEvent.obtain(downTime, downTime, MotionEvent.ACTION_DOWN, x, y, 0);
         down.setSource(InputDevice.SOURCE_TOUCHSCREEN);
-        applyDisplayId(down, dispId);
+        applyDisplayId(down, targetDisp);
         if (!this.uiAutomation.injectInputEvent(down, true)) {
             down.recycle();
             return false;
         }
         down.recycle();
 
-        boolean interrupted = false;
-        try {
-            Thread.sleep(clampedMs);
-        } catch (InterruptedException e) {
-            interrupted = true;
-            Thread.currentThread().interrupt();
+        if (!registerAutomatedGestureDown(downTime, targetDisp, x, y, myEpoch)) {
+            emitTouchCancelEvent(downTime, x, y, targetDisp);
+            return false;
+        }
+
+        boolean sleptCleanly = sleepInterruptibleForGesture(clampedMs, myEpoch);
+        boolean shouldFinishUp;
+        boolean needCancel = false;
+        synchronized (activeGestureLock) {
+            if (!sleptCleanly || isGestureAborted(myEpoch) || autoGestureCancelEmitted) {
+                shouldFinishUp = false;
+                needCancel = !autoGestureCancelEmitted;
+                autoGestureCancelEmitted = true;
+            } else {
+                shouldFinishUp = true;
+            }
+            autoGestureActive = false;
+            autoGestureDownTime = -1L;
+        }
+        if (!shouldFinishUp) {
+            if (needCancel) {
+                emitTouchCancelEvent(downTime, x, y, targetDisp);
+            }
+            return false;
         }
 
         long endTime = Math.max(downTime + 1, SystemClock.uptimeMillis());
-        int endAction = interrupted ? MotionEvent.ACTION_CANCEL : MotionEvent.ACTION_UP;
-        MotionEvent end = MotionEvent.obtain(downTime, endTime, endAction, x, y, 0);
+        MotionEvent end = MotionEvent.obtain(downTime, endTime, MotionEvent.ACTION_UP, x, y, 0);
         end.setSource(InputDevice.SOURCE_TOUCHSCREEN);
-        applyDisplayId(end, dispId);
+        applyDisplayId(end, targetDisp);
         boolean ok = this.uiAutomation.injectInputEvent(end, true);
         end.recycle();
-        return !interrupted && ok;
+        return ok;
     }
 
     public boolean injectSwipe(float x1, float y1, float x2, float y2, int durationMs) {
@@ -867,47 +1310,96 @@ public final class CompatBridge {
     }
 
     public boolean injectSwipe(float x1, float y1, float x2, float y2, int durationMs, int dispId) {
+        int targetDisp = dispId >= 0 ? dispId : this.lastActiveDisplayId;
         int clampedMs = Math.max(30, Math.min(5000, durationMs));
         int steps = Math.max(4, Math.min(200, clampedMs / 12));
+        long myEpoch = beginAutomatedGesture();
+
         long downTime = SystemClock.uptimeMillis();
         MotionEvent down = MotionEvent.obtain(downTime, downTime, MotionEvent.ACTION_DOWN, x1, y1, 0);
         down.setSource(InputDevice.SOURCE_TOUCHSCREEN);
-        applyDisplayId(down, dispId);
+        applyDisplayId(down, targetDisp);
         if (!this.uiAutomation.injectInputEvent(down, true)) {
             down.recycle();
             return false;
         }
         down.recycle();
 
+        if (!registerAutomatedGestureDown(downTime, targetDisp, x1, y1, myEpoch)) {
+            emitTouchCancelEvent(downTime, x1, y1, targetDisp);
+            return false;
+        }
+
+        float lastX = x1;
+        float lastY = y1;
+        long stepSleepMs = Math.max(1L, clampedMs / steps);
         for (int i = 1; i <= steps; i++) {
+            if (isGestureAborted(myEpoch)) {
+                cancelAutomatedGestureIfNeeded(downTime, lastX, lastY, targetDisp);
+                return false;
+            }
             float t = (float) i / (float) steps;
             float eased = 1.0f - (1.0f - t) * (1.0f - t);
             float cx = x1 + (x2 - x1) * eased;
             float cy = y1 + (y2 - y1) * eased;
-            try {
-                Thread.sleep(Math.max(1, clampedMs / steps));
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                MotionEvent cancel = MotionEvent.obtain(downTime, SystemClock.uptimeMillis(),
-                        MotionEvent.ACTION_CANCEL, cx, cy, 0);
-                cancel.setSource(InputDevice.SOURCE_TOUCHSCREEN);
-                applyDisplayId(cancel, dispId);
-                this.uiAutomation.injectInputEvent(cancel, true);
-                cancel.recycle();
+            if (!sleepInterruptibleForGesture(stepSleepMs, myEpoch)) {
+                cancelAutomatedGestureIfNeeded(downTime, lastX, lastY, targetDisp);
                 return false;
             }
+            boolean abortNow = false;
+            boolean needCancelNow = false;
+            synchronized (activeGestureLock) {
+                if (isGestureAborted(myEpoch) || autoGestureCancelEmitted) {
+                    abortNow = true;
+                    needCancelNow = !autoGestureCancelEmitted;
+                    autoGestureCancelEmitted = true;
+                    autoGestureActive = false;
+                    autoGestureDownTime = -1L;
+                } else {
+                    autoGestureLastX = cx;
+                    autoGestureLastY = cy;
+                }
+            }
+            if (abortNow) {
+                if (needCancelNow) {
+                    emitTouchCancelEvent(downTime, lastX, lastY, targetDisp);
+                }
+                return false;
+            }
+            lastX = cx;
+            lastY = cy;
             long evTime = Math.max(downTime, SystemClock.uptimeMillis());
             MotionEvent move = MotionEvent.obtain(downTime, evTime, MotionEvent.ACTION_MOVE, cx, cy, 0);
             move.setSource(InputDevice.SOURCE_TOUCHSCREEN);
-            applyDisplayId(move, dispId);
+            applyDisplayId(move, targetDisp);
             this.uiAutomation.injectInputEvent(move, false);
             move.recycle();
+        }
+
+        boolean shouldFinishUp;
+        boolean needCancel = false;
+        synchronized (activeGestureLock) {
+            if (isGestureAborted(myEpoch) || autoGestureCancelEmitted) {
+                shouldFinishUp = false;
+                needCancel = !autoGestureCancelEmitted;
+                autoGestureCancelEmitted = true;
+            } else {
+                shouldFinishUp = true;
+            }
+            autoGestureActive = false;
+            autoGestureDownTime = -1L;
+        }
+        if (!shouldFinishUp) {
+            if (needCancel) {
+                emitTouchCancelEvent(downTime, lastX, lastY, targetDisp);
+            }
+            return false;
         }
 
         long upTime = Math.max(downTime, SystemClock.uptimeMillis());
         MotionEvent up = MotionEvent.obtain(downTime, upTime, MotionEvent.ACTION_UP, x2, y2, 0);
         up.setSource(InputDevice.SOURCE_TOUCHSCREEN);
-        applyDisplayId(up, dispId);
+        applyDisplayId(up, targetDisp);
         boolean ok = this.uiAutomation.injectInputEvent(up, true);
         up.recycle();
         return ok;
@@ -1005,23 +1497,38 @@ public final class CompatBridge {
     }
 
     public boolean injectKeyCode(int keyCode) {
-        long now = SystemClock.uptimeMillis();
-        KeyEvent down = new KeyEvent(now, now, KeyEvent.ACTION_DOWN, keyCode, 0, 0,
+        return injectKeyCode(keyCode, 0, -1);
+    }
+
+    public boolean injectKeyCode(int keyCode, int metaState) {
+        return injectKeyCode(keyCode, metaState, -1);
+    }
+
+    public boolean injectKeyCode(int keyCode, int metaState, int dispId) {
+        int normalizedMeta = metaState != 0 ? KeyEvent.normalizeMetaState(metaState) : 0;
+        long downTime = SystemClock.uptimeMillis();
+        KeyEvent down = new KeyEvent(downTime, downTime, KeyEvent.ACTION_DOWN, keyCode, 0, normalizedMeta,
                 KeyCharacterMap.VIRTUAL_KEYBOARD, 0, 0, InputDevice.SOURCE_KEYBOARD);
+        applyDisplayId(down, dispId);
         boolean ok1 = this.uiAutomation.injectInputEvent(down, true);
-        KeyEvent up = new KeyEvent(now, Math.max(now, SystemClock.uptimeMillis()), KeyEvent.ACTION_UP, keyCode, 0, 0,
-                KeyCharacterMap.VIRTUAL_KEYBOARD, 0, 0, InputDevice.SOURCE_KEYBOARD);
+        KeyEvent up = new KeyEvent(downTime, Math.max(downTime, SystemClock.uptimeMillis()), KeyEvent.ACTION_UP,
+                keyCode, 0, normalizedMeta, KeyCharacterMap.VIRTUAL_KEYBOARD, 0, 0, InputDevice.SOURCE_KEYBOARD);
+        applyDisplayId(up, dispId);
         boolean ok2 = this.uiAutomation.injectInputEvent(up, true);
         return ok1 && ok2;
     }
 
     /**
      * Injects UTF-8 text at the current cursor position (used by Live Deck keyboard / IME / paste).
-     * Uses virtual KeyEvents for pure ASCII chunks (fast, preserves clipboard) and falls back to
-     * clipboard + KEYCODE_PASTE (279) for Unicode/CJK/emoji/newlines, or focused editable node append.
+     * Uses virtual KeyEvents for pure ASCII chunks (fast, preserves clipboard; aborts on first
+     * rejected event without duplicating prefixes), falls back to clipboard + KEYCODE_PASTE (279)
+     * while preserving & restoring prior clipboard text, or inserts at the current selection in
+     * the focused editable node.
      */
     public boolean injectTextAtFocus(String text) {
         if (text == null || text.isEmpty()) return true;
+
+        int targetDisp = resolveActiveDisplayId(-1);
 
         // Fast path for short printable ASCII via KeyCharacterMap (does not clobber user clipboard)
         boolean allPrintableAscii = text.length() <= 32;
@@ -1039,35 +1546,143 @@ public final class CompatBridge {
                 KeyCharacterMap kcm = KeyCharacterMap.load(KeyCharacterMap.VIRTUAL_KEYBOARD);
                 KeyEvent[] events = kcm.getEvents(text.toCharArray());
                 if (events != null && events.length > 0) {
-                    boolean allOk = true;
+                    boolean anyCharInjected = false;
+                    boolean rejected = false;
+                    List<KeyEvent> heldModifiers = new ArrayList<>(4);
                     for (KeyEvent ev : events) {
+                        applyDisplayId(ev, targetDisp);
                         if (!this.uiAutomation.injectInputEvent(ev, true)) {
-                            allOk = false;
+                            rejected = true;
+                            break;
+                        }
+                        int kc = ev.getKeyCode();
+                        if (KeyEvent.isModifierKey(kc)) {
+                            if (ev.getAction() == KeyEvent.ACTION_DOWN) {
+                                heldModifiers.add(ev);
+                            } else if (ev.getAction() == KeyEvent.ACTION_UP) {
+                                for (int m = heldModifiers.size() - 1; m >= 0; m--) {
+                                    if (heldModifiers.get(m).getKeyCode() == kc) {
+                                        heldModifiers.remove(m);
+                                        break;
+                                    }
+                                }
+                            }
+                        } else {
+                            anyCharInjected = true;
                         }
                     }
-                    if (allOk) return true;
+                    if (!rejected) {
+                        return true;
+                    }
+                    // Release any held modifier keys before returning or falling back
+                    for (int m = heldModifiers.size() - 1; m >= 0; m--) {
+                        KeyEvent downMod = heldModifiers.get(m);
+                        long upNow = Math.max(downMod.getDownTime(), SystemClock.uptimeMillis());
+                        KeyEvent upMod = new KeyEvent(downMod.getDownTime(), upNow, KeyEvent.ACTION_UP,
+                                downMod.getKeyCode(), 0, 0, downMod.getDeviceId(), downMod.getScanCode(),
+                                downMod.getFlags(), downMod.getSource());
+                        applyDisplayId(upMod, targetDisp);
+                        try {
+                            this.uiAutomation.injectInputEvent(upMod, true);
+                        } catch (Throwable ignored2) {}
+                    }
+                    if (anyCharInjected) {
+                        // At least one character was injected; abort instead of replaying full text via paste
+                        return false;
+                    }
                 }
             } catch (Throwable ignored) {}
         }
 
-        // Universal Unicode / CJK / IME / multiline path: clipboard + KEYCODE_PASTE (279)
-        if (setClipboardText(text)) {
-            if (injectKeyCode(279)) { // KeyEvent.KEYCODE_PASTE
-                return true;
+        // Universal Unicode / CJK / IME / multiline path serialized on CLIPBOARD_LOCK:
+        // save full ClipData -> set temp payload -> KEYCODE_PASTE (explicit displayId) -> conditional restore
+        synchronized (CLIPBOARD_LOCK) {
+            ClipboardReadResult priorClip = getClipboardDetailedLocked();
+            boolean hadPriorContent = priorClip.ok
+                    && (priorClip.rawClip != null || !priorClip.text.isEmpty() || priorClip.hasNonText);
+            boolean shouldAttemptRestore = priorClip.ok
+                    && (priorClip.rawClip != null
+                        || (!priorClip.hasNonText && !text.equals(priorClip.text)));
+            String tempLabel = "droiddom_paste_" + SystemClock.elapsedRealtimeNanos();
+            ClipData tempClip = ClipData.newPlainText(tempLabel, text);
+            if (setPrimaryClipLocked(tempClip)) {
+                boolean pasted = false;
+                try {
+                    pasted = injectKeyCode(279, 0, targetDisp); // KeyEvent.KEYCODE_PASTE
+                    if (pasted && shouldAttemptRestore) {
+                        // Brief settle so the target app finishes reading clipboard asynchronously
+                        sleepQuietly(120L);
+                    }
+                } finally {
+                    if (shouldAttemptRestore) {
+                        // Restore ONLY if current clipboard still holds our temporary paste payload
+                        // so concurrent user copies are never clobbered, and NEVER wipe non-text with "".
+                        ClipboardReadResult currentClip = getClipboardDetailedLocked();
+                        boolean stillOurs = currentClip.ok
+                                && !currentClip.hasNonText
+                                && text.equals(currentClip.text)
+                                && (tempLabel.equals(currentClip.label)
+                                    || currentClip.label.isEmpty());
+                        if (stillOurs) {
+                            if (priorClip.rawClip != null) {
+                                setPrimaryClipLocked(priorClip.rawClip);
+                            } else if (!priorClip.hasNonText) {
+                                if (!priorClip.text.isEmpty()) {
+                                    setClipboardTextLocked(priorClip.text);
+                                } else if (!hadPriorContent) {
+                                    clearPrimaryClipOrEmptyLocked();
+                                }
+                            }
+                        }
+                    }
+                }
+                if (pasted) {
+                    return true;
+                }
             }
         }
 
-        // Final fallback: find currently input-focused editable node and append via ACTION_SET_TEXT
+        // Final fallback: find currently input-focused editable node and insert at current selection
+        AccessibilityNodeInfo focused = null;
         try {
-            AccessibilityNodeInfo focused = this.uiAutomation.findFocus(AccessibilityNodeInfo.FOCUS_INPUT);
+            focused = this.uiAutomation.findFocus(AccessibilityNodeInfo.FOCUS_INPUT);
             if (focused != null && focused.isEditable()) {
                 CharSequence existing = focused.getText();
-                String combined = (existing != null ? existing.toString() : "") + text;
+                String cur = existing != null ? existing.toString() : "";
+                int len = cur.length();
+                int selStart = focused.getTextSelectionStart();
+                int selEnd = focused.getTextSelectionEnd();
+                String updated;
+                int newCaret;
+                if (selStart >= 0 && selEnd >= 0) {
+                    int lo = Math.max(0, Math.min(len, Math.min(selStart, selEnd)));
+                    int hi = Math.max(0, Math.min(len, Math.max(selStart, selEnd)));
+                    updated = cur.substring(0, lo) + text + cur.substring(hi);
+                    newCaret = lo + text.length();
+                } else if (selStart >= 0 && selStart <= len) {
+                    updated = cur.substring(0, selStart) + text + cur.substring(selStart);
+                    newCaret = selStart + text.length();
+                } else {
+                    updated = cur + text;
+                    newCaret = updated.length();
+                }
                 Bundle args = new Bundle();
-                args.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, combined);
-                return focused.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args);
+                args.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, updated);
+                boolean setOk = focused.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args);
+                if (setOk) {
+                    try {
+                        Bundle selArgs = new Bundle();
+                        selArgs.putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, newCaret);
+                        selArgs.putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, newCaret);
+                        focused.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, selArgs);
+                    } catch (Throwable ignored2) {}
+                }
+                return setOk;
             }
-        } catch (Throwable ignored) {}
+        } catch (Throwable ignored) {
+        } finally {
+            TreeCollector.safeRecycle(focused);
+        }
 
         return false;
     }
@@ -1078,29 +1693,129 @@ public final class CompatBridge {
      * clicks/focuses the element first to materialize the InputConnection, waits 45ms, and retries.
      */
     public boolean setNodeTextSmart(AccessibilityNodeInfo node, String text) {
+        return setNodeTextSmart(node, text, this.lastActiveDisplayId);
+    }
+
+    public boolean setNodeTextSmart(AccessibilityNodeInfo node, String text, int dispId) {
+        return setNodeTextSmartChecked(node, text, dispId, null, null, 0L, null) == SET_TEXT_OK;
+    }
+
+    /**
+     * Epoch-fenced variant of setNodeTextSmart: before falling back to coordinate injectTap or retrying
+     * ACTION_SET_TEXT, re-verifies under synchronized(collector) that snapshot epoch & display still match.
+     * Returns SET_TEXT_OK (1), SET_TEXT_FAILED (0), or SET_TEXT_STALE (-1).
+     */
+    public int setNodeTextSmartChecked(
+            AccessibilityNodeInfo node,
+            String text,
+            int dispId,
+            TreeCollector.LiveNode liveNode,
+            TreeCollector collector,
+            long expectedEpoch,
+            Object inputLock
+    ) {
         Bundle args = new Bundle();
         args.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text);
         node.performAction(AccessibilityNodeInfo.ACTION_FOCUS);
         if (node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) {
-            return true;
+            return SET_TEXT_OK;
+        }
+        // Re-verify epoch/display before fallback click or coordinate tap
+        if (collector != null && expectedEpoch > 0L) {
+            synchronized (collector) {
+                if (collector.getEpoch() != expectedEpoch
+                        || (liveNode != null && !collector.isDisplayCurrent(liveNode))) {
+                    return SET_TEXT_STALE;
+                }
+            }
         }
         // Fallback for Flutter TextInputPlugin & Chromium WebView inputs that require active focus first
         if (!node.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
             Rect r = new Rect();
             node.getBoundsInScreen(r);
-            injectTap(r.exactCenterX(), r.exactCenterY());
+            if (inputLock != null) {
+                synchronized (inputLock) {
+                    if (collector != null && expectedEpoch > 0L) {
+                        synchronized (collector) {
+                            if (collector.getEpoch() != expectedEpoch
+                                    || (liveNode != null && !collector.isDisplayCurrent(liveNode))) {
+                                return SET_TEXT_STALE;
+                            }
+                        }
+                    }
+                    injectTap(r.exactCenterX(), r.exactCenterY(), dispId);
+                }
+            } else {
+                if (collector != null && expectedEpoch > 0L) {
+                    synchronized (collector) {
+                        if (collector.getEpoch() != expectedEpoch
+                                || (liveNode != null && !collector.isDisplayCurrent(liveNode))) {
+                            return SET_TEXT_STALE;
+                        }
+                    }
+                }
+                injectTap(r.exactCenterX(), r.exactCenterY(), dispId);
+            }
         }
         try {
             Thread.sleep(45);
-        } catch (InterruptedException ignored) {}
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+        if (collector != null && expectedEpoch > 0L) {
+            synchronized (collector) {
+                if (collector.getEpoch() != expectedEpoch
+                        || (liveNode != null && !collector.isDisplayCurrent(liveNode))) {
+                    return SET_TEXT_STALE;
+                }
+            }
+        }
         node.refresh();
-        return node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args);
+        return node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args) ? SET_TEXT_OK : SET_TEXT_FAILED;
+    }
+
+    private static Object getPowerManagerService() {
+        Object pm = sPowerManager;
+        if (pm != null) return pm;
+        synchronized (CompatBridge.class) {
+            pm = sPowerManager;
+            if (pm != null) return pm;
+            try {
+                Class<?> smCls = Class.forName("android.os.ServiceManager");
+                Object pmBinder = smCls.getMethod("getService", String.class).invoke(null, "power");
+                if (pmBinder == null) return null;
+                Class<?> ipmStub = Class.forName("android.os.IPowerManager$Stub");
+                pm = ipmStub.getMethod("asInterface", IBinder.class).invoke(null, pmBinder);
+                if (pm != null) {
+                    Class<?> pmCls = pm.getClass();
+                    if (mIsInteractive == null) {
+                        try {
+                            mIsInteractive = pmCls.getMethod("isInteractive");
+                        } catch (Throwable ignored) {}
+                    }
+                    if (mPmWakeUp4 == null) {
+                        try {
+                            mPmWakeUp4 = pmCls.getMethod("wakeUp", long.class, int.class, String.class, String.class);
+                        } catch (Throwable ignored) {}
+                    }
+                    if (mPmWakeUp3 == null) {
+                        try {
+                            mPmWakeUp3 = pmCls.getMethod("wakeUp", long.class, String.class, String.class);
+                        } catch (Throwable ignored) {}
+                    }
+                    sPowerManager = pm;
+                }
+            } catch (Throwable ignored) {}
+            return sPowerManager;
+        }
     }
 
     public static boolean isScreenInteractive() {
-        if (sPowerManager != null && mIsInteractive != null) {
+        Object pm = getPowerManagerService();
+        Method isInt = mIsInteractive;
+        if (pm != null && isInt != null) {
             try {
-                Object v = mIsInteractive.invoke(sPowerManager);
+                Object v = isInt.invoke(pm);
                 if (v instanceof Boolean) return (Boolean) v;
             } catch (Throwable ignored) {}
         }
@@ -1113,7 +1828,7 @@ public final class CompatBridge {
 
     public boolean isScreenPowerOff() {
         synchronized (displayPowerLock) {
-            return !this.poweredOffDisplays.isEmpty();
+            return !this.poweredOffPanels.isEmpty();
         }
     }
 
@@ -1133,7 +1848,7 @@ public final class CompatBridge {
 
     public void renewDisplayPowerLease() {
         synchronized (displayPowerLock) {
-            if (!this.poweredOffDisplays.isEmpty()) {
+            if (!this.poweredOffPanels.isEmpty()) {
                 renewDisplayPowerLeaseLocked();
             }
         }
@@ -1149,7 +1864,7 @@ public final class CompatBridge {
 
     public boolean isDisplayPowerLeaseExpired() {
         synchronized (displayPowerLock) {
-            if (this.poweredOffDisplays.isEmpty()) return false;
+            if (this.poweredOffPanels.isEmpty()) return false;
             long deadline = this.powerOffLeaseDeadlineMs;
             return deadline > 0L && SystemClock.elapsedRealtime() >= deadline;
         }
@@ -1187,21 +1902,21 @@ public final class CompatBridge {
         return root.getClass().getSimpleName() + (msg != null && !msg.isEmpty() ? ": " + msg : "");
     }
 
-    private static void loadAndroidServersLibrary(Class<?> displayControlCls) {
+    private static boolean loadAndroidServersLibrary(Class<?> displayControlCls) {
         Runtime rt = Runtime.getRuntime();
         // Path 1 (scrcpy Android 14..17): Runtime.loadLibrary0(Class<?>, String)
         try {
             Method m = Runtime.class.getDeclaredMethod("loadLibrary0", Class.class, String.class);
             m.setAccessible(true);
             m.invoke(rt, displayControlCls, "android_servers");
-            return;
+            return true;
         } catch (Throwable ignored) {}
         // Path 2: Runtime.loadLibrary0(ClassLoader, String)
         try {
             Method m = Runtime.class.getDeclaredMethod("loadLibrary0", ClassLoader.class, String.class);
             m.setAccessible(true);
             m.invoke(rt, displayControlCls.getClassLoader(), "android_servers");
-            return;
+            return true;
         } catch (Throwable ignored) {}
         // Path 3: Runtime.loadLibrary0(ClassLoader, Class<?>, String)
         try {
@@ -1209,20 +1924,43 @@ public final class CompatBridge {
                     "loadLibrary0", ClassLoader.class, Class.class, String.class);
             m.setAccessible(true);
             m.invoke(rt, displayControlCls.getClassLoader(), displayControlCls, "android_servers");
-            return;
+            return true;
         } catch (Throwable ignored) {}
         // Path 4: direct System.loadLibrary fallback
         try {
             System.loadLibrary("android_servers");
+            return true;
         } catch (Throwable ignored) {}
+        return false;
+    }
+
+    /**
+     * Loads libandroid_servers.so for a candidate DisplayControl class and verifies JNI binding
+     * with a benign getPhysicalDisplayIds() probe before caching. Returns false if load/probe fails
+     * so loadDisplayControlClass() cleanly falls through to ClassLoaderFactory / PathClassLoader.
+     */
+    private static boolean verifyDisplayControlCandidate(Class<?> dcCls) {
+        if (dcCls == null) return false;
+        boolean libLoaded = loadAndroidServersLibrary(dcCls);
+        Method getIds = findMethodAccessible(dcCls, "getPhysicalDisplayIds");
+        if (getIds != null) {
+            try {
+                Object res = getIds.invoke(null);
+                return res instanceof long[];
+            } catch (Throwable ignored) {
+                return false;
+            }
+        }
+        return libLoaded && findMethodAccessible(dcCls, "setDisplayPowerMode", IBinder.class, int.class) != null;
     }
 
     private static Class<?> loadDisplayControlClass() {
         // 1. Already visible in system/boot classloader
         try {
             Class<?> dcCls = Class.forName("com.android.server.display.DisplayControl");
-            loadAndroidServersLibrary(dcCls);
-            return dcCls;
+            if (verifyDisplayControlCandidate(dcCls)) {
+                return dcCls;
+            }
         } catch (Throwable ignored) {}
 
         // 2. Android 14..17 (API 34+): ClassLoaderFactory.createClassLoader for /system/framework/services.jar
@@ -1247,8 +1985,9 @@ public final class CompatBridge {
             );
             if (cl != null) {
                 Class<?> dcCls = cl.loadClass("com.android.server.display.DisplayControl");
-                loadAndroidServersLibrary(dcCls);
-                return dcCls;
+                if (verifyDisplayControlCandidate(dcCls)) {
+                    return dcCls;
+                }
             }
         } catch (Throwable ignored) {}
 
@@ -1261,11 +2000,27 @@ public final class CompatBridge {
                     ClassLoader.getSystemClassLoader()
             );
             Class<?> dcCls = cl.loadClass("com.android.server.display.DisplayControl");
-            loadAndroidServersLibrary(dcCls);
-            return dcCls;
+            if (verifyDisplayControlCandidate(dcCls)) {
+                return dcCls;
+            }
         } catch (Throwable ignored) {}
 
         return null;
+    }
+
+    private static void ensureDisplayControlLoaded() {
+        if (sDisplayControlLoadAttempted) return;
+        synchronized (DISPLAY_POWER_INIT_LOCK) {
+            if (sDisplayControlLoadAttempted) return;
+            sDisplayControlLoadAttempted = true;
+            Class<?> dcCls = loadDisplayControlClass();
+            if (dcCls != null) {
+                sDisplayControlClass = dcCls;
+                mDcGetPhysicalDisplayIds = findMethodAccessible(dcCls, "getPhysicalDisplayIds");
+                mDcGetPhysicalDisplayToken = findMethodAccessible(dcCls, "getPhysicalDisplayToken", long.class);
+                mDcSetDisplayPowerMode = findMethodAccessible(dcCls, "setDisplayPowerMode", IBinder.class, int.class);
+            }
+        }
     }
 
     private static void ensureDisplayPowerReflection() {
@@ -1281,16 +2036,11 @@ public final class CompatBridge {
                 mScGetBuiltInDisplay = findMethodAccessible(scCls, "getBuiltInDisplay", int.class);
             } catch (Throwable ignored) {}
 
-            // On Android 14+ (API 34+), or if SurfaceControl lacks physical token methods, load DisplayControl
+            // On Android 14+ (API 34+), or if SurfaceControl lacks power/token methods, load DisplayControl
             if (Build.VERSION.SDK_INT >= 34
+                    || mScSetDisplayPowerMode == null
                     || (mScGetPhysicalDisplayIds == null && mScGetInternalDisplayToken == null)) {
-                Class<?> dcCls = loadDisplayControlClass();
-                if (dcCls != null) {
-                    sDisplayControlClass = dcCls;
-                    mDcGetPhysicalDisplayIds = findMethodAccessible(dcCls, "getPhysicalDisplayIds");
-                    mDcGetPhysicalDisplayToken = findMethodAccessible(dcCls, "getPhysicalDisplayToken", long.class);
-                    mDcSetDisplayPowerMode = findMethodAccessible(dcCls, "setDisplayPowerMode", IBinder.class, int.class);
-                }
+                ensureDisplayControlLoaded();
             }
             sDisplayPowerInitDone = true;
         }
@@ -1379,52 +2129,143 @@ public final class CompatBridge {
         return null;
     }
 
-    public static IBinder resolvePhysicalDisplayToken(int displayId) {
+    private int countNonVirtualDisplays() {
+        int[] ids = getDisplayIds();
+        int count = 0;
+        for (int id : ids) {
+            if (!isMirrorVirtualDisplay(id) && !isVirtualDisplay(id)) {
+                count++;
+            }
+        }
+        return count;
+    }
+
+    private static PhysicalDisplayTarget resolvePhysicalDisplayTarget(
+            int displayId,
+            int nonVirtualDisplayCount,
+            String[] errOut
+    ) {
         ensureDisplayPowerReflection();
-        // 1. Exact physical ID mapped from live DisplayInfo (REQUIRED for non-default displayId > 0)
+        // 1. Exact physical ID mapped from live DisplayInfo (REQUIRED for non-default or multi-panel devices)
         Long physId = extractPhysicalDisplayIdFromInfo(displayId);
         if (physId != null) {
             IBinder tok = getPhysicalDisplayTokenById(physId);
-            if (tok != null) return tok;
-            if (displayId > 0) {
-                return null;
+            if (tok != null) {
+                return new PhysicalDisplayTarget("phys:" + physId, physId, tok, displayId);
             }
-        } else if (displayId > 0) {
-            // Never guess ids[displayId] or ids[0] for an unmapped non-default display
+            if (errOut != null && errOut.length > 0) {
+                errOut[0] = "Physical display token lookup failed for display " + displayId
+                        + " (physId=" + physId + ", sdk=" + Build.VERSION.SDK_INT
+                        + ", dc=" + (sDisplayControlClass != null) + ")";
+            }
             return null;
         }
-        // 2. Default display (displayId <= 0): enumerate physical display IDs
+        if (displayId > 0) {
+            // Never guess ids[displayId] or ids[0] for an unmapped non-default display
+            if (errOut != null && errOut.length > 0) {
+                errOut[0] = "No exact physical display mapping found for non-default display "
+                        + displayId + " (sdk=" + Build.VERSION.SDK_INT + ")";
+            }
+            return null;
+        }
+        // 2. Default display (displayId <= 0): allow fallback ONLY when physical panel mapping is unambiguous
         long[] ids = getPhysicalDisplayIds();
         if (ids != null && ids.length > 0) {
+            if (ids.length > 1) {
+                if (errOut != null && errOut.length > 0) {
+                    errOut[0] = "Ambiguous physical display mapping for display " + displayId
+                            + " (" + ids.length + " physical panels found without DisplayInfo mapping)";
+                }
+                return null;
+            }
             IBinder tok = getPhysicalDisplayTokenById(ids[0]);
-            if (tok != null) return tok;
+            if (tok != null) {
+                return new PhysicalDisplayTarget("phys:" + ids[0], ids[0], tok, displayId);
+            }
         }
-        // 3. Android 10..13 fallback: SurfaceControl.getInternalDisplayToken()
+        if (nonVirtualDisplayCount > 1) {
+            if (errOut != null && errOut.length > 0) {
+                errOut[0] = "Ambiguous physical display mapping for display " + displayId
+                        + " (" + nonVirtualDisplayCount + " logical displays without physical ID mapping)";
+            }
+            return null;
+        }
+        // 3. Android 10..13 single-panel fallback: SurfaceControl.getInternalDisplayToken()
         if (mScGetInternalDisplayToken != null) {
             try {
                 Object tok = mScGetInternalDisplayToken.invoke(null);
-                if (tok instanceof IBinder) return (IBinder) tok;
+                if (tok instanceof IBinder) {
+                    IBinder b = (IBinder) tok;
+                    return new PhysicalDisplayTarget("internal:" + System.identityHashCode(b), null, b, displayId);
+                }
             } catch (Throwable ignored) {}
         }
-        // 4. Legacy fallback: SurfaceControl.getBuiltInDisplay(0)
+        // 4. Legacy single-panel fallback: SurfaceControl.getBuiltInDisplay(0)
         if (mScGetBuiltInDisplay != null) {
             try {
                 Object tok = mScGetBuiltInDisplay.invoke(null, 0);
-                if (tok instanceof IBinder) return (IBinder) tok;
+                if (tok instanceof IBinder) {
+                    IBinder b = (IBinder) tok;
+                    return new PhysicalDisplayTarget("builtin:0:" + System.identityHashCode(b), null, b, displayId);
+                }
             } catch (Throwable ignored) {}
+        }
+        if (errOut != null && errOut.length > 0) {
+            errOut[0] = "Cannot resolve physical display token for display "
+                    + displayId + " (sdk=" + Build.VERSION.SDK_INT
+                    + ", dc=" + (sDisplayControlClass != null) + ")";
         }
         return null;
     }
 
+    public static IBinder resolvePhysicalDisplayToken(int displayId) {
+        PhysicalDisplayTarget target = resolvePhysicalDisplayTarget(displayId, 1, null);
+        return target != null ? target.token : null;
+    }
+
     private static void invokeSetDisplayPowerModeRaw(IBinder token, int mode) throws Exception {
         ensureDisplayPowerReflection();
+        Throwable scErr = null;
+        Throwable dcErr = null;
+
         if (mScSetDisplayPowerMode != null) {
-            mScSetDisplayPowerMode.invoke(null, token, mode);
-            return;
+            try {
+                mScSetDisplayPowerMode.invoke(null, token, mode);
+                return;
+            } catch (Throwable t) {
+                scErr = t;
+            }
+        }
+
+        // Fall through to DisplayControl on invocation failure (not only NoSuchMethodException)
+        if (mDcSetDisplayPowerMode == null) {
+            ensureDisplayControlLoaded();
         }
         if (mDcSetDisplayPowerMode != null) {
-            mDcSetDisplayPowerMode.invoke(null, token, mode);
-            return;
+            try {
+                mDcSetDisplayPowerMode.invoke(null, token, mode);
+                return;
+            } catch (Throwable t) {
+                dcErr = t;
+            }
+        }
+
+        if (scErr != null && dcErr != null) {
+            throw new IllegalStateException(
+                    "SurfaceControl.setDisplayPowerMode failed (" + describeThrowableShort(scErr)
+                            + "); DisplayControl.setDisplayPowerMode failed (" + describeThrowableShort(dcErr) + ")",
+                    dcErr);
+        }
+        if (scErr != null) {
+            throw new IllegalStateException(
+                    "SurfaceControl.setDisplayPowerMode failed (" + describeThrowableShort(scErr)
+                            + "); DisplayControl.setDisplayPowerMode unavailable",
+                    scErr);
+        }
+        if (dcErr != null) {
+            throw new IllegalStateException(
+                    "DisplayControl.setDisplayPowerMode failed (" + describeThrowableShort(dcErr) + ")",
+                    dcErr);
         }
         throw new UnsupportedOperationException("setDisplayPowerMode method not found on SurfaceControl or DisplayControl");
     }
@@ -1432,72 +2273,160 @@ public final class CompatBridge {
     /**
      * Toggles physical panel power mode (POWER_MODE_OFF=0 / POWER_MODE_NORMAL=2) while keeping
      * Android interactive and SurfaceFlinger VirtualDisplay mirroring active.
-     * Tracks powered-off panels in poweredOffDisplays and removes entries ONLY on confirmed restore.
+     * Tracks powered-off panels by exact physical display ID / IBinder token in poweredOffPanels
+     * and removes entries ONLY on confirmed restore.
      */
     public boolean setDisplayPowerMode(int displayId, boolean on) {
         synchronized (displayPowerLock) {
             ensureDisplayPowerReflection();
             if (on && displayId < 0) {
-                if (!this.poweredOffDisplays.isEmpty()) {
+                if (!this.poweredOffPanels.isEmpty()) {
                     return restoreAllPoweredOffDisplays();
                 }
                 int targetDisp = resolveActiveDisplayId(-1);
                 return setSingleDisplayPowerModeLocked(targetDisp, true);
             }
+            if (on) {
+                // Explicit displayId >= 0 power-on: restore any tracked physical panel associated with
+                // this displayId (even if foldable/external remapping changed logical -> physical mapping).
+                String[] errOut = new String[1];
+                PhysicalDisplayTarget liveTarget = hasDisplay(displayId)
+                        ? resolvePhysicalDisplayTarget(displayId, countNonVirtualDisplays(), errOut)
+                        : null;
+                List<PhysicalDisplayTarget> matchedTracked = new ArrayList<>();
+                for (PhysicalDisplayTarget entry : this.poweredOffPanels.values()) {
+                    if (entry.logicalDisplayId == displayId
+                            || (liveTarget != null && entry.key.equals(liveTarget.key))) {
+                        matchedTracked.add(entry);
+                    }
+                }
+                if (!matchedTracked.isEmpty()) {
+                    boolean allOk = true;
+                    String firstErr = null;
+                    boolean liveAlreadyRestored = false;
+                    for (PhysicalDisplayTarget entry : matchedTracked) {
+                        if (liveTarget != null && entry.key.equals(liveTarget.key)) {
+                            liveAlreadyRestored = true;
+                        }
+                        if (!restoreTrackedPanelLocked(entry)) {
+                            allOk = false;
+                            if (firstErr == null) firstErr = this.lastDisplayPowerError;
+                        }
+                    }
+                    if (liveTarget != null && !liveAlreadyRestored) {
+                        try {
+                            invokeSetDisplayPowerModeRaw(liveTarget.token, POWER_MODE_NORMAL);
+                        } catch (Throwable t) {
+                            allOk = false;
+                            if (firstErr == null) {
+                                firstErr = "setDisplayPowerMode(on, display=" + displayId
+                                        + ") failed: " + describeThrowableShort(t);
+                            }
+                        }
+                    }
+                    if (firstErr != null) {
+                        this.lastDisplayPowerError = firstErr;
+                    }
+                    return allOk;
+                }
+                if (!hasDisplay(displayId)) {
+                    this.lastDisplayPowerError = "DISPLAY_NOT_FOUND: display " + displayId + " is not present";
+                    return false;
+                }
+                return setSingleDisplayPowerModeLocked(displayId, true);
+            }
+            if (displayId >= 0 && !hasDisplay(displayId)) {
+                this.lastDisplayPowerError = "DISPLAY_NOT_FOUND: display " + displayId + " is not present";
+                return false;
+            }
             int targetDisp = displayId >= 0 ? displayId : resolveActiveDisplayId(-1);
-            return setSingleDisplayPowerModeLocked(targetDisp, on);
+            return setSingleDisplayPowerModeLocked(targetDisp, false);
         }
     }
 
     private boolean setSingleDisplayPowerModeLocked(int targetDisp, boolean on) {
-        IBinder token = resolvePhysicalDisplayToken(targetDisp);
-        if (token == null) {
-            if (targetDisp > 0) {
-                this.lastDisplayPowerError = "No exact physical display mapping found for non-default display "
-                        + targetDisp + " (sdk=" + Build.VERSION.SDK_INT + ")";
-            } else {
-                this.lastDisplayPowerError = "Cannot resolve physical display token for display "
-                        + targetDisp + " (sdk=" + Build.VERSION.SDK_INT
-                        + ", dc=" + (sDisplayControlClass != null) + ")";
-            }
+        String[] errOut = new String[1];
+        PhysicalDisplayTarget target = resolvePhysicalDisplayTarget(targetDisp, countNonVirtualDisplays(), errOut);
+        if (target == null) {
+            this.lastDisplayPowerError = errOut[0] != null
+                    ? errOut[0]
+                    : ("Cannot resolve physical display token for display " + targetDisp);
             return false;
         }
         int mode = on ? POWER_MODE_NORMAL : POWER_MODE_OFF;
         try {
-            invokeSetDisplayPowerModeRaw(token, mode);
+            invokeSetDisplayPowerModeRaw(target.token, mode);
             this.lastDisplayPowerError = null;
             if (!on) {
-                this.poweredOffDisplays.add(targetDisp);
+                this.poweredOffPanels.put(target.key, target);
                 renewDisplayPowerLeaseLocked();
             } else {
-                this.poweredOffDisplays.remove(targetDisp);
-                if (this.poweredOffDisplays.isEmpty()) {
+                this.poweredOffPanels.remove(target.key);
+                if (this.poweredOffPanels.isEmpty()) {
                     this.powerOffLeaseDeadlineMs = 0L;
                 }
             }
             return true;
         } catch (Throwable t) {
             this.lastDisplayPowerError = "setDisplayPowerMode(" + (on ? "on" : "off")
-                    + ", display=" + targetDisp + ") failed: " + describeThrowableShort(t);
+                    + ", display=" + targetDisp + ", panel=" + target.key
+                    + ") failed: " + describeThrowableShort(t);
             return false;
         }
     }
 
+    private boolean restoreTrackedPanelLocked(PhysicalDisplayTarget entry) {
+        Throwable firstErr = null;
+        if (entry.physicalId != null) {
+            IBinder freshToken = getPhysicalDisplayTokenById(entry.physicalId);
+            if (freshToken != null) {
+                try {
+                    invokeSetDisplayPowerModeRaw(freshToken, POWER_MODE_NORMAL);
+                    this.poweredOffPanels.remove(entry.key);
+                    if (this.poweredOffPanels.isEmpty()) {
+                        this.powerOffLeaseDeadlineMs = 0L;
+                    }
+                    this.lastDisplayPowerError = null;
+                    return true;
+                } catch (Throwable t) {
+                    firstErr = t;
+                }
+            }
+        }
+        if (entry.token != null) {
+            try {
+                invokeSetDisplayPowerModeRaw(entry.token, POWER_MODE_NORMAL);
+                this.poweredOffPanels.remove(entry.key);
+                if (this.poweredOffPanels.isEmpty()) {
+                    this.powerOffLeaseDeadlineMs = 0L;
+                }
+                this.lastDisplayPowerError = null;
+                return true;
+            } catch (Throwable t) {
+                if (firstErr == null) firstErr = t;
+            }
+        }
+        this.lastDisplayPowerError = "setDisplayPowerMode(on, display=" + entry.logicalDisplayId
+                + ", panel=" + entry.key + ") failed: "
+                + (firstErr != null ? describeThrowableShort(firstErr) : "missing physical display token");
+        return false;
+    }
+
     /**
-     * Restores every display currently tracked in poweredOffDisplays.
-     * Entries are removed ONLY when setDisplayPowerMode(id, true) succeeds.
-     * Returns true iff all tracked displays were restored cleanly.
+     * Restores every physical panel currently tracked in poweredOffPanels by its exact physical ID / token.
+     * Entries are removed ONLY when POWER_MODE_NORMAL succeeds.
+     * Returns true iff all tracked panels were restored cleanly.
      */
     public boolean restoreAllPoweredOffDisplays() {
         synchronized (displayPowerLock) {
-            if (this.poweredOffDisplays.isEmpty()) {
+            if (this.poweredOffPanels.isEmpty()) {
                 this.powerOffLeaseDeadlineMs = 0L;
                 return true;
             }
-            List<Integer> snapshot = new ArrayList<>(this.poweredOffDisplays);
+            List<PhysicalDisplayTarget> snapshot = new ArrayList<>(this.poweredOffPanels.values());
             String firstErr = null;
-            for (int dispId : snapshot) {
-                if (!setSingleDisplayPowerModeLocked(dispId, true)) {
+            for (PhysicalDisplayTarget entry : snapshot) {
+                if (!restoreTrackedPanelLocked(entry)) {
                     if (firstErr == null) {
                         firstErr = this.lastDisplayPowerError;
                     }
@@ -1506,7 +2435,7 @@ public final class CompatBridge {
             if (firstErr != null) {
                 this.lastDisplayPowerError = firstErr;
             }
-            if (this.poweredOffDisplays.isEmpty()) {
+            if (this.poweredOffPanels.isEmpty()) {
                 this.powerOffLeaseDeadlineMs = 0L;
                 return true;
             }
@@ -1520,6 +2449,53 @@ public final class CompatBridge {
      */
     public void restoreDisplayPowerIfOff() {
         restoreAllPoweredOffDisplays();
+    }
+
+    public boolean isRotationFrozen(int displayId) {
+        int targetDisp = displayId >= 0 ? displayId : resolveActiveDisplayId(-1);
+        if (sWindowManager != null) {
+            if (mWmIsDisplayRotationFrozen != null) {
+                try {
+                    Object v = mWmIsDisplayRotationFrozen.invoke(sWindowManager, targetDisp);
+                    if (v instanceof Boolean) return (Boolean) v;
+                } catch (Throwable ignored) {}
+            }
+            if (targetDisp == 0 && mWmIsRotationFrozen != null) {
+                try {
+                    Object v = mWmIsRotationFrozen.invoke(sWindowManager);
+                    if (v instanceof Boolean) return (Boolean) v;
+                } catch (Throwable ignored) {}
+            }
+        }
+        return this.rotationFrozenByDroidDom;
+    }
+
+    public boolean isRotationFrozenByDroidDom() {
+        return this.rotationFrozenByDroidDom;
+    }
+
+    /**
+     * Restores automatic display rotation on every display explicitly frozen by DroidDOM.
+     * Safe to invoke multiple times from close(), clean shutdown, and shutdown hook.
+     */
+    public void restoreRotationIfFrozenByDroidDom() {
+        List<Integer> toThaw;
+        synchronized (rotationLock) {
+            if (!this.rotationFrozenByDroidDom && this.frozenRotationDisplays.isEmpty()) {
+                return;
+            }
+            toThaw = new ArrayList<>(this.frozenRotationDisplays);
+            if (toThaw.isEmpty()) {
+                toThaw.add(0);
+            }
+            this.frozenRotationDisplays.clear();
+            this.rotationFrozenByDroidDom = false;
+        }
+        for (int dispId : toThaw) {
+            try {
+                thawDisplayRotation(dispId);
+            } catch (Throwable ignored) {}
+        }
     }
 
     /**
@@ -1538,6 +2514,13 @@ public final class CompatBridge {
             if (!thawDisplayRotation(dispId)) {
                 this.lastRotateError = "Failed to thaw rotation on display " + dispId;
                 return -1;
+            }
+            synchronized (rotationLock) {
+                this.frozenRotationDisplays.remove(dispId);
+                if (dispId <= 0) {
+                    this.frozenRotationDisplays.clear();
+                }
+                this.rotationFrozenByDroidDom = !this.frozenRotationDisplays.isEmpty();
             }
             this.lastRotateError = null;
             int[] metrics = getDisplayMetrics(dispId);
@@ -1571,6 +2554,10 @@ public final class CompatBridge {
         if (!freezeDisplayRotation(dispId, targetRot)) {
             this.lastRotateError = "Failed to freeze rotation=" + targetRot + " on display " + dispId;
             return -1;
+        }
+        synchronized (rotationLock) {
+            this.frozenRotationDisplays.add(dispId);
+            this.rotationFrozenByDroidDom = true;
         }
         this.lastRotateError = null;
         return targetRot;
@@ -1689,41 +2676,232 @@ public final class CompatBridge {
         return "AWAKE_UNLOCKED";
     }
 
+    private static boolean wakeUpViaPowerManager() {
+        Object pm = getPowerManagerService();
+        if (pm == null) return false;
+
+        String[] opPackages = Process.myUid() == 0
+                ? new String[]{"root", "android", "com.android.shell"}
+                : new String[]{"com.android.shell"};
+        String details = "droiddom:wake";
+
+        // 1. Android 10..17+ 4-arg: IPowerManager.wakeUp(long time, int reason, String details, String opPackageName)
+        Method wake4 = mPmWakeUp4;
+        if (wake4 != null) {
+            for (String opPkg : opPackages) {
+                try {
+                    long now = SystemClock.uptimeMillis();
+                    wake4.invoke(pm, now, WAKE_REASON_APPLICATION, details, opPkg);
+                    return true;
+                } catch (Throwable ignored) {}
+            }
+        }
+
+        // 2. Legacy 3-arg fallback: IPowerManager.wakeUp(long time, String details, String opPackageName)
+        Method wake3 = mPmWakeUp3;
+        if (wake3 != null) {
+            for (String opPkg : opPackages) {
+                try {
+                    long now = SystemClock.uptimeMillis();
+                    wake3.invoke(pm, now, details, opPkg);
+                    return true;
+                } catch (Throwable ignored) {}
+            }
+        }
+
+        // 3. Dynamic overload fallback for OEM/future IPowerManager.wakeUp(...) variants
+        try {
+            Method[] methods = pm.getClass().getMethods();
+            for (String opPkg : opPackages) {
+                for (Method m : methods) {
+                    if (!"wakeUp".equals(m.getName())) continue;
+                    if (m.equals(wake4) || m.equals(wake3)) continue;
+                    Class<?>[] pts = m.getParameterTypes();
+                    if (pts.length < 2 || pts[0] != long.class) continue;
+                    Object[] args = new Object[pts.length];
+                    args[0] = SystemClock.uptimeMillis();
+                    boolean matched = true;
+                    boolean usedReason = false;
+                    int strIdx = 0;
+                    for (int i = 1; i < pts.length; i++) {
+                        Class<?> t = pts[i];
+                        if (t == int.class) {
+                            args[i] = !usedReason ? WAKE_REASON_APPLICATION : 0;
+                            usedReason = true;
+                        } else if (t == String.class) {
+                            args[i] = (strIdx == 0) ? details : (strIdx == 1 ? opPkg : null);
+                            strIdx++;
+                        } else if (t == boolean.class) {
+                            args[i] = false;
+                        } else {
+                            matched = false;
+                            break;
+                        }
+                    }
+                    if (!matched) continue;
+                    try {
+                        m.invoke(pm, args);
+                        return true;
+                    } catch (Throwable ignored) {}
+                }
+            }
+        } catch (Throwable ignored) {}
+
+        return false;
+    }
+
+    private static boolean runCmdWithTimeout(String[] cmd, long timeoutSec) {
+        java.lang.Process p = null;
+        try {
+            ProcessBuilder pb = new ProcessBuilder(cmd);
+            File devNull = new File("/dev/null");
+            pb.redirectOutput(devNull);
+            pb.redirectError(devNull);
+            p = pb.start();
+            try {
+                p.getOutputStream().close();
+            } catch (Throwable ignored) {}
+            boolean finished = p.waitFor(timeoutSec, TimeUnit.SECONDS);
+            if (!finished) {
+                p.destroyForcibly();
+                try {
+                    p.waitFor(200, TimeUnit.MILLISECONDS);
+                } catch (Throwable ignored) {}
+                return false;
+            }
+            return p.exitValue() == 0;
+        } catch (Throwable ignored) {
+            if (p != null) {
+                try {
+                    p.destroyForcibly();
+                } catch (Throwable ignored2) {}
+            }
+            return false;
+        }
+    }
+
+    private static void sleepQuietly(long ms) {
+        if (ms <= 0L) return;
+        try {
+            Thread.sleep(ms);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
     /**
      * Wakes the display if off/dozing and dismisses non-PIN swipe keyguard.
      */
     public String wakeAndDismissIfPossible() {
-        restoreDisplayPowerIfOff();
-        if (!isScreenInteractive()) {
-            injectKeyCode(224); // KEYCODE_WAKEUP
-            try {
-                Thread.sleep(120);
-            } catch (InterruptedException ignored) {}
-        }
-        if (isKeyguardLocked() && !isDeviceSecureLocked()) {
-            try {
-                java.lang.Process p = Runtime.getRuntime().exec(new String[]{"wm", "dismiss-keyguard"});
-                p.waitFor();
-            } catch (Throwable ignored) {}
-        }
-        // Wait up to 400ms for OEM lockscreen fade-out animation to expose TYPE_APPLICATION window
-        for (int i = 0; i < 6; i++) {
-            List<AccessibilityWindowInfo> wins = getInteractiveWindows(-1, true);
-            boolean hasAppWin = false;
-            for (AccessibilityWindowInfo w : wins) {
-                if (w.getType() == AccessibilityWindowInfo.TYPE_APPLICATION) {
-                    hasAppWin = true;
-                    break;
+        return wakeAndDismissDetailed(false).screenState;
+    }
+
+    /**
+     * Wakes the display if off/dozing and dismisses non-PIN swipe keyguard, returning observed
+     * interactive/display state and any diagnostic error.
+     * When {@code preserveScreenPowerOff} is true and explicit Screen-Off Mirroring is active,
+     * preserves the physical panel off state instead of lighting up the phone during routine snapshots.
+     */
+    public WakeResult wakeAndDismissDetailed(boolean preserveScreenPowerOff) {
+        boolean hadPoweredOff = isScreenPowerOff();
+        boolean restorePanels = !(preserveScreenPowerOff && hadPoweredOff);
+        String powerErr = null;
+        boolean panelRestoreFailed = false;
+
+        if (restorePanels) {
+            if (hadPoweredOff) {
+                if (!restoreAllPoweredOffDisplays()) {
+                    panelRestoreFailed = true;
+                    powerErr = getLastDisplayPowerError();
+                }
+            } else {
+                // Best-effort restore on display 0 in case a previous crashed daemon left the panel off
+                if (!setDisplayPowerMode(0, true)) {
+                    powerErr = getLastDisplayPowerError();
                 }
             }
-            if (hasAppWin) break;
-            try {
-                Thread.sleep(65);
-            } catch (InterruptedException ignored) {}
         }
+
+        if (!isScreenInteractive()) {
+            // 1. Binder IPowerManager.wakeUp(...) (Android 10..17 4-arg + 3-arg fallback)
+            if (wakeUpViaPowerManager()) {
+                long binderDeadline = SystemClock.elapsedRealtime() + 120L;
+                while (!isScreenInteractive() && SystemClock.elapsedRealtime() < binderDeadline) {
+                    sleepQuietly(30L);
+                }
+            }
+
+            // 2. UiAutomation KEYCODE_WAKEUP fallback
+            if (!isScreenInteractive()) {
+                injectKeyCode(224); // KEYCODE_WAKEUP
+                sleepQuietly(120L);
+            }
+
+            // 3. Shell `input keyevent KEYCODE_WAKEUP` fallback (bypasses OEM UiAutomation drop when STATE_OFF)
+            if (!isScreenInteractive()) {
+                runCmdWithTimeout(new String[]{"input", "keyevent", "KEYCODE_WAKEUP"}, 2L);
+                sleepQuietly(150L);
+            }
+
+            // Wait up to 400ms for isScreenInteractive() to become true before proceeding
+            long interactiveDeadline = SystemClock.elapsedRealtime() + 400L;
+            while (!isScreenInteractive() && SystemClock.elapsedRealtime() < interactiveDeadline) {
+                sleepQuietly(50L);
+            }
+        }
+
+        if (isKeyguardLocked() && !isDeviceSecureLocked()) {
+            runCmdWithTimeout(new String[]{"wm", "dismiss-keyguard"}, 2L);
+        }
+
+        // Wait up to 400ms for OEM lockscreen fade-out animation to expose TYPE_APPLICATION window
+        if (isScreenInteractive()) {
+            for (int i = 0; i < 6; i++) {
+                List<AccessibilityWindowInfo> wins = getInteractiveWindows(-1, true);
+                boolean hasAppWin = false;
+                try {
+                    for (AccessibilityWindowInfo w : wins) {
+                        if (w.getType() == AccessibilityWindowInfo.TYPE_APPLICATION) {
+                            hasAppWin = true;
+                            break;
+                        }
+                    }
+                } finally {
+                    TreeCollector.safeRecycleWindows(wins);
+                }
+                if (hasAppWin) break;
+                sleepQuietly(65L);
+            }
+        }
+
         int activeDisp = resolveActiveDisplayId(-1);
         int[] m = getDisplayMetrics(activeDisp);
-        return getScreenLockState(m[3]);
+        // Wait briefly for DisplayInfo.state to settle to STATE_ON after PowerManager becomes interactive
+        if (isScreenInteractive() && m[3] != Display.STATE_ON) {
+            long dispDeadline = SystemClock.elapsedRealtime() + 250L;
+            while (SystemClock.elapsedRealtime() < dispDeadline) {
+                sleepQuietly(50L);
+                activeDisp = resolveActiveDisplayId(-1);
+                m = getDisplayMetrics(activeDisp);
+                if (m[3] == Display.STATE_ON) break;
+            }
+        }
+
+        boolean interactive = isScreenInteractive();
+        boolean displayOn = (m[3] == Display.STATE_ON);
+        String screenState = getScreenLockState(m[3]);
+        boolean ok = (interactive || displayOn) && !panelRestoreFailed;
+        String err = null;
+        if (panelRestoreFailed) {
+            err = (powerErr != null && !powerErr.isEmpty())
+                    ? powerErr
+                    : "Failed to restore physical display power";
+        } else if (!ok) {
+            err = (powerErr != null && !powerErr.isEmpty())
+                    ? ("Display remained off after wake request (" + screenState + "); " + powerErr)
+                    : ("Display remained off after wake request (" + screenState + ")");
+        }
+        return new WakeResult(ok, true, interactive, displayOn, screenState, err);
     }
 
     /**
@@ -1797,33 +2975,473 @@ public final class CompatBridge {
         }
     }
 
-    /**
-     * Grants READ_CLIPBOARD appops at most once per daemon lifetime (avoids spawning `appops` on every read).
-     */
-    private static void ensureClipboardAppopsOnce() {
-        if (sClipboardAppopsGranted) return;
-        synchronized (CompatBridge.class) {
-            if (sClipboardAppopsGranted) return;
-            sClipboardAppopsGranted = true;
-            int uid = Process.myUid();
-            if (uid == 0) {
-                runQuietCmd(new String[]{"cmd", "appops", "set", "--uid", "0", "READ_CLIPBOARD", "allow"});
-                runQuietCmd(new String[]{"cmd", "appops", "set", "com.android.shell", "READ_CLIPBOARD", "allow"});
-            } else if (uid == 2000) {
-                if (!runQuietCmd(new String[]{"cmd", "appops", "set", "com.android.shell", "READ_CLIPBOARD", "allow"})) {
-                    runQuietCmd(new String[]{"appops", "set", "com.android.shell", "READ_CLIPBOARD", "allow"});
+    private static final String DEFAULT_AGENT_JAR_PATH = "/data/local/tmp/droiddom-agent.jar";
+    private static final int MAX_CLIPBOARD_TEXT_BYTES = 2 * 1024 * 1024;
+    private static final int MAX_CLIPBOARD_JSON_BYTES = MAX_CLIPBOARD_TEXT_BYTES * 2 + 8192;
+    private static final int MAX_CLIPBOARD_STDERR_BYTES = 1024;
+    private static final long CLIPBOARD_SUBPROCESS_TIMEOUT_SEC = 3L;
+    private static final long QUIET_CMD_TIMEOUT_SEC = 3L;
+    private static final int MAX_MEDIA_SCAN_STDOUT_BYTES = 8192;
+    private static final int MAX_MEDIA_SCAN_STDERR_BYTES = 2048;
+
+    private static final class SubprocessOutput {
+        final boolean finished;
+        final int exitCode;
+        final String stdout;
+        final String stderr;
+        final boolean overflowed;
+        final boolean readFailed;
+        final String error;
+
+        SubprocessOutput(
+                boolean finished,
+                int exitCode,
+                String stdout,
+                String stderr,
+                boolean overflowed,
+                boolean readFailed,
+                String error
+        ) {
+            this.finished = finished;
+            this.exitCode = exitCode;
+            this.stdout = stdout != null ? stdout : "";
+            this.stderr = stderr != null ? stderr : "";
+            this.overflowed = overflowed;
+            this.readFailed = readFailed;
+            this.error = error;
+        }
+    }
+
+    private static SubprocessOutput runBoundedSubprocess(
+            String[] cmd,
+            long timeoutMs,
+            final int maxStdoutBytes,
+            final int maxStderrBytes
+    ) {
+        java.lang.Process p = null;
+        try {
+            ProcessBuilder pb = new ProcessBuilder(cmd);
+            p = pb.start();
+            try {
+                p.getOutputStream().close();
+            } catch (Throwable ignored) {}
+
+            final InputStream in = p.getInputStream();
+            final InputStream errIn = p.getErrorStream();
+            final ByteArrayOutputStream bos = new ByteArrayOutputStream(256);
+            final ByteArrayOutputStream errBos = new ByteArrayOutputStream(256);
+            final boolean[] readFailed = new boolean[]{false};
+            final boolean[] overflowed = new boolean[]{false};
+
+            Thread reader = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    byte[] buf = new byte[4096];
+                    try {
+                        int n;
+                        while ((n = in.read(buf)) >= 0) {
+                            if (n > 0) {
+                                synchronized (bos) {
+                                    if (bos.size() + n > maxStdoutBytes) {
+                                        overflowed[0] = true;
+                                        break;
+                                    }
+                                    bos.write(buf, 0, n);
+                                }
+                            }
+                        }
+                    } catch (Throwable ignored) {
+                        if (!overflowed[0]) {
+                            readFailed[0] = true;
+                        }
+                    } finally {
+                        try { in.close(); } catch (Throwable ignored) {}
+                    }
+                }
+            }, "DroidDomProcOut");
+            reader.setDaemon(true);
+            reader.start();
+
+            Thread errReader = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    byte[] buf = new byte[512];
+                    try {
+                        int n;
+                        while ((n = errIn.read(buf)) >= 0) {
+                            if (n > 0) {
+                                synchronized (errBos) {
+                                    if (errBos.size() < maxStderrBytes) {
+                                        int take = Math.min(n, maxStderrBytes - errBos.size());
+                                        errBos.write(buf, 0, take);
+                                    }
+                                }
+                            }
+                        }
+                    } catch (Throwable ignored) {
+                    } finally {
+                        try { errIn.close(); } catch (Throwable ignored) {}
+                    }
+                }
+            }, "DroidDomProcErr");
+            errReader.setDaemon(true);
+            errReader.start();
+
+            boolean finished = p.waitFor(Math.max(1L, timeoutMs), TimeUnit.MILLISECONDS);
+            if (!finished) {
+                p.destroyForcibly();
+                try { p.waitFor(200, TimeUnit.MILLISECONDS); } catch (Throwable ignored) {}
+                try { in.close(); } catch (Throwable ignored) {}
+                try { errIn.close(); } catch (Throwable ignored) {}
+                try { reader.join(200); } catch (Throwable ignored) {}
+                try { errReader.join(200); } catch (Throwable ignored) {}
+                String errText;
+                synchronized (errBos) {
+                    errText = new String(errBos.toByteArray(), StandardCharsets.UTF_8).trim();
+                }
+                return new SubprocessOutput(false, -1, "", errText, overflowed[0], readFailed[0], null);
+            }
+
+            try { reader.join(400); } catch (Throwable ignored) {}
+            if (reader.isAlive()) {
+                try { in.close(); } catch (Throwable ignored) {}
+                try { reader.join(150); } catch (Throwable ignored) {}
+            }
+            try { errReader.join(200); } catch (Throwable ignored) {}
+            if (errReader.isAlive()) {
+                try { errIn.close(); } catch (Throwable ignored) {}
+                try { errReader.join(100); } catch (Throwable ignored) {}
+            }
+
+            String outText;
+            synchronized (bos) {
+                outText = new String(bos.toByteArray(), StandardCharsets.UTF_8);
+            }
+            String errText;
+            synchronized (errBos) {
+                errText = new String(errBos.toByteArray(), StandardCharsets.UTF_8).trim();
+            }
+            return new SubprocessOutput(true, p.exitValue(), outText, errText, overflowed[0], readFailed[0], null);
+        } catch (Throwable t) {
+            if (p != null) {
+                try { p.destroyForcibly(); } catch (Throwable ignored2) {}
+            }
+            return new SubprocessOutput(false, -1, "", "", false, false, describeThrowableShort(t));
+        }
+    }
+
+    private static String extractContentUri(String text) {
+        if (text == null || text.isEmpty()) return "";
+        int searchFrom = 0;
+        while (searchFrom < text.length()) {
+            int idx = text.indexOf("content://", searchFrom);
+            if (idx < 0) return "";
+            int end = idx;
+            while (end < text.length()) {
+                char c = text.charAt(end);
+                if (Character.isWhitespace(c) || c == '}' || c == ']' || c == ','
+                        || c == ')' || c == '\'' || c == '"') {
+                    break;
+                }
+                end++;
+            }
+            String candidate = text.substring(idx, end);
+            if (candidate.length() > "content://".length()
+                    && !candidate.equals("content://media")
+                    && !candidate.equals("content://media/")) {
+                return candidate;
+            }
+            searchFrom = end;
+        }
+        return "";
+    }
+
+    private static boolean isLazyParcelableScanSuccess(String stdout) {
+        return stdout != null
+                && stdout.contains("android.intent.extra.STREAM=Supplier{VAL_PARCELABLE@");
+    }
+
+    private static String canonicalizeMediaPath(String remotePath) {
+        String path = remotePath;
+        try {
+            path = new File(remotePath).getCanonicalPath();
+        } catch (Throwable ignored) {}
+        if ("/sdcard".equals(path)) {
+            path = "/storage/emulated/0";
+        } else if (path.startsWith("/sdcard/")) {
+            path = "/storage/emulated/0/" + path.substring(8);
+        } else if (path.startsWith("/data/media/0/")) {
+            path = "/storage/emulated/0/" + path.substring(14);
+        } else if (path.startsWith("/mnt/user/0/emulated/0/")) {
+            path = "/storage/emulated/0/" + path.substring(23);
+        }
+        return path;
+    }
+
+    private static String extractQueryField(String line, String keyEq) {
+        int searchFrom = 0;
+        while (searchFrom < line.length()) {
+            int idx = line.indexOf(keyEq, searchFrom);
+            if (idx < 0) return "";
+            if (idx == 0 || Character.isWhitespace(line.charAt(idx - 1)) || line.charAt(idx - 1) == ',') {
+                int start = idx + keyEq.length();
+                int end = start;
+                while (end < line.length()) {
+                    char c = line.charAt(end);
+                    if (c == ',' || Character.isWhitespace(c)) {
+                        break;
+                    }
+                    end++;
+                }
+                return line.substring(start, end).trim();
+            }
+            searchFrom = idx + keyEq.length();
+        }
+        return "";
+    }
+
+    private static String parseMediaQueryRowToUri(String stdout) {
+        if (stdout == null || stdout.isEmpty()) return "";
+        String[] lines = stdout.split("\\r?\\n");
+        for (String line : lines) {
+            if (!line.contains("_id=")) continue;
+            String idStr = extractQueryField(line, "_id=");
+            if (idStr.isEmpty()) continue;
+            long id;
+            try {
+                id = Long.parseLong(idStr);
+            } catch (NumberFormatException ignored) {
+                continue;
+            }
+            if (id <= 0L) continue;
+            String mediaTypeStr = extractQueryField(line, "media_type=");
+            int mediaType = 0;
+            if (!mediaTypeStr.isEmpty() && !"NULL".equalsIgnoreCase(mediaTypeStr)) {
+                try {
+                    mediaType = Integer.parseInt(mediaTypeStr);
+                } catch (NumberFormatException ignored) {}
+            }
+            String coll;
+            switch (mediaType) {
+                case 1:
+                    coll = "images/media";
+                    break;
+                case 2:
+                    coll = "audio/media";
+                    break;
+                case 3:
+                    coll = "video/media";
+                    break;
+                default:
+                    coll = "file";
+                    break;
+            }
+            return "content://media/external/" + coll + "/" + id;
+        }
+        return "";
+    }
+
+    private static String queryMediaStoreUriByPath(
+            String contentBin,
+            String remotePath,
+            long deadlineMs,
+            boolean preferSuShell
+    ) {
+        String canonicalPath = canonicalizeMediaPath(remotePath);
+        String escapedSqlPath = canonicalPath.replace("'", "''");
+        String whereClause = "_data='" + escapedSqlPath + "'";
+
+        if (!preferSuShell) {
+            long rem = deadlineMs - SystemClock.elapsedRealtime();
+            if (rem >= 150L) {
+                SubprocessOutput qOut = runBoundedSubprocess(
+                        new String[]{
+                                contentBin, "query",
+                                "--uri", "content://media/external/file",
+                                "--projection", "_id:media_type",
+                                "--where", whereClause
+                        },
+                        rem,
+                        MAX_MEDIA_SCAN_STDOUT_BYTES,
+                        MAX_MEDIA_SCAN_STDERR_BYTES
+                );
+                if (qOut.finished && qOut.exitCode == 0) {
+                    String resolved = parseMediaQueryRowToUri(qOut.stdout);
+                    if (!resolved.isEmpty()) {
+                        return resolved;
+                    }
                 }
             }
+        }
+
+        if (Process.myUid() == 0) {
+            long rem = deadlineMs - SystemClock.elapsedRealtime();
+            if (rem >= 200L) {
+                String shCmd = contentBin
+                        + " query --uri content://media/external/file --projection _id:media_type --where "
+                        + shSingleQuote(whereClause);
+                SubprocessOutput qOut = runBoundedSubprocess(
+                        new String[]{"su", "2000", "sh", "-c", shCmd},
+                        rem,
+                        MAX_MEDIA_SCAN_STDOUT_BYTES,
+                        MAX_MEDIA_SCAN_STDERR_BYTES
+                );
+                if (qOut.finished && qOut.exitCode == 0) {
+                    String resolved = parseMediaQueryRowToUri(qOut.stdout);
+                    if (!resolved.isEmpty()) {
+                        return resolved;
+                    }
+                }
+            }
+        }
+        return "";
+    }
+
+    /**
+     * Scans a pushed file on Android 10..17+ so MediaStore / Gallery indexes it immediately.
+     * Uses `content call --uri content://media --method scan_file --arg <path>` (Android 10+ MediaProvider),
+     * resolves Android 13..17 lazy Parcelable `Supplier{VAL_PARCELABLE@` responses via MediaStore query,
+     * with `su 2000` retry on uid=0 and `MediaScannerConnection.scanFile` fallback, strictly capped at timeoutMs.
+     */
+    public MediaScanResult scanMediaFile(String remotePath, long timeoutMs) {
+        if (remotePath == null || remotePath.isEmpty() || remotePath.indexOf('\0') >= 0) {
+            return new MediaScanResult(false, "", "Invalid remote path");
+        }
+        long capMs = Math.max(500L, Math.min(5000L, timeoutMs > 0L ? timeoutMs : 2500L));
+        long deadlineMs = SystemClock.elapsedRealtime() + capMs;
+        String lastErr = null;
+
+        String contentBin = new File("/system/bin/content").canExecute()
+                ? "/system/bin/content"
+                : "content";
+
+        // Path 1: Direct Android 10+ MediaProvider scan_file call
+        long rem1 = deadlineMs - SystemClock.elapsedRealtime();
+        if (rem1 > 100L) {
+            SubprocessOutput out = runBoundedSubprocess(
+                    new String[]{contentBin, "call", "--uri", "content://media", "--method", "scan_file", "--arg", remotePath},
+                    rem1,
+                    MAX_MEDIA_SCAN_STDOUT_BYTES,
+                    MAX_MEDIA_SCAN_STDERR_BYTES
+            );
+            if (out.finished && out.exitCode == 0) {
+                String uri = extractContentUri(out.stdout);
+                if (!uri.isEmpty()) {
+                    return new MediaScanResult(true, uri, null);
+                }
+                if (isLazyParcelableScanSuccess(out.stdout)) {
+                    String resolved = queryMediaStoreUriByPath(contentBin, remotePath, deadlineMs, false);
+                    return new MediaScanResult(true, resolved, null);
+                }
+            }
+            if (out.error != null && !out.error.isEmpty()) {
+                lastErr = "content call error: " + out.error;
+            } else if (!out.finished) {
+                lastErr = "content call timed out";
+            } else if (out.exitCode != 0) {
+                lastErr = "content call exit=" + out.exitCode
+                        + (out.stderr.isEmpty() ? "" : ": " + out.stderr);
+            } else {
+                String trimmed = out.stdout.trim();
+                lastErr = "MediaStore scan_file returned no URI"
+                        + (trimmed.isEmpty() ? "" : " (" + trimmed + ")");
+            }
+        }
+
+        // Path 2: If running as uid=0 and direct call did not yield a URI, try under uid=2000 shell
+        long rem2 = deadlineMs - SystemClock.elapsedRealtime();
+        if (Process.myUid() == 0 && rem2 >= 400L) {
+            String shCmd = contentBin + " call --uri content://media --method scan_file --arg "
+                    + shSingleQuote(remotePath);
+            SubprocessOutput out = runBoundedSubprocess(
+                    new String[]{"su", "2000", "sh", "-c", shCmd},
+                    rem2,
+                    MAX_MEDIA_SCAN_STDOUT_BYTES,
+                    MAX_MEDIA_SCAN_STDERR_BYTES
+            );
+            if (out.finished && out.exitCode == 0) {
+                String uri = extractContentUri(out.stdout);
+                if (!uri.isEmpty()) {
+                    return new MediaScanResult(true, uri, null);
+                }
+                if (isLazyParcelableScanSuccess(out.stdout)) {
+                    String resolved = queryMediaStoreUriByPath(contentBin, remotePath, deadlineMs, true);
+                    return new MediaScanResult(true, resolved, null);
+                }
+            }
+            if (lastErr == null) {
+                lastErr = out.stderr.isEmpty() ? "su 2000 scan_file returned no URI" : out.stderr;
+            }
+        }
+
+        // Path 3: MediaScannerConnection.scanFile fallback if an existing ActivityThread Context is available
+        long rem3 = deadlineMs - SystemClock.elapsedRealtime();
+        if (rem3 >= 300L) {
+            try {
+                Class<?> atCls = Class.forName("android.app.ActivityThread");
+                Object at = atCls.getMethod("currentActivityThread").invoke(null);
+                if (at != null) {
+                    Object ctxObj = atCls.getMethod("getSystemContext").invoke(at);
+                    if (ctxObj instanceof Context) {
+                        final CountDownLatch latch = new CountDownLatch(1);
+                        final AtomicReference<String> uriRef = new AtomicReference<>("");
+                        MediaScannerConnection.scanFile(
+                                (Context) ctxObj,
+                                new String[]{remotePath},
+                                null,
+                                new MediaScannerConnection.OnScanCompletedListener() {
+                                    @Override
+                                    public void onScanCompleted(String path, Uri uri) {
+                                        if (uri != null) {
+                                            String s = uri.toString();
+                                            if (s.startsWith("content://")) {
+                                                uriRef.set(s);
+                                            }
+                                        }
+                                        latch.countDown();
+                                    }
+                                }
+                        );
+                        long waitMs = Math.max(50L, deadlineMs - SystemClock.elapsedRealtime());
+                        if (latch.await(waitMs, TimeUnit.MILLISECONDS)) {
+                            String scannedUri = uriRef.get();
+                            if (scannedUri != null && !scannedUri.isEmpty()) {
+                                return new MediaScanResult(true, scannedUri, null);
+                            }
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {}
+        }
+
+        return new MediaScanResult(false, "", lastErr != null ? lastErr : "Media scan did not return a content:// URI");
+    }
+
+    /**
+     * Grants READ_CLIPBOARD appops to com.android.shell at most once per daemon lifetime,
+     * marking sClipboardAppopsGranted=true ONLY after appops actually exits 0.
+     */
+    private static boolean ensureClipboardAppopsOnce() {
+        if (sClipboardAppopsGranted) return true;
+        synchronized (CompatBridge.class) {
+            if (sClipboardAppopsGranted) return true;
+            int uid = Process.myUid();
+            if (uid == 0 || uid == 2000) {
+                boolean ok = runQuietCmd(new String[]{"cmd", "appops", "set", "com.android.shell", "READ_CLIPBOARD", "allow"});
+                if (!ok) {
+                    ok = runQuietCmd(new String[]{"appops", "set", "com.android.shell", "READ_CLIPBOARD", "allow"});
+                }
+                if (ok) {
+                    sClipboardAppopsGranted = true;
+                }
+                return ok;
+            }
+            return false;
         }
     }
 
     private static boolean runQuietCmd(String[] cmd) {
-        try {
-            java.lang.Process p = Runtime.getRuntime().exec(cmd);
-            return p.waitFor() == 0;
-        } catch (Throwable ignored) {
-            return false;
-        }
+        return runCmdWithTimeout(cmd, QUIET_CMD_TIMEOUT_SEC);
     }
 
     private static String[] clipboardCandidatePackages() {
@@ -1832,58 +3450,249 @@ public final class CompatBridge {
                 : new String[]{"com.android.shell"};
     }
 
-    /**
-     * Reads primary clipboard text directly via Binder IClipboard across Android 10..17+
-     * for both uid=2000 (com.android.shell) and uid=0 (root).
-     */
-    public static String getClipboardText() {
-        try {
-            Class<?> smCls = Class.forName("android.os.ServiceManager");
-            Object binder = smCls.getMethod("getService", String.class).invoke(null, "clipboard");
-            if (binder == null) return "";
-            Class<?> stubCls = Class.forName("android.content.IClipboard$Stub");
-            Object icb = stubCls.getMethod("asInterface", IBinder.class).invoke(null, binder);
+    private static String resolveAgentClasspath() {
+        String cp = System.getProperty("java.class.path");
+        if (isUsableClasspath(cp)) {
+            return cp.trim();
+        }
+        cp = System.getenv("CLASSPATH");
+        if (isUsableClasspath(cp)) {
+            return cp.trim();
+        }
+        return DEFAULT_AGENT_JAR_PATH;
+    }
 
-            ensureClipboardAppopsOnce();
+    private static boolean isUsableClasspath(String cp) {
+        if (cp == null) return false;
+        String trimmed = cp.trim();
+        if (trimmed.isEmpty() || ".".equals(trimmed)) return false;
+        for (String entry : trimmed.split(":")) {
+            String e = entry.trim();
+            if (!e.isEmpty() && !".".equals(e) && new File(e).isFile()) {
+                return true;
+            }
+        }
+        return false;
+    }
 
-            ClipData clip = null;
-            for (String pkg : clipboardCandidatePackages()) {
-                for (Method m : icb.getClass().getMethods()) {
-                    if (!"getPrimaryClip".equals(m.getName())) continue;
-                    Class<?>[] p = m.getParameterTypes();
-                    Object[] callArgs = buildDynamicBinderArgs(p, null, pkg);
-                    if (callArgs == null) continue;
-                    try {
-                        clip = (ClipData) m.invoke(icb, callArgs);
-                        if (clip != null) break;
-                    } catch (Throwable ignored) {}
+    private static String shSingleQuote(String s) {
+        return "'" + s.replace("'", "'\"'\"'") + "'";
+    }
+
+    private static boolean clipHasNonText(ClipData clip) {
+        if (clip == null) return false;
+        int count = clip.getItemCount();
+        for (int i = 0; i < count; i++) {
+            ClipData.Item it = clip.getItemAt(i);
+            if (it == null) continue;
+            if (it.getUri() != null || it.getIntent() != null) {
+                return true;
+            }
+        }
+        ClipDescription desc = clip.getDescription();
+        if (desc != null) {
+            int mimeCount = desc.getMimeTypeCount();
+            for (int i = 0; i < mimeCount; i++) {
+                String mime = desc.getMimeType(i);
+                if (mime == null) continue;
+                String lower = mime.toLowerCase(Locale.ROOT);
+                if (!"text/plain".equals(lower) && !"text/html".equals(lower)) {
+                    return true;
                 }
-                if (clip != null) break;
             }
-            if (clip != null && clip.getItemCount() > 0) {
-                ClipData.Item item = clip.getItemAt(0);
-                CharSequence cs = item.getText();
-                if (cs != null) return cs.toString();
-                String html = item.getHtmlText();
-                return html != null ? html : "";
+        }
+        return false;
+    }
+
+    private static ClipboardReadResult runClipGetJsonSubprocess(String[] cmd) {
+        SubprocessOutput out = runBoundedSubprocess(
+                cmd,
+                CLIPBOARD_SUBPROCESS_TIMEOUT_SEC * 1000L,
+                MAX_CLIPBOARD_JSON_BYTES,
+                MAX_CLIPBOARD_STDERR_BYTES
+        );
+        if (out.error != null) {
+            return ClipboardReadResult.failure("CLIPBOARD_HELPER_ERROR: " + out.error);
+        }
+        if (out.overflowed) {
+            return ClipboardReadResult.failure("CLIPBOARD_TOO_LARGE: clipboard exceeds 2 MiB limit");
+        }
+        if (!out.finished) {
+            return ClipboardReadResult.failure(
+                    "CLIPBOARD_HELPER_TIMEOUT: su 2000 clipboard helper timed out after "
+                            + CLIPBOARD_SUBPROCESS_TIMEOUT_SEC + "s");
+        }
+        if (out.exitCode != 0) {
+            return ClipboardReadResult.failure("CLIPBOARD_HELPER_FAILED (exit=" + out.exitCode + ")"
+                    + (out.stderr.isEmpty() ? "" : ": " + out.stderr));
+        }
+        if (out.readFailed) {
+            return ClipboardReadResult.failure("CLIPBOARD_HELPER_READ_ERROR"
+                    + (out.stderr.isEmpty() ? "" : ": " + out.stderr));
+        }
+        String rawJson = out.stdout.trim();
+        if (rawJson.isEmpty()) {
+            return ClipboardReadResult.success("", 0L, false, "", null);
+        }
+        try {
+            JSONObject obj = new JSONObject(rawJson);
+            if (!obj.optBoolean("ok", false)) {
+                String err = obj.optString("err", "CLIPBOARD_HELPER_FAILED");
+                return ClipboardReadResult.failure(err);
             }
-        } catch (Throwable ignored) {}
-        return "";
+            String text = obj.optString("text", "");
+            int utf8Bytes = text.getBytes(StandardCharsets.UTF_8).length;
+            if (utf8Bytes > MAX_CLIPBOARD_TEXT_BYTES) {
+                return ClipboardReadResult.failure(
+                        "CLIPBOARD_TOO_LARGE: clipboard exceeds 2 MiB limit (" + utf8Bytes + " bytes)");
+            }
+            long timestamp = obj.optLong("timestamp", 0L);
+            boolean hasNonText = obj.optBoolean("hasNonText", false);
+            String label = obj.optString("label", "");
+            return ClipboardReadResult.success(text, timestamp, hasNonText, label, null);
+        } catch (Throwable t) {
+            return ClipboardReadResult.failure("CLIPBOARD_HELPER_BAD_JSON: " + describeThrowableShort(t));
+        }
+    }
+
+    private static ClipboardReadResult getClipboardDetailedViaShellUid() {
+        String cp = resolveAgentClasspath();
+        String shellCmd = "CLASSPATH=" + shSingleQuote(cp)
+                + " app_process / dev.droiddom.agent.Main --clip-get-json --skip-appops";
+        long startMs = SystemClock.elapsedRealtime();
+        ClipboardReadResult first = runClipGetJsonSubprocess(new String[]{"su", "2000", "sh", "-c", shellCmd});
+        if (first.ok) {
+            return first;
+        }
+        if (first.err != null && first.err.startsWith("CLIPBOARD_TOO_LARGE")) {
+            return first;
+        }
+        if (SystemClock.elapsedRealtime() - startMs < 1500L) {
+            ClipboardReadResult second = runClipGetJsonSubprocess(new String[]{"su", "2000", "-c", shellCmd});
+            if (second.ok) {
+                return second;
+            }
+            if (second.err != null && second.err.startsWith("CLIPBOARD_TOO_LARGE")) {
+                return second;
+            }
+            return ClipboardReadResult.failure(first.err + " | fallback: " + second.err);
+        }
+        return first;
     }
 
     /**
-     * Writes UTF-8 text directly to Android system clipboard via Binder IClipboard across Android 10..17+
-     * for both uid=2000 (com.android.shell) and uid=0 (root).
+     * Reads primary clipboard text, timestamp, non-text indicator, and raw ClipData directly
+     * via Binder IClipboard as `com.android.shell` (uid != 0).
+     * Never calls IClipboard.getPrimaryClip as uid=0 because Android 17 ClipboardService wipes
+     * the system clipboard when uid=0 calls getPrimaryClip with "android" or "com.android.shell".
      */
-    public static boolean setClipboardText(String text) {
+    public static ClipboardReadResult getClipboardTextDirectAsShell(boolean skipAppops) {
+        if (Process.myUid() == 0) {
+            return ClipboardReadResult.failure("Direct IClipboard read disallowed as uid=0");
+        }
+        try {
+            Class<?> smCls = Class.forName("android.os.ServiceManager");
+            Object binder = smCls.getMethod("getService", String.class).invoke(null, "clipboard");
+            if (binder == null) {
+                return ClipboardReadResult.failure("Clipboard Binder service unavailable");
+            }
+            Class<?> stubCls = Class.forName("android.content.IClipboard$Stub");
+            Object icb = stubCls.getMethod("asInterface", IBinder.class).invoke(null, binder);
+            if (icb == null) {
+                return ClipboardReadResult.failure("IClipboard interface unavailable");
+            }
+
+            if (!skipAppops) {
+                ensureClipboardAppopsOnce();
+            }
+
+            ClipData clip = null;
+            boolean invokedOk = false;
+            Throwable lastInvokeErr = null;
+            for (Method m : icb.getClass().getMethods()) {
+                if (!"getPrimaryClip".equals(m.getName())) continue;
+                Class<?>[] p = m.getParameterTypes();
+                Object[] callArgs = buildDynamicBinderArgs(p, null, "com.android.shell");
+                if (callArgs == null) continue;
+                try {
+                    clip = (ClipData) m.invoke(icb, callArgs);
+                    invokedOk = true;
+                    break;
+                } catch (Throwable t) {
+                    lastInvokeErr = t;
+                }
+            }
+            if (!invokedOk) {
+                return ClipboardReadResult.failure("IClipboard.getPrimaryClip failed: "
+                        + (lastInvokeErr != null ? describeThrowableShort(lastInvokeErr) : "no compatible overload"));
+            }
+            if (clip == null) {
+                return ClipboardReadResult.success("", 0L, false, "", null);
+            }
+            ClipDescription desc = clip.getDescription();
+            long timestamp = (desc != null && Build.VERSION.SDK_INT >= 26) ? desc.getTimestamp() : 0L;
+            String label = (desc != null && desc.getLabel() != null) ? desc.getLabel().toString() : "";
+            boolean hasNonText = clipHasNonText(clip);
+            if (clip.getItemCount() == 0) {
+                return ClipboardReadResult.success("", timestamp, hasNonText, label, hasNonText ? clip : null);
+            }
+            ClipData.Item item = clip.getItemAt(0);
+            String text = "";
+            if (item != null) {
+                CharSequence cs = item.getText();
+                if (cs != null) {
+                    text = cs.toString();
+                } else {
+                    String html = item.getHtmlText();
+                    text = html != null ? html : "";
+                }
+            }
+            int utf8Bytes = text.getBytes(StandardCharsets.UTF_8).length;
+            if (utf8Bytes > MAX_CLIPBOARD_TEXT_BYTES) {
+                return ClipboardReadResult.failure(
+                        "CLIPBOARD_TOO_LARGE: clipboard exceeds 2 MiB limit (" + utf8Bytes + " bytes)");
+            }
+            return ClipboardReadResult.success(text, timestamp, hasNonText, label, clip);
+        } catch (Throwable t) {
+            return ClipboardReadResult.failure("IClipboard read error: " + describeThrowableShort(t));
+        }
+    }
+
+    private static ClipboardReadResult getClipboardDetailedLocked() {
+        if (Process.myUid() == 0) {
+            ensureClipboardAppopsOnce();
+            return getClipboardDetailedViaShellUid();
+        }
+        return getClipboardTextDirectAsShell(false);
+    }
+
+    /**
+     * Reads primary clipboard details (text, timestamp, hasNonText, raw ClipData) serialized under CLIPBOARD_LOCK
+     * across Android 10..17+ for both uid=2000 (com.android.shell) and uid=0 (root via `su 2000 --clip-get-json`).
+     */
+    public static ClipboardReadResult getClipboardDetailed() {
+        synchronized (CLIPBOARD_LOCK) {
+            return getClipboardDetailedLocked();
+        }
+    }
+
+    /**
+     * Reads primary clipboard text across Android 10..17+ for both uid=2000 (com.android.shell)
+     * and uid=0 (root), serialized under CLIPBOARD_LOCK.
+     */
+    public static ClipboardReadResult getClipboardText() {
+        return getClipboardDetailed();
+    }
+
+    private static boolean setPrimaryClipLocked(ClipData clip) {
+        if (clip == null) return false;
         try {
             Class<?> smCls = Class.forName("android.os.ServiceManager");
             Object binder = smCls.getMethod("getService", String.class).invoke(null, "clipboard");
             if (binder == null) return false;
             Class<?> stubCls = Class.forName("android.content.IClipboard$Stub");
             Object icb = stubCls.getMethod("asInterface", IBinder.class).invoke(null, binder);
-
-            ClipData clip = ClipData.newPlainText("droiddom", text == null ? "" : text);
+            if (icb == null) return false;
 
             for (String pkg : clipboardCandidatePackages()) {
                 for (Method m : icb.getClass().getMethods()) {
@@ -1899,6 +3708,47 @@ public final class CompatBridge {
             }
         } catch (Throwable ignored) {}
         return false;
+    }
+
+    private static boolean clearPrimaryClipOrEmptyLocked() {
+        try {
+            Class<?> smCls = Class.forName("android.os.ServiceManager");
+            Object binder = smCls.getMethod("getService", String.class).invoke(null, "clipboard");
+            if (binder != null) {
+                Class<?> stubCls = Class.forName("android.content.IClipboard$Stub");
+                Object icb = stubCls.getMethod("asInterface", IBinder.class).invoke(null, binder);
+                if (icb != null) {
+                    for (String pkg : clipboardCandidatePackages()) {
+                        for (Method m : icb.getClass().getMethods()) {
+                            if (!"clearPrimaryClip".equals(m.getName())) continue;
+                            Class<?>[] p = m.getParameterTypes();
+                            Object[] callArgs = buildDynamicBinderArgs(p, null, pkg);
+                            if (callArgs == null) continue;
+                            try {
+                                m.invoke(icb, callArgs);
+                                return true;
+                            } catch (Throwable ignored) {}
+                        }
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+        return setClipboardTextLocked("");
+    }
+
+    private static boolean setClipboardTextLocked(String text) {
+        ClipData clip = ClipData.newPlainText("droiddom", text == null ? "" : text);
+        return setPrimaryClipLocked(clip);
+    }
+
+    /**
+     * Writes UTF-8 text directly to Android system clipboard via Binder IClipboard across Android 10..17+
+     * for both uid=2000 (com.android.shell) and uid=0 (root), serialized under CLIPBOARD_LOCK.
+     */
+    public static boolean setClipboardText(String text) {
+        synchronized (CLIPBOARD_LOCK) {
+            return setClipboardTextLocked(text);
+        }
     }
 
     private static Object[] buildDynamicBinderArgs(Class<?>[] paramTypes, ClipData clip, String callingPkg) {

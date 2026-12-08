@@ -96,6 +96,8 @@ public final class JsonWriter {
         }
     }
 
+    private static final char[] HEX = "0123456789abcdef".toCharArray();
+
     private void writeEscapedString(String s) {
         sb.append('"');
         for (int i = 0, n = s.length(); i < n; i++) {
@@ -106,6 +108,12 @@ public final class JsonWriter {
                     break;
                 case '\\':
                     sb.append("\\\\");
+                    break;
+                case '\b':
+                    sb.append("\\b");
+                    break;
+                case '\f':
+                    sb.append("\\f");
                     break;
                 case '\n':
                     sb.append("\\n");
@@ -118,7 +126,9 @@ public final class JsonWriter {
                     break;
                 default:
                     if (c < 0x20) {
-                        sb.append(' ');
+                        sb.append("\\u00")
+                                .append(HEX[(c >>> 4) & 0x0F])
+                                .append(HEX[c & 0x0F]);
                     } else {
                         sb.append(c);
                     }

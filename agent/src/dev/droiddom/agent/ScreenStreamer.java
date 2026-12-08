@@ -34,6 +34,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.Locale;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executor;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -43,7 +44,7 @@ import java.util.concurrent.atomic.AtomicReference;
 /**
  * On-demand zero-copy 60fps H.264 screen streamer over 127.0.0.1:27919.
  * Features:
- * - True 0fps static-screen idle (no KEY_REPEAT_PREVIOUS_FRAME_AFTER) + peer-EOF watcher
+ * - Immediate Line-1 JSON greeting + 1s static-screen repeat-frame (0% CPU when paused/hidden) + peer-EOF watcher
  * - Single active session enforcement + optional DROIDDOM_TOKEN authentication
  * - Tri-layer rotation & display-change watcher (IWindowManager.watchRotation, DisplayListener, 250ms poll)
  * - Dual-path display mirroring: API 34+ DisplayManager.createVirtualDisplay + API 29-33 SurfaceControl fallback
@@ -56,6 +57,11 @@ public final class ScreenStreamer {
     private static final int PKT_KEYFRAME = 1;
     private static final int PKT_RECONFIG = 2;
     private static final int PKT_ERROR = 3;
+    private static final int PKT_HEARTBEAT = 4;
+
+    static final int MAX_PENDING_PRE_AUTH = 8;
+    static final long AUTH_DEADLINE_MS = 2500L;
+    static final int AUTH_MAX_BYTES = 512;
 
     public static final int DEFAULT_MAX_EDGE = 1280;
     public static final int DEFAULT_BIT_RATE = 2_800_000;
@@ -67,9 +73,12 @@ public final class ScreenStreamer {
     private static final int MIN_FRAME_RATE = 10;
     private static final int MAX_FRAME_RATE = 60;
     private static final int I_FRAME_INTERVAL_SEC = 5;
+    private static final long REPEAT_PREVIOUS_FRAME_AFTER_US = 1_000_000L;
+    private static final String DEFAULT_CODEC_TAG = "avc1.640028";
     private static final long DEQUEUE_TIMEOUT_US = 100_000L;
     private static final long POLL_INTERVAL_MS = 250L;
     private static final long DELAYED_SYNC_MS = 120L;
+    private static final long HEARTBEAT_INTERVAL_MS = 4000L;
 
     /**
      * Immutable, revision-tagged stream quality snapshot to prevent torn reads across threads.
@@ -105,8 +114,12 @@ public final class ScreenStreamer {
             new StreamQuality(DEFAULT_MAX_EDGE, DEFAULT_BIT_RATE, DEFAULT_FRAME_RATE, 1L);
     private volatile StreamQuality lastGoodQuality = this.targetQuality;
 
+    private static final AtomicLong STREAM_GEN = new AtomicLong(0L);
+
     private final Object sessionLock = new Object();
+    private final Semaphore preAuthSlots = new Semaphore(MAX_PENDING_PRE_AUTH);
     private volatile ActiveSession currentSession;
+    private long latestStreamGen = 0L;
     private final AtomicInteger activeSessionCount = new AtomicInteger(0);
     private final AtomicBoolean serverStopped = new AtomicBoolean(false);
     private volatile ServerSocket serverSocket;
@@ -154,6 +167,25 @@ public final class ScreenStreamer {
         return activeSessionCount.get() > 0;
     }
 
+    /**
+     * Reliably marks the specified video session generation for graceful viewer-hide pause
+     * via the command socket even if an in-band TCP 'P' byte races with FIN/RST.
+     * Preserves Screen-Off Mirroring under the 120s safety watchdog lease.
+     */
+    public boolean requestGracefulPause(long gen) {
+        if (gen <= 0L) return false;
+        synchronized (sessionLock) {
+            ActiveSession cur = this.currentSession;
+            if (cur != null && cur.streamGen == gen) {
+                cur.gracefulHidePause.set(true);
+                bridge.renewDisplayPowerLease();
+                Main.touchActivity();
+                return true;
+            }
+            return false;
+        }
+    }
+
     public void shutdown() {
         serverStopped.set(true);
         ServerSocket ss = this.serverSocket;
@@ -179,21 +211,51 @@ public final class ScreenStreamer {
         t.start();
     }
 
+    static void closeQuietly(Socket s) {
+        if (s != null) {
+            try {
+                s.close();
+            } catch (Throwable ignored) {}
+        }
+    }
+
     private void runServer() {
         try (ServerSocket server = new ServerSocket(videoPort, 4, InetAddress.getByName("127.0.0.1"))) {
             server.setReuseAddress(true);
             this.serverSocket = server;
-            while (!serverStopped.get()) {
-                final Socket client = server.accept();
-                client.setTcpNoDelay(true);
-                Thread worker = new Thread(new Runnable() {
-                    @Override
-                    public void run() {
-                        handleIncomingClient(client);
+            while (!serverStopped.get() && !server.isClosed()) {
+                final Socket client;
+                try {
+                    client = server.accept();
+                } catch (Throwable acceptErr) {
+                    if (serverStopped.get() || server.isClosed()) {
+                        break;
                     }
-                }, "DroidDomVideoWorker");
-                worker.setDaemon(true);
-                worker.start();
+                    continue;
+                }
+                if (!preAuthSlots.tryAcquire()) {
+                    closeQuietly(client);
+                    continue;
+                }
+                boolean started = false;
+                try {
+                    client.setTcpNoDelay(true);
+                    Thread worker = new Thread(new Runnable() {
+                        @Override
+                        public void run() {
+                            handleIncomingClient(client);
+                        }
+                    }, "DroidDomVideoWorker");
+                    worker.setDaemon(true);
+                    worker.start();
+                    started = true;
+                } catch (Throwable ignored) {
+                } finally {
+                    if (!started) {
+                        preAuthSlots.release();
+                        closeQuietly(client);
+                    }
+                }
             }
         } catch (Throwable ignored) {
         } finally {
@@ -202,27 +264,34 @@ public final class ScreenStreamer {
     }
 
     private void handleIncomingClient(Socket socket) {
-        // Authenticate BEFORE displacing any active streaming session
-        if (authToken != null) {
-            if (!authenticateSocket(socket, authToken)) {
-                try {
-                    socket.close();
-                } catch (Throwable ignored) {}
-                return;
+        boolean holdsPreAuthPermit = true;
+        try {
+            // Authenticate BEFORE displacing any active streaming session
+            if (authToken != null) {
+                if (!authenticateSocket(socket, authToken)) {
+                    closeQuietly(socket);
+                    return;
+                }
+            }
+        } finally {
+            if (holdsPreAuthPermit) {
+                holdsPreAuthPermit = false;
+                preAuthSlots.release();
             }
         }
 
-        ActiveSession mine = new ActiveSession(socket);
-        ActiveSession prev;
+        final ActiveSession mine;
+        final ActiveSession prev;
         synchronized (sessionLock) {
             if (serverStopped.get()) {
-                try {
-                    socket.close();
-                } catch (Throwable ignored) {}
+                closeQuietly(socket);
                 return;
             }
+            long nextGen = STREAM_GEN.incrementAndGet();
+            mine = new ActiveSession(socket, nextGen);
             prev = currentSession;
             currentSession = mine;
+            latestStreamGen = nextGen;
         }
 
         if (prev != null) {
@@ -240,42 +309,68 @@ public final class ScreenStreamer {
         try {
             streamToClient(mine);
         } finally {
-            boolean wasLastSession;
-            int remaining;
+            mine.requestStop();
+            // P1-1 / P1-26 / X-BUG-P1-10 safety: check current streamGen & restore physical display power
+            // atomically under sessionLock so an exiting session A can never wake a newly leased session B.
             synchronized (sessionLock) {
-                remaining = activeSessionCount.decrementAndGet();
+                int remaining = activeSessionCount.decrementAndGet();
+                boolean isStillCurrent = (currentSession == mine && latestStreamGen == mine.streamGen);
                 if (currentSession == mine) {
                     currentSession = null;
-                    wasLastSession = (remaining == 0);
-                } else {
-                    wasLastSession = false;
+                }
+                if (isStillCurrent && remaining == 0 && bridge.isScreenPowerOff()) {
+                    if (mine.gracefulHidePause.get() && !serverStopped.get()) {
+                        bridge.renewDisplayPowerLease();
+                    } else {
+                        bridge.restoreAllPoweredOffDisplays();
+                    }
                 }
             }
-            mine.requestStop();
             mine.exited.countDown();
-            // P1-1 safety: restore physical display power promptly on mirror EOF/crash/unplug
-            // when no replacement mirror session has taken over.
-            if (wasLastSession && bridge.isScreenPowerOff()) {
-                bridge.restoreAllPoweredOffDisplays();
+        }
+    }
+
+    /**
+     * Reads a single newline-terminated auth line under a strict wall-clock deadline and
+     * total wire-byte cap (including CR and LF). Consumes zero bytes past the terminating LF.
+     * Requires a terminating LF: returns null on EOF before LF, deadline expiry, byte overflow, or I/O error.
+     */
+    static String readBoundedAuthLine(Socket s, InputStream in, long deadlineMs, int maxBytes) {
+        try {
+            ByteArrayOutputStream lineBuf = new ByteArrayOutputStream(128);
+            int totalBytes = 0;
+            while (true) {
+                long remainingMs = deadlineMs - SystemClock.elapsedRealtime();
+                if (remainingMs <= 0L) {
+                    return null;
+                }
+                int soTimeout = (int) Math.min(Integer.MAX_VALUE, Math.max(1L, remainingMs));
+                s.setSoTimeout(soTimeout);
+                int b = in.read();
+                if (b == -1) {
+                    return null;
+                }
+                totalBytes++;
+                if (totalBytes > maxBytes) {
+                    return null;
+                }
+                if (b == '\n') {
+                    return new String(lineBuf.toByteArray(), StandardCharsets.UTF_8);
+                }
+                if (b != '\r') {
+                    lineBuf.write(b);
+                }
             }
+        } catch (Throwable ignored) {
+            return null;
         }
     }
 
     private static boolean authenticateSocket(Socket s, String expectedToken) {
         try {
-            s.setSoTimeout(3000);
-            InputStream in = s.getInputStream();
-            ByteArrayOutputStream lineBuf = new ByteArrayOutputStream(128);
-            int b;
-            while ((b = in.read()) != -1) {
-                if (b == '\n') break;
-                if (b != '\r') {
-                    lineBuf.write(b);
-                    if (lineBuf.size() > 512) return false;
-                }
-            }
-            if (b == -1 && lineBuf.size() == 0) return false;
-            String line = new String(lineBuf.toByteArray(), StandardCharsets.UTF_8);
+            long deadlineMs = SystemClock.elapsedRealtime() + AUTH_DEADLINE_MS;
+            String line = readBoundedAuthLine(s, s.getInputStream(), deadlineMs, AUTH_MAX_BYTES);
+            if (line == null) return false;
             String provided = null;
             if (line.startsWith("auth ")) {
                 provided = line.substring(5);
@@ -311,14 +406,15 @@ public final class ScreenStreamer {
         final AtomicReference<EncoderPipeline> activePipelineRef = new AtomicReference<>(null);
         DisplayWatchers watchers = null;
         EncoderPipeline pipeline = null;
+        Thread eofWatcher = null;
         boolean greetingSent = false;
 
         try {
             final DataOutputStream out = new DataOutputStream(new BufferedOutputStream(s.getOutputStream(), 65536));
 
-            // Peer-EOF & on-demand IDR ('R' / 0x52) reader thread so idle disconnects immediately
-            // release encoder & capture display while 'R' triggers an instant sync frame without closing.
-            Thread eofWatcher = new Thread(new Runnable() {
+            // Peer-EOF, on-demand IDR ('R' / 0x52), and graceful transient viewer-hide pause ('P' / 0x50)
+            // reader thread so idle disconnects immediately release encoder & capture display.
+            eofWatcher = new Thread(new Runnable() {
                 @Override
                 public void run() {
                     try {
@@ -328,10 +424,20 @@ public final class ScreenStreamer {
                             int r = in.read(drain);
                             if (r < 0) break;
                             boolean wantIdr = false;
+                            boolean wantGracefulPause = false;
                             for (int i = 0; i < r; i++) {
-                                if (drain[i] == (byte) 'R') {
+                                byte c = drain[i];
+                                if (c == (byte) 'R') {
                                     wantIdr = true;
+                                } else if (c == (byte) 'P') {
+                                    wantGracefulPause = true;
                                 }
+                            }
+                            if (wantGracefulPause) {
+                                session.gracefulHidePause.set(true);
+                                bridge.renewDisplayPowerLease();
+                                Main.touchActivity();
+                                break;
                             }
                             if (wantIdr) {
                                 EncoderPipeline cur = activePipelineRef.get();
@@ -403,24 +509,33 @@ public final class ScreenStreamer {
                 }
             }
 
+            // Emit Line-1 JSON greeting IMMEDIATELY after EncoderPipeline.start(...) succeeds
+            // so the host never hits its header read timeout when the phone screen is asleep or static.
+            String lastAnnouncedCodec = DEFAULT_CODEC_TAG;
+            emitConfigHeader(out, greetingSent, gen, session.streamGen, encW, encH, curPhysW, curPhysH, curRot,
+                    lastAnnouncedCodec, curQuality.maxEdge, curQuality.bitrate, curQuality.fps);
+            greetingSent = true;
+
             MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
             byte[] scratch = new byte[131072];
             AvcConfigCache avcConfig = new AvcConfigCache();
-            boolean genHeaderSent = false;
+            boolean genHeaderSent = true;
             boolean emittedFrameThisGen = false;
             boolean sentDelayedSync = false;
             long genStartMs = SystemClock.uptimeMillis();
             long lastPollMs = genStartMs;
+            long lastWireWriteMs = genStartMs;
             long lastPtsUs = -1L;
 
             while (!session.stopped.get() && !s.isClosed() && !serverStopped.get()) {
                 long nowMs = SystemClock.uptimeMillis();
 
-                // Tri-layer rotation / display-size change check + atomic dynamic stream quality hot-reconfig
+                // Tri-layer rotation / display-topology change check + atomic dynamic stream quality hot-reconfig
                 StreamQuality desiredQuality = this.targetQuality;
                 boolean qualDirty = (desiredQuality.rev != curQuality.rev);
                 boolean dispDirty = displayChanged.getAndSet(false) || (nowMs - lastPollMs) >= POLL_INTERVAL_MS;
                 if (qualDirty || dispDirty) {
+                    int newDispId = dispId;
                     int newW = curPhysW;
                     int newH = curPhysH;
                     int newRot = curRot;
@@ -429,14 +544,17 @@ public final class ScreenStreamer {
                     if (dispDirty) {
                         lastPollMs = nowMs;
                         bridge.renewDisplayPowerLease();
-                        int[] latest = bridge.getDisplayMetrics(dispId);
+                        // Re-resolve active capture display on topology changes (foldable switches / display removal)
+                        newDispId = bridge.resolveActiveDisplayId(-1);
+                        int[] latest = bridge.getDisplayMetrics(newDispId);
                         newW = latest[0];
                         newH = latest[1];
                         newRot = latest[2];
                         newLayerStack = latest.length > 4 ? latest[4] : curLayerStack;
 
                         // Guard race where rotation updates before DisplayManagerService commits swapped W/H
-                        if (((newRot % 2) != (curRot % 2)) && newW == curPhysW && newH == curPhysH) {
+                        if (newDispId == dispId && ((newRot % 2) != (curRot % 2))
+                                && newW == curPhysW && newH == curPhysH) {
                             for (int retry = 0; retry < 3 && !session.stopped.get(); retry++) {
                                 try {
                                     Thread.sleep(35L);
@@ -444,24 +562,30 @@ public final class ScreenStreamer {
                                     Thread.currentThread().interrupt();
                                     break;
                                 }
-                                latest = bridge.getDisplayMetrics(dispId);
+                                newDispId = bridge.resolveActiveDisplayId(-1);
+                                latest = bridge.getDisplayMetrics(newDispId);
                                 newW = latest[0];
                                 newH = latest[1];
                                 newRot = latest[2];
                                 newLayerStack = latest.length > 4 ? latest[4] : curLayerStack;
-                                if (newW != curPhysW || newH != curPhysH) {
+                                if (newDispId != dispId || newW != curPhysW || newH != curPhysH) {
                                     break;
                                 }
                             }
                         }
                     }
 
-                    boolean displayDiff = (newW != curPhysW || newH != curPhysH || newRot != curRot);
+                    boolean displayDiff = (newDispId != dispId
+                            || newLayerStack != curLayerStack
+                            || newW != curPhysW
+                            || newH != curPhysH
+                            || newRot != curRot);
                     if (displayDiff || qualDirty) {
                         StreamQuality prevGood = this.lastGoodQuality != null ? this.lastGoodQuality : curQuality;
                         int[] nextEncSize = computeEncodedSize(newW, newH, desiredQuality.maxEdge);
                         int nextEncW = nextEncSize[0];
                         int nextEncH = nextEncSize[1];
+                        int prevDispId = dispId;
 
                         activePipelineRef.set(null);
                         pipeline.closeQuietly();
@@ -470,9 +594,10 @@ public final class ScreenStreamer {
                         gen++;
                         try {
                             pipeline = EncoderPipeline.start(
-                                    nextEncW, nextEncH, newW, newH, dispId, newLayerStack,
+                                    nextEncW, nextEncH, newW, newH, newDispId, newLayerStack,
                                     desiredQuality.bitrate, desiredQuality.fps);
                             activePipelineRef.set(pipeline);
+                            dispId = newDispId;
                             curPhysW = newW;
                             curPhysH = newH;
                             curRot = newRot;
@@ -499,9 +624,10 @@ public final class ScreenStreamer {
                                 int[] rbSize = computeEncodedSize(newW, newH, rolled.maxEdge);
                                 try {
                                     pipeline = EncoderPipeline.start(
-                                            rbSize[0], rbSize[1], newW, newH, dispId, newLayerStack,
+                                            rbSize[0], rbSize[1], newW, newH, newDispId, newLayerStack,
                                             rolled.bitrate, rolled.fps);
                                     activePipelineRef.set(pipeline);
+                                    dispId = newDispId;
                                     curPhysW = newW;
                                     curPhysH = newH;
                                     curRot = newRot;
@@ -511,6 +637,7 @@ public final class ScreenStreamer {
                                     encH = rbSize[1];
                                     if (greetingSent) {
                                         sendRollbackErrorPacket(out, "QUALITY_ROLLBACK", describeThrowable(t), rolled);
+                                        lastWireWriteMs = SystemClock.uptimeMillis();
                                     }
                                 } catch (Throwable rbErr) {
                                     if (!greetingSent) {
@@ -528,6 +655,13 @@ public final class ScreenStreamer {
                                 }
                                 return;
                             }
+                        }
+
+                        if (dispId != prevDispId) {
+                            if (watchers != null) {
+                                watchers.unregisterQuietly();
+                            }
+                            watchers = DisplayWatchers.register(bridge, dispId, displayChanged);
                         }
 
                         avcConfig.reset();
@@ -554,19 +688,42 @@ public final class ScreenStreamer {
 
                 int outIdx = pipeline.codec.dequeueOutputBuffer(info, DEQUEUE_TIMEOUT_US);
                 if (outIdx == MediaCodec.INFO_TRY_AGAIN_LATER) {
+                    long hbNowMs = SystemClock.uptimeMillis();
+                    if (greetingSent && (hbNowMs - lastWireWriteMs) >= HEARTBEAT_INTERVAL_MS) {
+                        sendHeartbeatPacket(out, hbNowMs);
+                        lastWireWriteMs = hbNowMs;
+                    }
                     continue;
                 } else if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                    MediaFormat outFmt = null;
                     try {
-                        MediaFormat outFmt = pipeline.codec.getOutputFormat();
-                        if (avcConfig.updateFromFormat(outFmt) && !genHeaderSent && avcConfig.hasSps()) {
-                            emitConfigHeader(out, greetingSent, gen, encW, encH, curPhysW, curPhysH, curRot,
-                                    avcConfig.getCodecString(), curQuality.maxEdge, curQuality.bitrate, curQuality.fps);
-                            genHeaderSent = true;
-                            greetingSent = true;
-                        }
+                        outFmt = pipeline.codec.getOutputFormat();
                     } catch (Throwable ignored) {}
+                    if (outFmt != null) {
+                        avcConfig.updateFromFormat(outFmt);
+                        if (avcConfig.hasSps()) {
+                            String realCodec = avcConfig.getCodecString();
+                            if (!genHeaderSent || !realCodec.equals(lastAnnouncedCodec)) {
+                                if (genHeaderSent) {
+                                    gen++;
+                                    emittedFrameThisGen = false;
+                                }
+                                emitConfigHeader(out, greetingSent, gen, session.streamGen, encW, encH, curPhysW, curPhysH, curRot,
+                                        realCodec, curQuality.maxEdge, curQuality.bitrate, curQuality.fps);
+                                lastAnnouncedCodec = realCodec;
+                                genHeaderSent = true;
+                                greetingSent = true;
+                                lastWireWriteMs = SystemClock.uptimeMillis();
+                            }
+                        }
+                    }
                     continue;
                 } else if (outIdx < 0) {
+                    long hbNowMs = SystemClock.uptimeMillis();
+                    if (greetingSent && (hbNowMs - lastWireWriteMs) >= HEARTBEAT_INTERVAL_MS) {
+                        sendHeartbeatPacket(out, hbNowMs);
+                        lastWireWriteMs = hbNowMs;
+                    }
                     continue;
                 }
 
@@ -583,18 +740,30 @@ public final class ScreenStreamer {
 
                         if ((info.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0) {
                             avcConfig.updateFromAnnexB(scratch, size);
-                            if (!genHeaderSent && avcConfig.hasSps()) {
-                                emitConfigHeader(out, greetingSent, gen, encW, encH, curPhysW, curPhysH, curRot,
-                                        avcConfig.getCodecString(), curQuality.maxEdge, curQuality.bitrate, curQuality.fps);
-                                genHeaderSent = true;
-                                greetingSent = true;
+                            if (avcConfig.hasSps()) {
+                                String realCodec = avcConfig.getCodecString();
+                                if (!genHeaderSent || !realCodec.equals(lastAnnouncedCodec)) {
+                                    if (genHeaderSent) {
+                                        gen++;
+                                        emittedFrameThisGen = false;
+                                    }
+                                    emitConfigHeader(out, greetingSent, gen, session.streamGen, encW, encH, curPhysW, curPhysH, curRot,
+                                            realCodec, curQuality.maxEdge, curQuality.bitrate, curQuality.fps);
+                                    lastAnnouncedCodec = realCodec;
+                                    genHeaderSent = true;
+                                    greetingSent = true;
+                                    lastWireWriteMs = SystemClock.uptimeMillis();
+                                }
                             }
                         } else {
                             if (!genHeaderSent) {
-                                emitConfigHeader(out, greetingSent, gen, encW, encH, curPhysW, curPhysH, curRot,
-                                        avcConfig.getCodecString(), curQuality.maxEdge, curQuality.bitrate, curQuality.fps);
+                                String codecTag = avcConfig.getCodecString();
+                                emitConfigHeader(out, greetingSent, gen, session.streamGen, encW, encH, curPhysW, curPhysH, curRot,
+                                        codecTag, curQuality.maxEdge, curQuality.bitrate, curQuality.fps);
+                                lastAnnouncedCodec = codecTag;
                                 genHeaderSent = true;
                                 greetingSent = true;
+                                lastWireWriteMs = SystemClock.uptimeMillis();
                             }
 
                             boolean isKey = (info.flags & MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0;
@@ -621,6 +790,7 @@ public final class ScreenStreamer {
                             out.flush();
 
                             emittedFrameThisGen = true;
+                            lastWireWriteMs = SystemClock.uptimeMillis();
                             Main.touchActivity();
                         }
                     }
@@ -640,9 +810,17 @@ public final class ScreenStreamer {
             if (pipeline != null) {
                 pipeline.closeQuietly();
             }
-            try {
-                s.close();
-            } catch (Throwable ignored) {}
+            // Give peer reader enough time to consume any buffered graceful-pause byte ('P')
+            // if the encode loop exited first due to a write IOException on peer close.
+            if (eofWatcher != null && !session.stopped.get()
+                    && !session.gracefulHidePause.get() && !serverStopped.get()) {
+                try {
+                    eofWatcher.join(400L);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+            closeQuietly(s);
         }
     }
 
@@ -654,11 +832,12 @@ public final class ScreenStreamer {
             int rot,
             String codecTag,
             int gen,
+            long streamGen,
             int maxEdge,
             int bitrate,
             int fps
     ) {
-        return new JsonWriter(224)
+        return new JsonWriter(256)
                 .beginObj()
                 .kv("w", encW)
                 .kv("h", encH)
@@ -667,6 +846,7 @@ public final class ScreenStreamer {
                 .kv("rotation", rot)
                 .kvAlways("codec", codecTag)
                 .kv("gen", gen)
+                .kv("streamGen", streamGen)
                 .kv("maxEdge", maxEdge)
                 .kv("bitrate", bitrate)
                 .kv("fps", fps)
@@ -678,6 +858,7 @@ public final class ScreenStreamer {
             DataOutputStream out,
             boolean greetingSent,
             int gen,
+            long streamGen,
             int encW,
             int encH,
             int physW,
@@ -688,7 +869,7 @@ public final class ScreenStreamer {
             int bitrate,
             int fps
     ) throws IOException {
-        String json = buildConfigJson(encW, encH, physW, physH, rot, codecTag, gen, maxEdge, bitrate, fps);
+        String json = buildConfigJson(encW, encH, physW, physH, rot, codecTag, gen, streamGen, maxEdge, bitrate, fps);
         if (!greetingSent) {
             // Always send Line-1 newline-terminated JSON greeting first, even if early rotation bumped gen > 1
             out.write((json + "\n").getBytes(StandardCharsets.UTF_8));
@@ -729,6 +910,13 @@ public final class ScreenStreamer {
             out.write(payload);
             out.flush();
         } catch (Throwable ignored) {}
+    }
+
+    private static void sendHeartbeatPacket(DataOutputStream out, long uptimeMs) throws IOException {
+        out.writeByte(PKT_HEARTBEAT);
+        out.writeInt(8);
+        out.writeLong(uptimeMs);
+        out.flush();
     }
 
     private static void sendRollbackErrorPacket(
@@ -904,7 +1092,7 @@ public final class ScreenStreamer {
                 int l = cachedSps[7] & 0xFF;
                 return String.format(Locale.ROOT, "avc1.%02x%02x%02x", p, c, l);
             }
-            return "avc1.640028";
+            return DEFAULT_CODEC_TAG;
         }
     }
 
@@ -918,18 +1106,19 @@ public final class ScreenStreamer {
 
     private static final class ActiveSession {
         final Socket socket;
+        final long streamGen;
         final AtomicBoolean stopped = new AtomicBoolean(false);
+        final AtomicBoolean gracefulHidePause = new AtomicBoolean(false);
         final CountDownLatch exited = new CountDownLatch(1);
 
-        ActiveSession(Socket socket) {
+        ActiveSession(Socket socket, long streamGen) {
             this.socket = socket;
+            this.streamGen = streamGen;
         }
 
         void requestStop() {
             stopped.set(true);
-            try {
-                socket.close();
-            } catch (Throwable ignored) {}
+            closeQuietly(socket);
         }
     }
 
@@ -961,6 +1150,7 @@ public final class ScreenStreamer {
             MediaCodec codec = null;
             Surface surface = null;
             CaptureDisplay capture = null;
+            boolean transferred = false;
             try {
                 codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC);
                 MediaFormat format = buildEncoderFormat(encW, encH, bitrate, maxFps, true);
@@ -978,17 +1168,19 @@ public final class ScreenStreamer {
 
                 EncoderPipeline pipe = new EncoderPipeline(codec, surface, capture);
                 pipe.requestSyncFrame();
+                transferred = true;
                 return pipe;
-            } catch (Exception e) {
-                if (capture != null) capture.closeQuietly();
-                if (codec != null) {
-                    try { codec.stop(); } catch (Throwable ignored) {}
-                    try { codec.release(); } catch (Throwable ignored) {}
+            } finally {
+                if (!transferred) {
+                    if (capture != null) capture.closeQuietly();
+                    if (codec != null) {
+                        try { codec.stop(); } catch (Throwable ignored) {}
+                        try { codec.release(); } catch (Throwable ignored) {}
+                    }
+                    if (surface != null) {
+                        try { surface.release(); } catch (Throwable ignored) {}
+                    }
                 }
-                if (surface != null) {
-                    try { surface.release(); } catch (Throwable ignored) {}
-                }
-                throw e;
             }
         }
 
@@ -1004,7 +1196,9 @@ public final class ScreenStreamer {
             format.setInteger(MediaFormat.KEY_BIT_RATE, bitrate);
             format.setInteger(MediaFormat.KEY_FRAME_RATE, maxFps);
             format.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, I_FRAME_INTERVAL_SEC);
-            // Intentionally omit KEY_REPEAT_PREVIOUS_FRAME_AFTER for true 0fps static-screen idle!
+            // Repeat last frame after 1s so static awake screens paint immediately on connect/wake
+            // without high idle FPS burn (minimized/hidden viewers still stop the encoder completely).
+            format.setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, REPEAT_PREVIOUS_FRAME_AFTER_US);
             if (includeMaxFps) {
                 try {
                     format.setFloat("max-fps-to-encoder", (float) maxFps);
@@ -1169,6 +1363,7 @@ public final class ScreenStreamer {
                 return token;
             } catch (Throwable t) {
                 destroySurfaceControlDisplay(token);
+                if (t instanceof Error) throw (Error) t;
                 if (t instanceof Exception) throw (Exception) t;
                 throw new RuntimeException(t);
             }
@@ -1306,17 +1501,17 @@ public final class ScreenStreamer {
                     DisplayManager.DisplayListener listener = new DisplayManager.DisplayListener() {
                         @Override
                         public void onDisplayAdded(int id) {
-                            if (id == dispId) displayChanged.set(true);
+                            displayChanged.set(true);
                         }
 
                         @Override
                         public void onDisplayRemoved(int id) {
-                            if (id == dispId) displayChanged.set(true);
+                            displayChanged.set(true);
                         }
 
                         @Override
                         public void onDisplayChanged(int id) {
-                            if (id == dispId) displayChanged.set(true);
+                            displayChanged.set(true);
                         }
                     };
 
