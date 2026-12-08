@@ -342,7 +342,6 @@ fn resolve_command_on_path(cmd_name: &str) -> Option<PathBuf> {
     if trimmed.is_empty() {
         return None;
     }
-    let p = Path::new(trimmed);
     let path_os = env::var_os("PATH")?;
     #[cfg(target_os = "windows")]
     let exts: Vec<String> = {
@@ -368,6 +367,7 @@ fn resolve_command_on_path(cmd_name: &str) -> Option<PathBuf> {
         }
         #[cfg(target_os = "windows")]
         {
+            let p = Path::new(trimmed);
             if p.extension().is_none() {
                 for ext in &exts {
                     let with_ext = dir.join(format!("{}{}", trimmed, ext));

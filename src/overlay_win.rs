@@ -394,6 +394,7 @@ fn sanitize_scale(scale: f64) -> f64 {
 }
 
 /// Converts a physical Win32-style `(left, top, right, bottom)` work-area rect to logical units.
+#[cfg(any(target_os = "windows", test))]
 fn physical_work_area_to_logical(rect: (i32, i32, i32, i32), scale: f64) -> Option<LogicalRect> {
     let (left, top, right, bottom) = rect;
     if right <= left || bottom <= top {
