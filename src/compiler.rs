@@ -105,7 +105,7 @@ pub struct RawNode {
     pub exp: i32,
     #[serde(default)]
     pub req: bool,
-    #[serde(default)]
+    #[serde(default, alias = "sensitive")]
     pub sens: bool,
     #[serde(default)]
     pub pwd: bool,
@@ -133,6 +133,8 @@ pub struct CompiledElement {
     pub cdp_selector: Option<String>,
     #[serde(default)]
     pub target_id: Option<String>,
+    #[serde(default)]
+    pub sensitive: bool,
     pub flags: Vec<String>,
     pub bounds: [i32; 4],
     pub center: [i32; 2],
@@ -344,30 +346,24 @@ pub fn compile_semantic_dom(
             Some(att.page.id.clone())
         };
 
-        compact_lines.push(format!(
-            "# WebView CDP [socket={} pkg={} target={} url={}]",
-            att.socket,
-            if att.pkg.is_empty() { "-" } else { &att.pkg },
-            target_id.as_deref().unwrap_or("-"),
-            att.page.url
-        ));
-
+        let mut cdp_elements = Vec::new();
         for item in &att.items {
+            let mapped_bounds = [
+                item.rect[0].saturating_add(webview_viewport_offset[0]),
+                item.rect[1].saturating_add(webview_viewport_offset[1]),
+                item.rect[2].saturating_add(webview_viewport_offset[0]),
+                item.rect[3].saturating_add(webview_viewport_offset[1]),
+            ];
+            // Skip offscreen CDP elements whose physical screen-space rect does not intersect
+            // `[0, phys_w] x [0, phys_h]` so agents never receive unclickable offscreen coords (`X-P2-24`).
+            let Some([cx, cy]) =
+                clamp_visible_center(mapped_bounds, [0, 0, 0, 0], snap.screen_w, snap.screen_h)
+            else {
+                continue;
+            };
+
             let ref_id = next_ref;
             next_ref += 1;
-
-            let mapped_bounds = [
-                item.rect[0] + webview_viewport_offset[0],
-                item.rect[1] + webview_viewport_offset[1],
-                item.rect[2] + webview_viewport_offset[0],
-                item.rect[3] + webview_viewport_offset[1],
-            ];
-            let [cx, cy] =
-                clamp_visible_center(mapped_bounds, [0, 0, 0, 0], snap.screen_w, snap.screen_h)
-                    .unwrap_or([
-                        (mapped_bounds[0] + mapped_bounds[2]) / 2,
-                        (mapped_bounds[1] + mapped_bounds[3]) / 2,
-                    ]);
 
             let role = if !item.role.is_empty() {
                 item.role.clone()
@@ -381,11 +377,12 @@ pub fn compile_semantic_dom(
                 }
             };
 
+            let is_sensitive = is_sensitive_cdp_item(item);
             let mut label_parts = Vec::new();
             if !item.text.is_empty() {
                 label_parts.push(item.text.clone());
             }
-            if !item.value.is_empty() {
+            if !is_sensitive && !item.value.is_empty() {
                 label_parts.push(format!("val={}", item.value));
             }
             if !item.placeholder.is_empty() {
@@ -393,7 +390,15 @@ pub fn compile_semantic_dom(
             }
             let label = label_parts.join(" | ");
 
-            let el = CompiledElement {
+            let mut flags = vec!["cdp".into(), "click".into()];
+            if is_sensitive {
+                flags.push("sensitive".into());
+                if item.selector.to_ascii_lowercase().contains("password") {
+                    flags.push("password".into());
+                }
+            }
+
+            cdp_elements.push(CompiledElement {
                 ref_id,
                 raw_id: -1,
                 window_type: "CDP".into(),
@@ -405,13 +410,26 @@ pub fn compile_semantic_dom(
                 cdp_socket: Some(att.socket.clone()),
                 cdp_selector: Some(item.selector.clone()),
                 target_id: target_id.clone(),
-                flags: vec!["cdp".into(), "click".into()],
+                sensitive: is_sensitive,
+                flags,
                 bounds: mapped_bounds,
                 center: [cx, cy],
                 depth: 1,
-            };
-            compact_lines.push(format_element_line(&el));
-            elements.insert(ref_id, el);
+            });
+        }
+
+        if !cdp_elements.is_empty() {
+            compact_lines.push(format!(
+                "# WebView CDP [socket={} pkg={} target={} url={}]",
+                att.socket,
+                if att.pkg.is_empty() { "-" } else { &att.pkg },
+                target_id.as_deref().unwrap_or("-"),
+                att.page.url
+            ));
+            for el in cdp_elements {
+                compact_lines.push(format_element_line(&el));
+                elements.insert(el.ref_id, el);
+            }
         }
     }
 
@@ -674,12 +692,48 @@ fn collect_passive_texts(children: &[RawNode], acc: &mut Vec<String>) {
     }
 }
 
+fn is_sensitive_cdp_item(item: &CdpDomItem) -> bool {
+    if item.sensitive {
+        return true;
+    }
+    let sel_lower = item.selector.to_ascii_lowercase();
+    let role_lower = item.role.to_ascii_lowercase();
+    sel_lower.contains("type=\"password\"")
+        || sel_lower.contains("type='password'")
+        || sel_lower.contains("current-password")
+        || sel_lower.contains("new-password")
+        || sel_lower.contains("cc-number")
+        || sel_lower.contains("cc-csc")
+        || sel_lower.contains("one-time-code")
+        || role_lower == "password"
+}
+
 fn compose_own_label(n: &RawNode) -> String {
     let mut parts = Vec::new();
-    for s in [&n.txt, &n.desc, &n.state, &n.supp, &n.hint, &n.ctitle] {
-        let trimmed = s.trim();
-        if !trimmed.is_empty() && !parts.iter().any(|p: &String| p == trimmed) {
-            parts.push(trimmed.to_string());
+    let is_sensitive = n.pwd || n.sens;
+    if is_sensitive {
+        let secret_txt = n.txt.trim();
+        for s in [&n.desc, &n.state, &n.supp, &n.hint, &n.ctitle] {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if !secret_txt.is_empty() && (trimmed == secret_txt || trimmed.contains(secret_txt)) {
+                continue;
+            }
+            if !parts.iter().any(|p: &String| p == trimmed) {
+                parts.push(trimmed.to_string());
+            }
+        }
+        if !secret_txt.is_empty() {
+            parts.push("[redacted]".to_string());
+        }
+    } else {
+        for s in [&n.txt, &n.desc, &n.state, &n.supp, &n.hint, &n.ctitle] {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() && !parts.iter().any(|p: &String| p == trimmed) {
+                parts.push(trimmed.to_string());
+            }
         }
     }
     parts.join(" | ")
@@ -762,6 +816,7 @@ fn build_element(
         cdp_socket: None,
         cdp_selector: None,
         target_id: None,
+        sensitive: n.pwd || n.sens,
         flags,
         bounds: n.b,
         center: [cx, cy],
@@ -832,11 +887,19 @@ fn format_element_line(el: &CompiledElement) -> String {
     } else {
         format!(":{}", el.flags.join(","))
     };
-    let label_part = if el.label.is_empty() {
+    let effective_label: String = if el.sensitive {
+        el.label
+            .split(" | ")
+            .filter(|part| !part.trim_start().starts_with("val="))
+            .collect::<Vec<_>>()
+            .join(" | ")
+    } else {
+        el.label.clone()
+    };
+    let label_part = if effective_label.is_empty() {
         String::new()
     } else {
-        let single_line = el
-            .label
+        let single_line = effective_label
             .replace(['\r', '\n', '\t'], " ")
             .split_whitespace()
             .collect::<Vec<_>>()
@@ -1044,6 +1107,7 @@ mod tests {
                 href: String::new(),
                 value: String::new(),
                 placeholder: String::new(),
+                sensitive: false,
                 selector: "#buy".into(),
                 rect: [200, 300, 400, 400],
             }],
@@ -1086,6 +1150,116 @@ mod tests {
     }
 
     #[test]
+    fn test_sensitive_and_password_values_redacted() {
+        let mut pwd_node = sample_raw_node(2, "NativeSecretPass!", [100, 100, 900, 200], true);
+        pwd_node.cls = "android.widget.EditText".into();
+        pwd_node.edt = true;
+        pwd_node.pwd = true;
+        pwd_node.hint = "Enter password".into();
+
+        let mut otp_child = sample_raw_node(4, "OTP-987654", [100, 250, 900, 340], false);
+        otp_child.sens = true;
+        otp_child.desc = "One-time code".into();
+        let mut card = sample_raw_node(3, "Verification Card", [100, 240, 900, 360], true);
+        card.c.push(otp_child);
+
+        let snap = RawSnapshot {
+            ok: true,
+            sdk: 35,
+            uid: 2000,
+            display_id: 0,
+            screen_state: "AWAKE_UNLOCKED".into(),
+            screen_w: 1080,
+            screen_h: 2400,
+            rotation: 0,
+            epoch: 7,
+            trunc: false,
+            hydrated_hybrid: 0,
+            agent_latency_us: 1000,
+            raw_node_count: 4,
+            webview_endpoints: Vec::new(),
+            windows: vec![RawWindow {
+                id: 1,
+                layer: 1,
+                win_type: "APP".into(),
+                title: "Auth".into(),
+                pkg: "com.example.auth".into(),
+                active: true,
+                bounds: [0, 0, 1080, 2400],
+                root: Some(RawNode {
+                    b: [0, 0, 1080, 2400],
+                    c: vec![pwd_node, card],
+                    ..sample_raw_node(1, "", [0, 0, 1080, 2400], false)
+                }),
+            }],
+        };
+
+        let cdp_att = CdpAttachment {
+            socket: "webview_devtools_remote_1".into(),
+            pkg: "com.example.auth".into(),
+            page: CdpPageTarget {
+                id: "LOGIN-1".into(),
+                title: "Sign in".into(),
+                url: "https://auth.example.com".into(),
+                target_type: "page".into(),
+                ws_url: "ws://127.0.0.1/devtools/page/LOGIN-1".into(),
+            },
+            items: vec![
+                CdpDomItem {
+                    tag: "input".into(),
+                    role: String::new(),
+                    text: String::new(),
+                    href: String::new(),
+                    value: "WebSecretPwd999!".into(),
+                    placeholder: "Password".into(),
+                    sensitive: true,
+                    selector: "input[type=\"password\"]".into(),
+                    rect: [100, 400, 900, 500],
+                },
+                CdpDomItem {
+                    tag: "input".into(),
+                    role: String::new(),
+                    text: String::new(),
+                    href: String::new(),
+                    value: "user@example.com".into(),
+                    placeholder: "Email".into(),
+                    sensitive: false,
+                    selector: "#email".into(),
+                    rect: [100, 520, 900, 620],
+                },
+            ],
+        };
+
+        let out = compile_semantic_dom("DEV1", &snap, &[cdp_att], false);
+        let serialized_state = serde_json::to_string(&out.state).unwrap();
+
+        for secret in ["NativeSecretPass!", "OTP-987654", "WebSecretPwd999!"] {
+            assert!(
+                !out.compact_text.contains(secret),
+                "compact_text leaked secret '{}': {}",
+                secret,
+                out.compact_text
+            );
+            assert!(
+                !serialized_state.contains(secret),
+                "persisted state leaked secret '{}': {}",
+                secret,
+                serialized_state
+            );
+        }
+        assert!(out.compact_text.contains("Enter password"));
+        assert!(out.compact_text.contains("val=user@example.com"));
+        let cdp_pwd = out
+            .state
+            .elements
+            .values()
+            .find(|e| e.cdp_selector.as_deref() == Some("input[type=\"password\"]"))
+            .expect("CDP password input should be emitted");
+        assert!(cdp_pwd.sensitive);
+        assert!(cdp_pwd.flags.iter().any(|f| f == "sensitive"));
+    }
+
+    #[test]
     fn test_compute_diff_emits_additions_and_removals() {
         let prev = vec![
             "@1 [btn:click] \"Keep\" (100,100)".to_string(),
@@ -1103,5 +1277,129 @@ mod tests {
         assert!(diff.contains("1 unchanged @ref IDs shifted"));
 
         assert_eq!(compute_diff(&curr, &curr), "[Diff: No UI semantic changes]");
+    }
+
+    #[test]
+    fn test_x_p2_24_skips_offscreen_cdp_elements_after_webview_offset() {
+        let mut wv_node = sample_raw_node(2, "", [0, 300, 1080, 2100], false);
+        wv_node.cls = "android.webkit.WebView".into();
+        let snap = RawSnapshot {
+            ok: true,
+            sdk: 35,
+            uid: 2000,
+            display_id: 0,
+            screen_state: "AWAKE_UNLOCKED".into(),
+            screen_w: 1080,
+            screen_h: 2400,
+            rotation: 0,
+            epoch: 9,
+            trunc: false,
+            hydrated_hybrid: 0,
+            agent_latency_us: 1200,
+            raw_node_count: 2,
+            webview_endpoints: Vec::new(),
+            windows: vec![RawWindow {
+                id: 1,
+                layer: 1,
+                win_type: "APP".into(),
+                title: "Browser".into(),
+                pkg: "com.example.web".into(),
+                active: true,
+                bounds: [0, 0, 1080, 2400],
+                root: Some(RawNode {
+                    b: [0, 0, 1080, 2400],
+                    c: vec![wv_node],
+                    ..sample_raw_node(1, "", [0, 0, 1080, 2400], false)
+                }),
+            }],
+        };
+
+        let mk_item = |text: &str, sel: &str, rect: [i32; 4]| CdpDomItem {
+            tag: "button".into(),
+            role: String::new(),
+            text: text.into(),
+            href: String::new(),
+            value: String::new(),
+            placeholder: String::new(),
+            sensitive: false,
+            selector: sel.into(),
+            rect,
+        };
+
+        let visible_and_offscreen = CdpAttachment {
+            socket: "webview_main".into(),
+            pkg: "com.example.web".into(),
+            page: CdpPageTarget {
+                id: "P1".into(),
+                title: "Page".into(),
+                url: "https://example.com".into(),
+                target_type: "page".into(),
+                ws_url: "ws://127.0.0.1/devtools/page/P1".into(),
+            },
+            items: vec![
+                // On-screen after +300 y offset -> [100, 400, 300, 500]
+                mk_item("VisibleBtn", "#vis", [100, 100, 300, 200]),
+                // Partially visible at bottom edge -> [100, 2350, 300, 2600] -> clamped [100, 2350, 300, 2400]
+                mk_item("EdgeBottomBtn", "#edge", [100, 2050, 300, 2300]),
+                // Completely below screen after +300 y offset -> [100, 2450, 300, 2550] -> skipped!
+                mk_item("OffBottom", "#off_b", [100, 2150, 300, 2250]),
+                // Completely left of screen -> [-400, 400, -50, 500] -> skipped!
+                mk_item("OffLeft", "#off_l", [-400, 100, -50, 200]),
+                // Completely right of screen -> [1100, 400, 1300, 500] -> skipped!
+                mk_item("OffRight", "#off_r", [1100, 100, 1300, 200]),
+                // Completely above screen after +300 y offset -> [100, -200, 300, -50] -> skipped!
+                mk_item("OffTop", "#off_t", [100, -500, 300, -350]),
+            ],
+        };
+
+        let all_offscreen = CdpAttachment {
+            socket: "webview_hidden".into(),
+            pkg: "com.example.web".into(),
+            page: CdpPageTarget {
+                id: "P2".into(),
+                title: "Hidden".into(),
+                url: "https://hidden.example.com".into(),
+                target_type: "page".into(),
+                ws_url: "ws://127.0.0.1/devtools/page/P2".into(),
+            },
+            items: vec![mk_item("OnlyOffscreen", "#gone", [100, 2200, 300, 2300])],
+        };
+
+        let out = compile_semantic_dom(
+            "DEV1",
+            &snap,
+            &[visible_and_offscreen, all_offscreen],
+            false,
+        );
+        let cdp_labels: Vec<&str> = out
+            .state
+            .elements
+            .values()
+            .filter(|e| e.window_type == "CDP")
+            .map(|e| e.label.as_str())
+            .collect();
+        assert_eq!(cdp_labels, vec!["VisibleBtn", "EdgeBottomBtn"]);
+
+        let vis_el = out
+            .state
+            .elements
+            .values()
+            .find(|e| e.label == "VisibleBtn")
+            .unwrap();
+        assert_eq!(vis_el.center, [200, 450]);
+
+        let edge_el = out
+            .state
+            .elements
+            .values()
+            .find(|e| e.label == "EdgeBottomBtn")
+            .unwrap();
+        assert_eq!(edge_el.center, [200, 2375]);
+        assert!(edge_el.center[0] >= 0 && edge_el.center[0] < 1080);
+        assert!(edge_el.center[1] >= 0 && edge_el.center[1] < 2400);
+
+        // Attachment with zero visible CDP elements must NOT emit an orphaned header
+        assert!(out.compact_text.contains("socket=webview_main"));
+        assert!(!out.compact_text.contains("socket=webview_hidden"));
     }
 }

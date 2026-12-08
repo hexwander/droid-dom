@@ -1,15 +1,17 @@
 use crate::adb::{
     AdbDeviceInfo, DaemonClient, PrivilegeMode, atomic_write_file, check_agent_ok,
     daemon_auth_token, ensure_video_forward_port, invalidate_device_caches,
-    list_adb_devices_detailed, resolve_serial, sanitize_serial_for_filename, validate_serial,
+    invalidate_device_caches_for_port, list_adb_devices_detailed,
+    resolve_hw_serial_cached_or_probe, resolve_serial, resolve_serial_detailed,
+    sanitize_serial_for_filename, validate_serial,
 };
 use crate::cdp;
 use crate::compiler::{PersistedSessionState, RawSnapshot, compile_semantic_dom};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::env;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -36,6 +38,9 @@ const LIVE_DECK_HTML: &str = include_str!("live_deck.html");
 const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
 const MAX_HTTP_HEADERS: usize = 64;
 const MAX_HTTP_BODY_BYTES: usize = 1024 * 1024;
+const MAX_FILE_UPLOAD_BODY_BYTES: usize = 36 * 1024 * 1024;
+const MAX_FILE_UPLOAD_RAW_BYTES: usize = 25 * 1024 * 1024;
+const MAX_CLIPBOARD_TEXT_BYTES: usize = 256 * 1024;
 const MAX_WS_CLIENT_FRAME_BYTES: usize = 1024 * 1024;
 const MAX_CONCURRENT_CONNS: usize = 64;
 const CLIENT_CONTROL_QUEUE_CAP: usize = 64;
@@ -44,12 +49,37 @@ const MAX_CACHED_GOP_FRAMES: usize = 60;
 const LAUNCH_FAILURE_COOLDOWN_SECS: u64 = 30;
 const DISMISSED_TTL_MS: u64 = 24 * 60 * 60 * 1000;
 const MAX_HUB_LOGS: usize = 200;
+const RAPID_EOF_WINDOW: Duration = Duration::from_secs(10);
+const STREAM_HEALTHY_RESET_SECS: Duration = Duration::from_secs(5);
+const RAPID_EOF_BACKOFF_MS: [u64; 2] = [450, 1200];
 const MIN_STREAM_MAX_EDGE: u32 = 480;
 const MAX_STREAM_MAX_EDGE: u32 = 2160;
 const MIN_STREAM_BITRATE: u32 = 500_000;
 const MAX_STREAM_BITRATE: u32 = 12_000_000;
 const MIN_STREAM_FPS: u32 = 10;
 const MAX_STREAM_FPS: u32 = 60;
+/// Per-viewer byte budget for queued video frames (in addition to `CLIENT_VIDEO_QUEUE_CAP` frames).
+const CLIENT_VIDEO_QUEUE_MAX_BYTES: usize = 4 * 1024 * 1024;
+/// Unified single-frame and cached-GOP byte cap (`X-P2-17`).
+const MAX_VIDEO_FRAME_BYTES: usize = 4 * 1024 * 1024;
+const MAX_CACHED_GOP_BYTES: usize = 4 * 1024 * 1024;
+/// Browser fallback reload grace window (`X-P0-02` / `X-BUG-P1-08`): preserves `user` gate &
+/// screen-off across `F5` reloads; releases & wakes only if still 0 viewers after 4 seconds.
+const BROWSER_RELOAD_GRACE: Duration = Duration::from_secs(4);
+/// Secondary idle shutdown delay in standalone browser-fallback mode (`auto_open_window && had_viewer`).
+const BROWSER_IDLE_SHUTDOWN_DELAY: Duration = Duration::from_secs(12);
+/// Ongoing upstream video liveness deadline. `ScreenStreamer` emits `PKT_HEARTBEAT` every ~4s when
+/// idle, so 15s of total silence means the encoder/pipeline is wedged and must be recovered.
+const UPSTREAM_LIVENESS_TIMEOUT: Duration = Duration::from_secs(15);
+/// Agent -> host video packet type 4: `[type=4, len=8, uptime_ms: u64 BE]` keep-alive.
+const PKT_HEARTBEAT: u8 = 4;
+/// Host-side wait for `/api/shutdown` (deck cleanup may spend up to 2.5s restoring display power).
+const SHUTDOWN_RPC_TIMEOUT_MS: u64 = 4000;
+/// One-time bootstrap nonce lifetime (`/?boot=<nonce>` -> `droiddom_sid` cookie exchange).
+const BOOT_NONCE_TTL: Duration = Duration::from_secs(120);
+const MAX_BOOT_NONCES: usize = 16;
+const MAX_DECK_SESSIONS: usize = 32;
+const SESSION_COOKIE_NAME: &str = "droiddom_sid";
 
 fn default_true() -> bool {
     true
@@ -176,14 +206,72 @@ fn normalize_stream_quality(
     (classify_quality_preset(m, b, f), m, b, f)
 }
 
-fn prefs_file_path() -> PathBuf {
+/// Per-user configuration directory for Live Deck preferences (`P2-07`):
+/// `%LOCALAPPDATA%\droiddom` (Windows), `~/Library/Application Support/droiddom` (macOS),
+/// `$XDG_CONFIG_HOME/droiddom` or `~/.config/droiddom` (Linux/other Unix). Never shared `/tmp`.
+fn user_config_dir() -> PathBuf {
     #[cfg(target_os = "windows")]
     let dir = env::var_os("LOCALAPPDATA")
+        .filter(|p| !p.is_empty())
+        .map(|p| PathBuf::from(p).join("droiddom"));
+    #[cfg(target_os = "macos")]
+    let dir = env::var_os("HOME").filter(|p| !p.is_empty()).map(|h| {
+        PathBuf::from(h)
+            .join("Library")
+            .join("Application Support")
+            .join("droiddom")
+    });
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    let dir = env::var_os("XDG_CONFIG_HOME")
+        .filter(|p| !p.is_empty() && Path::new(p).is_absolute())
         .map(|p| PathBuf::from(p).join("droiddom"))
-        .unwrap_or_else(|| env::temp_dir().join("droiddom"));
-    #[cfg(not(target_os = "windows"))]
-    let dir = env::temp_dir().join("droiddom");
-    dir.join("prefs.json")
+        .or_else(|| {
+            env::var_os("HOME")
+                .filter(|p| !p.is_empty())
+                .map(|h| PathBuf::from(h).join(".config").join("droiddom"))
+        });
+    dir.unwrap_or_else(crate::adb::private_state_dir)
+}
+
+fn ensure_private_dir(dir: &Path) {
+    let _ = fs::create_dir_all(dir);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+    }
+}
+
+fn prefs_file_path() -> PathBuf {
+    user_config_dir().join("prefs.json")
+}
+
+/// Polls a kernel-held `adb::OsFileLock` until acquired or `timeout` elapses.
+fn acquire_os_lock_blocking(
+    path: &Path,
+    metadata: &str,
+    timeout: Duration,
+) -> Result<crate::adb::OsFileLock, String> {
+    if let Some(parent) = path.parent() {
+        ensure_private_dir(parent);
+    }
+    let deadline = Instant::now() + timeout;
+    loop {
+        match crate::adb::OsFileLock::try_acquire(path, metadata) {
+            Ok(lock) => return Ok(lock),
+            Err(crate::adb::OsFileLockError::Contended(holder)) => {
+                if Instant::now() >= deadline {
+                    return Err(format!(
+                        "Timed out waiting for lock '{}' (held by {})",
+                        path.display(),
+                        holder
+                    ));
+                }
+                thread::sleep(Duration::from_millis(15));
+            }
+            Err(crate::adb::OsFileLockError::Io(e)) => return Err(e),
+        }
+    }
 }
 
 fn load_user_prefs_from(path: &Path) -> UserPrefs {
@@ -196,8 +284,15 @@ fn load_user_prefs_from(path: &Path) -> UserPrefs {
 }
 
 /// Reads existing JSON prefs from `path` (preserving any unknown fields and untouched keys from
-/// sibling Live Deck windows), merges `patch` keys, sanitizes, and writes atomically.
+/// sibling Live Deck windows), merges `patch` keys, sanitizes, and writes atomically — the whole
+/// read-merge-write runs under a kernel-held `OsFileLock` so concurrent decks never lose updates.
 fn update_and_persist_prefs_at(path: &Path, patch: &Value) -> Result<UserPrefs, String> {
+    let lock_path = path.with_extension("json.lock");
+    let _prefs_lock = acquire_os_lock_blocking(
+        &lock_path,
+        &format!("prefs pid={}", std::process::id()),
+        Duration::from_millis(2000),
+    )?;
     let mut merged_map = fs::read_to_string(path)
         .ok()
         .and_then(|raw| serde_json::from_str::<Value>(raw.trim()).ok())
@@ -275,7 +370,8 @@ fn is_same_physical_device(
 }
 
 /// Migrates active `user`/`handoff` control gates atomically across USB↔Wi-Fi transport aliases
-/// of the same physical device (`hw_serial`), and only releases `user` lock when switching to a
+/// of the same physical device (`hw_serial`), keyed by verified `hw_serial` (`X-P0-04`) with
+/// fail-closed disk verification (`X-BUG-P1-15`). Only releases `user` lock when switching to a
 /// genuinely different physical phone (`P1-6`).
 fn migrate_or_reset_control_gate(
     old_serial: &str,
@@ -284,32 +380,48 @@ fn migrate_or_reset_control_gate(
     new_hw_serial: &str,
     current_ctrl: &ControlState,
     owner_pid: u32,
-) -> ControlState {
+) -> Result<ControlState, String> {
+    if old_serial.is_empty() {
+        let mut next_ctrl = load_and_reconcile_persisted_gate_for(new_serial, new_hw_serial);
+        if next_ctrl.mode == "user" {
+            next_ctrl.owner_pid = owner_pid;
+            persist_control_gate_state(new_serial, new_hw_serial, &next_ctrl)?;
+        }
+        return Ok(next_ctrl);
+    }
     if old_serial == new_serial {
-        return current_ctrl.clone();
+        return Ok(current_ctrl.clone());
     }
     if is_same_physical_device(old_serial, old_hw_serial, new_serial, new_hw_serial) {
         let mut preserved = current_ctrl.clone();
         if preserved.mode == "user" && preserved.owner_pid == 0 {
             preserved.owner_pid = owner_pid;
         }
+        let eff_hw = if !new_hw_serial.trim().is_empty() {
+            new_hw_serial.trim()
+        } else {
+            old_hw_serial.trim()
+        };
         if preserved.mode == "user" || preserved.mode == "handoff" {
-            // Write destination gate BEFORE deleting old gate so handoff/user lock is never dropped mid-migration
-            persist_control_gate_state(new_serial, &preserved);
-            let _ = fs::remove_file(control_gate_file(old_serial));
+            // Write & verify destination physical gate BEFORE removing old serial alias file (`X-P0-04`/`X-BUG-P1-15`)
+            persist_control_gate_state(new_serial, eff_hw, &preserved)?;
+            let old_alias = control_gate_file(old_serial);
+            if old_alias != control_gate_primary_file(new_serial, eff_hw) {
+                let _ = fs::remove_file(old_alias);
+            }
         }
-        return preserved;
+        return Ok(preserved);
     }
 
     if current_ctrl.mode == "user" {
-        persist_control_gate_state(old_serial, &ControlState::default_agent());
+        persist_control_gate_state(old_serial, old_hw_serial, &ControlState::default_agent())?;
     }
-    let mut next_ctrl = load_and_reconcile_persisted_gate(new_serial);
+    let mut next_ctrl = load_and_reconcile_persisted_gate_for(new_serial, new_hw_serial);
     if next_ctrl.mode == "user" {
         next_ctrl.owner_pid = owner_pid;
-        persist_control_gate_state(new_serial, &next_ctrl);
+        persist_control_gate_state(new_serial, new_hw_serial, &next_ctrl)?;
     }
-    next_ctrl
+    Ok(next_ctrl)
 }
 
 fn extract_wifi_target_from_message(msg: &str) -> Option<String> {
@@ -381,6 +493,8 @@ pub struct EnsureDeckOutcome {
 struct LiveDiscoveryRecord {
     port: u16,
     serial: String,
+    #[serde(default)]
+    hw_serial: String,
     pid: u32,
     instance_id: String,
     token: String,
@@ -397,23 +511,18 @@ struct UserDismissedRecord {
 #[derive(Debug, Clone)]
 enum ClientQueueItem {
     Control(Vec<u8>),
-    StreamConfig {
-        stream_gen: u16,
-        frame: Vec<u8>,
-    },
-    Video {
-        stream_gen: u16,
-        is_key: bool,
-        frame: Arc<Vec<u8>>,
-    },
+    StreamConfig(Vec<u8>),
+    Video { is_key: bool, frame: Arc<Vec<u8>> },
 }
 
 struct ClientQueue {
     closed: bool,
     visible: bool,
+    active_gen: u16,
     items: VecDeque<ClientQueueItem>,
     control_count: usize,
     video_count: usize,
+    video_bytes: usize,
     awaiting_keyframe: bool,
 }
 
@@ -422,9 +531,11 @@ impl ClientQueue {
         Self {
             closed: false,
             visible: true,
+            active_gen: 0,
             items: VecDeque::with_capacity(24),
             control_count: 0,
             video_count: 0,
+            video_bytes: 0,
             awaiting_keyframe: false,
         }
     }
@@ -446,54 +557,71 @@ impl ClientQueue {
         self.control_count += 1;
     }
 
-    /// Generation barrier: evicts any older-gen queued video/config frames BEFORE enqueuing
-    /// the new `stream_config` so old-generation binaries can NEVER arrive after `stream_config` (`R2-P1-03`).
+    /// Generation barrier: updates `active_gen` and evicts ALL older queued video/config frames
+    /// BEFORE enqueuing the new `stream_config` (preserving all `Control` frames), safely handling
+    /// follow-up codec reconfigs, generation wraparound, and pump restarts (`R2-P1-03`).
     fn push_stream_config(&mut self, stream_gen: u16, raw_frame: Vec<u8>) {
         if self.closed {
             return;
         }
-        self.items.retain(|it| match it {
-            ClientQueueItem::Video { stream_gen: g, .. } if *g < stream_gen => false,
-            ClientQueueItem::StreamConfig { stream_gen: g, .. } if *g < stream_gen => false,
-            _ => true,
-        });
+        self.active_gen = stream_gen;
+        self.items
+            .retain(|it| matches!(it, ClientQueueItem::Control(_)));
         self.recount();
         self.awaiting_keyframe = false;
-        self.items.push_back(ClientQueueItem::StreamConfig {
-            stream_gen,
-            frame: raw_frame,
-        });
+        self.items
+            .push_back(ClientQueueItem::StreamConfig(raw_frame));
     }
 
-    fn push_video(&mut self, stream_gen: u16, is_key: bool, raw_frame: &Arc<Vec<u8>>) {
+    /// Enqueues one video frame. Bounded by BOTH frame count and bytes (`P1-15`): on overflow the
+    /// GOP is marked discontinuous (all queued deltas dropped, further deltas discarded until an
+    /// intact keyframe) and `true` is returned exactly once so the caller requests a fresh IDR.
+    fn push_video(&mut self, stream_gen: u16, is_key: bool, raw_frame: &Arc<Vec<u8>>) -> bool {
         if self.closed || !self.visible {
-            return;
+            return false;
+        }
+        if self.active_gen > 0 && stream_gen != self.active_gen {
+            return false;
         }
         if self.awaiting_keyframe && !is_key {
-            return;
+            return false;
         }
-        if self.video_count >= CLIENT_VIDEO_QUEUE_CAP {
-            if is_key {
+        let frame_len = raw_frame.len();
+        // Enforce single-frame byte budget even for keyframes (`X-P2-17`)
+        if frame_len > CLIENT_VIDEO_QUEUE_MAX_BYTES {
+            self.items
+                .retain(|it| !matches!(it, ClientQueueItem::Video { .. }));
+            self.recount();
+            self.awaiting_keyframe = true;
+            return true;
+        }
+        if is_key {
+            // A keyframe starts a fresh decodable group: older queued video is now redundant.
+            if self.video_count > 0
+                && (self.video_count >= CLIENT_VIDEO_QUEUE_CAP
+                    || self.video_bytes + frame_len > CLIENT_VIDEO_QUEUE_MAX_BYTES)
+            {
                 self.items
                     .retain(|it| !matches!(it, ClientQueueItem::Video { .. }));
                 self.recount();
-            } else {
-                self.items
-                    .retain(|it| !matches!(it, ClientQueueItem::Video { is_key: false, .. }));
-                self.recount();
-                self.awaiting_keyframe = true;
-                return;
             }
-        }
-        if is_key {
             self.awaiting_keyframe = false;
+        } else if self.video_count >= CLIENT_VIDEO_QUEUE_CAP
+            || self.video_bytes + frame_len > CLIENT_VIDEO_QUEUE_MAX_BYTES
+        {
+            self.items
+                .retain(|it| !matches!(it, ClientQueueItem::Video { is_key: false, .. }));
+            self.recount();
+            self.awaiting_keyframe = true;
+            return true;
         }
         self.items.push_back(ClientQueueItem::Video {
-            stream_gen,
             is_key,
             frame: Arc::clone(raw_frame),
         });
         self.video_count += 1;
+        self.video_bytes += frame_len;
+        false
     }
 
     fn set_visible(&mut self, visible: bool) -> bool {
@@ -519,9 +647,10 @@ impl ClientQueue {
                 self.control_count = self.control_count.saturating_sub(1);
                 Some(b)
             }
-            ClientQueueItem::StreamConfig { frame, .. } => Some(frame),
+            ClientQueueItem::StreamConfig(frame) => Some(frame),
             ClientQueueItem::Video { frame, .. } => {
                 self.video_count = self.video_count.saturating_sub(1);
+                self.video_bytes = self.video_bytes.saturating_sub(frame.len());
                 Some((*frame).clone())
             }
         }
@@ -530,15 +659,20 @@ impl ClientQueue {
     fn recount(&mut self) {
         let mut c = 0usize;
         let mut v = 0usize;
+        let mut vb = 0usize;
         for it in &self.items {
             match it {
                 ClientQueueItem::Control(_) => c += 1,
-                ClientQueueItem::Video { .. } => v += 1,
-                ClientQueueItem::StreamConfig { .. } => {}
+                ClientQueueItem::Video { frame, .. } => {
+                    v += 1;
+                    vb += frame.len();
+                }
+                ClientQueueItem::StreamConfig(_) => {}
             }
         }
         self.control_count = c;
         self.video_count = v;
+        self.video_bytes = vb;
     }
 }
 
@@ -564,10 +698,13 @@ impl WsClientHandle {
         }
     }
 
-    fn push_video(&self, stream_gen: u16, is_key: bool, raw_frame: &Arc<Vec<u8>>) {
+    fn push_video(&self, stream_gen: u16, is_key: bool, raw_frame: &Arc<Vec<u8>>) -> bool {
         if let Ok(mut q) = self.queue.lock() {
-            q.push_video(stream_gen, is_key, raw_frame);
+            let needs_idr = q.push_video(stream_gen, is_key, raw_frame);
             self.cv.notify_one();
+            needs_idr
+        } else {
+            false
         }
     }
 
@@ -606,9 +743,20 @@ struct StreamCoordinator {
     pump_running: bool,
     pump_epoch: u64,
     paused_for_visibility: bool,
+    /// Published ONLY after `auth <token>\n` was written AND the Line-1 greeting was read (`P1-14`).
     upstream_writer: Option<TcpStream>,
+    /// Shutdown-only handle to the in-flight upstream socket (published right after connect so a
+    /// stop can interrupt the auth/greeting phase; NEVER used to write control bytes).
+    upstream_conn: Option<TcpStream>,
+    /// Monotonic `streamGen` advertised in Line-1 video greeting JSON (`X-BUG-P1-09`).
+    upstream_stream_gen: Option<u64>,
+    /// IDR requested while the upstream writer was not yet authenticated; flushed on publish.
+    pending_idr: bool,
+    /// Viewer hide requested before Line-1 greeting finished; flushed as `'P'` once authenticated (`X-BUG-P1-09`).
+    pending_hide: bool,
     latest_stream_init: Option<(u16, String)>,
     latest_gop: VecDeque<(bool, Arc<Vec<u8>>)>,
+    latest_gop_bytes: usize,
     gop_complete: bool,
 }
 
@@ -620,8 +768,13 @@ impl StreamCoordinator {
             pump_epoch: 0,
             paused_for_visibility: false,
             upstream_writer: None,
+            upstream_conn: None,
+            upstream_stream_gen: None,
+            pending_idr: false,
+            pending_hide: false,
             latest_stream_init: None,
             latest_gop: VecDeque::with_capacity(MAX_CACHED_GOP_FRAMES),
+            latest_gop_bytes: 0,
             gop_complete: false,
         }
     }
@@ -633,55 +786,636 @@ impl StreamCoordinator {
     fn reset_gop_cache(&mut self) {
         self.latest_stream_init = None;
         self.latest_gop.clear();
+        self.latest_gop_bytes = 0;
         self.gop_complete = false;
     }
 
+    /// Replays the cached `(stream_config, contiguous GOP)` into a late-joining viewer. Returns
+    /// `true` only if the FULL GOP was enqueued intact; any queue overflow (discontinuity) or a
+    /// missing GOP returns `false` so the caller requests a fresh IDR (`P1-15`).
     fn hydrate_client(&self, client: &WsClientHandle) -> bool {
         if let Some((stream_gen, init_json)) = &self.latest_stream_init {
             client.push_stream_config(*stream_gen, encode_ws_frame(0x81, init_json.as_bytes()));
             if self.gop_complete && !self.latest_gop.is_empty() {
+                let mut intact = true;
                 for (is_key, frame) in &self.latest_gop {
-                    client.push_video(*stream_gen, *is_key, frame);
+                    if client.push_video(*stream_gen, *is_key, frame) {
+                        intact = false;
+                    }
                 }
-                return true;
+                return intact;
             }
             return false;
         }
         false
     }
 
-    fn send_idr_request(&self) {
+    /// Writes `'R'` (request IDR) to the authenticated upstream socket, or queues it until the
+    /// writer is published after auth + greeting (never ahead of the auth line).
+    fn send_idr_request(&mut self) {
         if let Some(ref sock) = self.upstream_writer
             && let Ok(mut w) = sock.try_clone()
         {
+            self.pending_idr = false;
             let _ = w.write_all(b"R").and_then(|_| w.flush());
+        } else {
+            self.pending_idr = true;
         }
     }
 
     fn stop_upstream_socket(&mut self) {
+        self.pending_idr = false;
+        self.pending_hide = false;
+        self.upstream_stream_gen = None;
         if let Some(sock) = self.upstream_writer.take() {
             let _ = sock.shutdown(Shutdown::Both);
+        }
+        if let Some(sock) = self.upstream_conn.take() {
+            let _ = sock.shutdown(Shutdown::Both);
+        }
+    }
+
+    /// Transient viewer-hide pause (`P1-26` / `X-BUG-P1-09`): writes `'P'` + `Shutdown::Write`
+    /// half-close (avoiding TCP RST) and returns `(sock, streamGen)` so the caller can drain peer
+    /// FIN (500ms cap) and send `stream_pause\t<gen>` via command channel when `screen_power_off`.
+    /// If the handshake hasn't finished yet, records `pending_hide` so the pump pauses cleanly
+    /// right after Line-1 greeting instead of abruptly aborting and waking the OLED panel.
+    fn pause_upstream_for_hide(
+        &mut self,
+        preserve_screen_off: bool,
+    ) -> Option<(TcpStream, Option<u64>)> {
+        self.pending_idr = false;
+        let stream_gen = self.upstream_stream_gen.take();
+        if let Some(sock) = self.upstream_writer.take() {
+            self.pending_hide = false;
+            // Drop `upstream_conn` without `Shutdown::Both` so we never RST the half-closed socket
+            let _ = self.upstream_conn.take();
+            if let Ok(mut w) = sock.try_clone() {
+                let _ = w.write_all(b"P").and_then(|_| w.flush());
+            }
+            let _ = sock.shutdown(Shutdown::Write);
+            return Some((sock, stream_gen));
+        }
+        if self.upstream_conn.is_some() {
+            if preserve_screen_off {
+                self.pending_hide = true;
+            } else if let Some(sock) = self.upstream_conn.take() {
+                let _ = sock.shutdown(Shutdown::Both);
+            }
+        }
+        None
+    }
+}
+
+fn drain_socket_fin(mut sock: TcpStream, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    let _ = sock.set_read_timeout(Some(Duration::from_millis(120)));
+    let mut buf = [0u8; 4096];
+    while Instant::now() < deadline {
+        match sock.read(&mut buf) {
+            Ok(0) => break,
+            Ok(_) => continue,
+            Err(e) if is_read_timeout(&e) => continue,
+            Err(_) => break,
         }
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RapidEofDecision {
+    RetryAfter(Duration),
+    CircuitBreak,
+}
+
+#[derive(Debug, Default)]
+struct RapidEofTracker {
+    rapid_eof_count: u32,
+    window_started_at: Option<Instant>,
+    stream_first_frame_at: Option<Instant>,
+    last_stream_healthy_at: Option<Instant>,
+    conflict_paused: bool,
+}
+
+impl RapidEofTracker {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn reset_for_manual_retry(&mut self) {
+        self.rapid_eof_count = 0;
+        self.window_started_at = None;
+        self.stream_first_frame_at = None;
+        self.conflict_paused = false;
+    }
+
+    fn on_pump_started(&mut self) {
+        self.stream_first_frame_at = None;
+    }
+
+    /// Resets `rapid_eof_count` once frames have flowed continuously for `>= 5s`.
+    /// NOTE: never clears `conflict_paused` — only an explicit user Reconnect or a session change
+    /// may re-arm a tripped circuit breaker (`P1-17`).
+    fn on_frame_received(&mut self, now: Instant) {
+        let first = *self.stream_first_frame_at.get_or_insert(now);
+        if now.saturating_duration_since(first) >= STREAM_HEALTHY_RESET_SECS {
+            self.rapid_eof_count = 0;
+            self.window_started_at = None;
+            self.last_stream_healthy_at = Some(now);
+        }
+    }
+
+    /// Records a video drop while the device remains `"device"` (online) in ADB.
+    /// Applies `450ms` -> `1200ms` backoff and trips the circuit breaker at `>= 3` drops within 10s.
+    fn record_online_drop(&mut self, now: Instant) -> RapidEofDecision {
+        if let Some(first) = self.stream_first_frame_at
+            && now.saturating_duration_since(first) >= STREAM_HEALTHY_RESET_SECS
+        {
+            self.rapid_eof_count = 0;
+            self.window_started_at = None;
+            self.last_stream_healthy_at = Some(now);
+        } else if let Some(win_start) = self.window_started_at
+            && now.saturating_duration_since(win_start) > RAPID_EOF_WINDOW
+        {
+            self.rapid_eof_count = 0;
+            self.window_started_at = None;
+        }
+        self.stream_first_frame_at = None;
+
+        if let Some(healthy_at) = self.last_stream_healthy_at
+            && let Some(win_start) = self.window_started_at
+            && healthy_at >= win_start
+        {
+            self.rapid_eof_count = 0;
+            self.window_started_at = None;
+        }
+
+        if self.window_started_at.is_none() {
+            self.window_started_at = Some(now);
+        }
+        self.rapid_eof_count = self.rapid_eof_count.saturating_add(1);
+
+        let idx = (self.rapid_eof_count as usize).saturating_sub(1);
+        if let Some(&delay_ms) = RAPID_EOF_BACKOFF_MS.get(idx) {
+            RapidEofDecision::RetryAfter(Duration::from_millis(delay_ms))
+        } else {
+            self.conflict_paused = true;
+            RapidEofDecision::CircuitBreak
+        }
+    }
+
+    fn mark_conflict_paused(&mut self) -> bool {
+        if self.conflict_paused {
+            false
+        } else {
+            self.conflict_paused = true;
+            true
+        }
+    }
+
+    fn is_conflict_paused(&self) -> bool {
+        self.conflict_paused
+    }
+}
+
+/// Kernel-held deck lease file keyed by one identity component (`hw:<hw_serial>` or
+/// `serial:<serial>`), stored in the private per-user state dir (`P1-10`/`P1-11`).
+fn deck_lock_file(key: &str) -> PathBuf {
+    let safe = sanitize_serial_for_filename(key);
+    crate::adb::private_state_dir().join(format!("deck_{}.lock", safe))
+}
+
+/// Lock keys covering a phone's physical identity: the hardware serial (shared by its USB and
+/// Wi-Fi transports) plus the transport serial (covers phones whose `hw_serial` is unknown).
+fn deck_lock_keys(serial: &str, hw_serial: &str) -> Vec<String> {
+    let mut keys = Vec::with_capacity(2);
+    let hw = hw_serial.trim();
+    if !hw.is_empty() {
+        keys.push(format!("hw_{}", hw));
+    }
+    let s = serial.trim();
+    if !s.is_empty() {
+        keys.push(format!("serial_{}", s));
+    }
+    keys
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum DeckLockAcquireError {
+    /// Another live process holds the kernel lock (`holder` = its lock metadata).
+    Contended {
+        holder: String,
+    },
+    Io(String),
+}
+
+/// Exclusive per-PHYSICAL-phone Live Deck lease backed by kernel file locks (`LockFileEx` /
+/// `flock`) held via open handles for the whole deck lifetime. There is no unlink-reclaim path:
+/// a crashed owner's lock is released by the kernel, eliminating the stale-lock TOCTOU (`P1-10`)
+/// and concurrent USB + Wi-Fi launches for the same phone (`P1-11`).
+struct DeckLockGuard {
+    locks: Vec<crate::adb::OsFileLock>,
+    keys: Vec<String>,
+}
+
+/// Pending lock extension acquired before a device switch/reconnect and committed ONLY on
+/// success (`X-BUG-P1-12`): dropping without committing releases newly acquired locks cleanly.
+struct PendingDeckLock {
+    locks: Vec<crate::adb::OsFileLock>,
+    keys: Vec<String>,
+}
+
+impl DeckLockGuard {
+    fn acquire_for_device(
+        serial: &str,
+        hw_serial: &str,
+        instance_id: &str,
+    ) -> Result<Self, DeckLockAcquireError> {
+        let keys = deck_lock_keys(serial, hw_serial);
+        let paths: Vec<PathBuf> = keys.iter().map(|k| deck_lock_file(k)).collect();
+        Self::acquire_paths(&paths, keys, instance_id)
+    }
+
+    fn acquire_paths(
+        paths: &[PathBuf],
+        keys: Vec<String>,
+        instance_id: &str,
+    ) -> Result<Self, DeckLockAcquireError> {
+        let meta = format!("{}:{}", std::process::id(), instance_id);
+        let mut locks = Vec::with_capacity(paths.len());
+        for path in paths {
+            if let Some(parent) = path.parent() {
+                ensure_private_dir(parent);
+            }
+            match crate::adb::OsFileLock::try_acquire(path, &meta) {
+                Ok(lock) => locks.push(lock),
+                Err(crate::adb::OsFileLockError::Contended(holder)) => {
+                    // Previously acquired locks drop here (released by the kernel handle close)
+                    return Err(DeckLockAcquireError::Contended { holder });
+                }
+                Err(crate::adb::OsFileLockError::Io(e)) => {
+                    return Err(DeckLockAcquireError::Io(format!(
+                        "Failed acquiring deck lock '{}': {}",
+                        path.display(),
+                        e
+                    )));
+                }
+            }
+        }
+        Ok(Self { locks, keys })
+    }
+
+    fn covers_key(&self, key: &str) -> bool {
+        self.keys.iter().any(|k| k == key)
+    }
+
+    /// Acquires missing lock keys for `(serial, hw_serial)` into a rollback-safe `PendingDeckLock`
+    /// that is merged into `self` ONLY when the caller commits (`X-BUG-P1-12`).
+    fn prepare_extend_for_device(
+        &self,
+        serial: &str,
+        hw_serial: &str,
+        instance_id: &str,
+    ) -> Result<PendingDeckLock, DeckLockAcquireError> {
+        let missing: Vec<String> = deck_lock_keys(serial, hw_serial)
+            .into_iter()
+            .filter(|k| !self.covers_key(k))
+            .collect();
+        if missing.is_empty() {
+            return Ok(PendingDeckLock {
+                locks: Vec::new(),
+                keys: Vec::new(),
+            });
+        }
+        let paths: Vec<PathBuf> = missing.iter().map(|k| deck_lock_file(k)).collect();
+        let mut extra = Self::acquire_paths(&paths, missing, instance_id)?;
+        Ok(PendingDeckLock {
+            locks: std::mem::take(&mut extra.locks),
+            keys: std::mem::take(&mut extra.keys),
+        })
+    }
+
+    fn commit_extension(&mut self, mut pending: PendingDeckLock) {
+        self.locks.append(&mut pending.locks);
+        self.keys.append(&mut pending.keys);
+    }
+
+    #[cfg(test)]
+    fn extend_for_device(
+        &mut self,
+        serial: &str,
+        hw_serial: &str,
+        instance_id: &str,
+    ) -> Result<(), DeckLockAcquireError> {
+        let pending = self.prepare_extend_for_device(serial, hw_serial, instance_id)?;
+        self.commit_extension(pending);
+        Ok(())
+    }
+
+    fn release(&mut self) {
+        self.locks.clear();
+        self.keys.clear();
+    }
+}
+
+impl std::fmt::Debug for DeckLockGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DeckLockGuard")
+            .field("keys", &self.keys)
+            .field("lock_count", &self.locks.len())
+            .finish()
+    }
+}
+
+impl Drop for DeckLockGuard {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+fn deck_lock_contended_owner_pid(holder: &str) -> Option<u32> {
+    holder
+        .trim()
+        .split(':')
+        .next()
+        .and_then(|p| p.trim().parse::<u32>().ok())
+        .filter(|&p| p > 0)
+}
+/// Atomic snapshot of the active device session (`P0-01`): serial, hardware serial and epoch are
+/// published together under ONE `RwLock`, so a request can never validate Phone A's epoch and then
+/// dispatch to Phone B's serial. Device-scoped HTTP routes hold a READ lease across validation +
+/// device dispatch; switches / hot-plug reconnects / shutdown take the WRITE lock to commit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ActiveSessionIdentity {
+    serial: String,
+    hw_serial: String,
+    epoch: u64,
+    /// `true` while a switch / hot-plug reconnect / shutdown is mid-flight: device-scoped requests
+    /// are refused (409) until the next identity is committed.
+    transitioning: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SessionLeaseError {
+    Missing,
+    Malformed,
+    Stale {
+        current_epoch: u64,
+        active_serial: String,
+    },
+    Transitioning {
+        current_epoch: u64,
+        active_serial: String,
+    },
+}
+
+impl SessionLeaseError {
+    fn status_and_body(&self) -> (u16, Value) {
+        match self {
+            SessionLeaseError::Missing => (
+                400,
+                json!({
+                    "ok": false,
+                    "code": "MISSING_SESSION_EPOCH",
+                    "error": "Device-scoped request requires integer `sessionEpoch`"
+                }),
+            ),
+            SessionLeaseError::Malformed => (
+                400,
+                json!({
+                    "ok": false,
+                    "code": "MISSING_SESSION_EPOCH",
+                    "error": "`sessionEpoch` must be a non-negative integer"
+                }),
+            ),
+            SessionLeaseError::Stale {
+                current_epoch,
+                active_serial,
+            } => (
+                409,
+                json!({
+                    "ok": false,
+                    "code": "STALE_SESSION",
+                    "error": "Active device session changed; stale request dropped",
+                    "sessionEpoch": current_epoch,
+                    "activeSerial": active_serial
+                }),
+            ),
+            SessionLeaseError::Transitioning {
+                current_epoch,
+                active_serial,
+            } => (
+                409,
+                json!({
+                    "ok": false,
+                    "code": "STALE_SESSION",
+                    "error": "Device session is switching; request dropped",
+                    "transitioning": true,
+                    "sessionEpoch": current_epoch,
+                    "activeSerial": active_serial
+                }),
+            ),
+        }
+    }
+}
+
+/// Pure `sessionEpoch` (+ optional `expectedSerial`) validation against one identity snapshot.
+/// Missing / non-integer epochs are rejected (400) — never silently accepted (`P0-01`).
+fn validate_session_request(
+    ident: &ActiveSessionIdentity,
+    req_epoch: Option<&Value>,
+    expected_serial: Option<&str>,
+) -> Result<(), SessionLeaseError> {
+    let epoch = match req_epoch {
+        None | Some(Value::Null) => return Err(SessionLeaseError::Missing),
+        Some(v) => v.as_u64().ok_or(SessionLeaseError::Malformed)?,
+    };
+    if ident.transitioning {
+        return Err(SessionLeaseError::Transitioning {
+            current_epoch: ident.epoch,
+            active_serial: ident.serial.clone(),
+        });
+    }
+    let serial_mismatch = expected_serial
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_some_and(|s| s != ident.serial);
+    if epoch != ident.epoch || serial_mismatch {
+        return Err(SessionLeaseError::Stale {
+            current_epoch: ident.epoch,
+            active_serial: ident.serial.clone(),
+        });
+    }
+    Ok(())
+}
+
+/// Pure `POST /api/control` validation (`X-P0-03`):
+/// - UI callers (`require_epoch == true` or `req_epoch.is_some()`) MUST provide a valid matching
+///   `sessionEpoch` (and matching `expectedSerial` if present).
+/// - CLI/MCP callers without `sessionEpoch` MUST provide a matching `expectedSerial` (or same
+///   verified `hw_serial`) so a hub that switched to Phone B returns `409 STALE_SESSION` instead
+///   of mutating Phone B's gate!
+fn validate_control_request(
+    ident: &ActiveSessionIdentity,
+    req_epoch: Option<&Value>,
+    expected_serial: Option<&str>,
+    expected_hw_serial: Option<&str>,
+    require_epoch: bool,
+) -> Result<(), SessionLeaseError> {
+    let has_epoch = req_epoch.is_some_and(|v| !v.is_null());
+    if require_epoch || has_epoch {
+        return validate_session_request(ident, req_epoch, expected_serial);
+    }
+    let exp = expected_serial
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or(SessionLeaseError::Missing)?;
+    if ident.transitioning {
+        return Err(SessionLeaseError::Transitioning {
+            current_epoch: ident.epoch,
+            active_serial: ident.serial.clone(),
+        });
+    }
+    let matches_serial = exp == ident.serial;
+    let matches_hw = !ident.hw_serial.is_empty()
+        && expected_hw_serial
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_some_and(|hw| hw == ident.hw_serial);
+    if !matches_serial && !matches_hw {
+        return Err(SessionLeaseError::Stale {
+            current_epoch: ident.epoch,
+            active_serial: ident.serial.clone(),
+        });
+    }
+    Ok(())
+}
+
+/// Parses `sessionEpoch` from a query string into a JSON value for `validate_session_request`
+/// (numeric -> Number, anything else -> String so it is reported as malformed).
+fn query_session_epoch_value(raw_path: &str) -> Option<Value> {
+    let raw = extract_query_param(raw_path, "sessionEpoch")?;
+    match raw.trim().parse::<u64>() {
+        Ok(n) => Some(json!(n)),
+        Err(_) => Some(Value::String(raw)),
+    }
+}
+
+/// Short-lived session state replacing blocking-I/O `RwLock` leases (`X-BUG-P1-07`):
+/// `/api/health`, `/api/control-gate`, and `/api/control` read/commit under this nanosecond mutex
+/// and NEVER block behind a 60s file upload or pending device switch!
+struct SessionState {
+    ident: ActiveSessionIdentity,
+    in_flight: usize,
+}
+
+struct SessionLease<'a> {
+    hub: &'a LiveHub,
+    serial: String,
+    #[allow(dead_code)]
+    hw_serial: String,
+    epoch: u64,
+}
+
+impl Drop for SessionLease<'_> {
+    fn drop(&mut self) {
+        let (lock, cvar) = &self.hub.session;
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        st.in_flight = st.in_flight.saturating_sub(1);
+        if st.in_flight == 0 {
+            cvar.notify_all();
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct ViewerRendererState {
+    webcodecs_supported: Option<bool>,
+    first_frame_painted: bool,
+    session_epoch: u64,
+    stream_gen: u16,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+struct StreamConflictInfo {
+    kind: String, // "competing_owner" | "rapid_eof"
+    message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    owner_port: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    owner_serial: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReloadGraceAction {
+    Cancelled,
+    CleanupOnly,
+    CleanupAndScheduleIdleShutdown,
+}
+
+fn evaluate_reload_grace_expiry(
+    gen_matches: bool,
+    shutdown: bool,
+    client_count: usize,
+    auto_open_window: bool,
+    had_viewer: bool,
+    has_native_overlay: bool,
+) -> ReloadGraceAction {
+    if !gen_matches || shutdown || client_count > 0 || has_native_overlay {
+        return ReloadGraceAction::Cancelled;
+    }
+    if auto_open_window && had_viewer {
+        ReloadGraceAction::CleanupAndScheduleIdleShutdown
+    } else {
+        ReloadGraceAction::CleanupOnly
+    }
+}
+
+fn host_os_name() -> &'static str {
+    if cfg!(target_os = "windows") {
+        "windows"
+    } else if cfg!(target_os = "macos") {
+        "macos"
+    } else {
+        "linux"
+    }
+}
+
+fn session_cookie_name(port: u16) -> String {
+    format!("{}_{}", SESSION_COOKIE_NAME, port)
+}
+
 struct LiveHub {
-    serial: RwLock<String>,
-    active_hw_serial: RwLock<String>,
+    session: (Mutex<SessionState>, Condvar),
     active_model: RwLock<String>,
     active_rom: RwLock<String>,
     active_android_version: RwLock<String>,
     conn_state: RwLock<String>, // "connected" | "reconnecting" | "waiting_for_device"
-    session_epoch: AtomicU64,
     screen_power_off: AtomicBool,
+    device_interactive: AtomicBool,
+    rotation_frozen: AtomicBool,
+    conflict_reason: Mutex<Option<StreamConflictInfo>>,
+    active_touch_pointer: Mutex<Option<(String, f64, f64)>>,
     logs: Mutex<VecDeque<Value>>,
     prefs: Mutex<UserPrefs>,
+    /// Transition lock serializing switch / hot-plug / waiting-state side effects / shutdown.
     device_switch_lock: Mutex<()>,
     cleanup_state: (Mutex<CleanupPhase>, Condvar),
+    display_restored_on_shutdown: AtomicBool,
+    deck_lock: Mutex<Option<DeckLockGuard>>,
+    stream_health: Mutex<RapidEofTracker>,
+    caches_invalidated_serial: Mutex<Option<String>>,
     privilege: PrivilegeMode,
     port: u16,
+    auto_open_window: bool,
+    had_viewer: AtomicBool,
+    viewer_grace_gen: AtomicU64,
     instance_id: String,
     token: String,
+    /// One-time bootstrap nonces (nonce -> expiry) handed only to the launched overlay/browser.
+    boot_nonces: Mutex<HashMap<String, Instant>>,
+    /// Valid `droiddom_sid_<port>` HttpOnly session cookies in LRU order (`X-P2-18`).
+    deck_sessions: Mutex<VecDeque<String>>,
     owner_parent_pid: Option<u32>,
     video_fwd_port: Mutex<u16>,
     control: Mutex<ControlState>,
@@ -693,6 +1427,8 @@ struct LiveHub {
     next_client_id: AtomicU64,
     active_conns: AtomicUsize,
     shutdown_flag: AtomicBool,
+    /// Per-viewer renderer readiness keyed by WS client id (`X-BUG-P1-18`).
+    viewer_renderers: Mutex<HashMap<u64, ViewerRendererState>>,
     overlay_proxy:
         Arc<Mutex<Option<tao::event_loop::EventLoopProxy<crate::overlay_win::OverlayCmd>>>>,
 }
@@ -706,12 +1442,21 @@ enum SwitchDeviceError {
 }
 
 impl LiveHub {
+    fn session_snapshot(&self) -> ActiveSessionIdentity {
+        self.session
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .ident
+            .clone()
+    }
+
     fn active_serial(&self) -> String {
-        self.serial.read().unwrap().clone()
+        self.session_snapshot().serial
     }
 
     fn active_hw_serial(&self) -> String {
-        self.active_hw_serial.read().unwrap().clone()
+        self.session_snapshot().hw_serial
     }
 
     fn active_model(&self) -> String {
@@ -731,37 +1476,89 @@ impl LiveHub {
     }
 
     fn current_session_epoch(&self) -> u64 {
-        self.session_epoch.load(Ordering::SeqCst)
+        self.session_snapshot().epoch
     }
 
-    fn bump_session_epoch(&self) -> u64 {
-        self.session_epoch.fetch_add(1, Ordering::SeqCst) + 1
+    fn current_conflict_json(&self) -> Value {
+        self.conflict_reason
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|c| serde_json::to_value(c).ok())
+            .unwrap_or(Value::Null)
     }
 
-    fn set_conn_state(&self, next: &str) -> bool {
-        let mut guard = self.conn_state.write().unwrap();
-        if *guard == next {
-            return false;
+    fn reset_viewer_first_frame_flags(&self) {
+        let mut map = self.viewer_renderers.lock().unwrap();
+        for st in map.values_mut() {
+            st.first_frame_painted = false;
+            st.stream_gen = 0;
         }
-        *guard = next.to_string();
-        true
     }
 
-    fn apply_device_identity(
+    /// Acquires a non-blocking RAII `SessionLease` under the nanosecond `Mutex<SessionState>`
+    /// (`X-BUG-P1-07`). Never holds any OS lock across blocking I/O!
+    fn acquire_session_lease(
+        &self,
+        req_epoch: Option<&Value>,
+        expected_serial: Option<&str>,
+    ) -> Result<SessionLease<'_>, SessionLeaseError> {
+        let mut st = self.session.0.lock().unwrap_or_else(|e| e.into_inner());
+        validate_session_request(&st.ident, req_epoch, expected_serial)?;
+        st.in_flight += 1;
+        Ok(SessionLease {
+            hub: self,
+            serial: st.ident.serial.clone(),
+            hw_serial: st.ident.hw_serial.clone(),
+            epoch: st.ident.epoch,
+        })
+    }
+
+    /// Starts a device transition: atomically marks `transitioning = true` and bumps `epoch` under
+    /// the short mutex, then waits on the `Condvar` (releasing the mutex while waiting so
+    /// `/api/health`, `/api/control-gate`, and `/api/control` stay non-blocking!) until all
+    /// in-flight device leases drop (`X-BUG-P1-07`).
+    fn begin_session_transition(&self) -> u64 {
+        let (lock, cvar) = &self.session;
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        st.ident.epoch = st.ident.epoch.wrapping_add(1).max(1);
+        st.ident.transitioning = true;
+        let epoch = st.ident.epoch;
+        while st.in_flight > 0 {
+            st = cvar.wait(st).unwrap_or_else(|e| e.into_inner());
+        }
+        epoch
+    }
+
+    /// Reverts a failed transition (same device stays active) under a fresh epoch.
+    fn abort_session_transition(&self) -> u64 {
+        let mut st = self.session.0.lock().unwrap_or_else(|e| e.into_inner());
+        st.ident.epoch = st.ident.epoch.wrapping_add(1).max(1);
+        st.ident.transitioning = false;
+        st.ident.epoch
+    }
+
+    /// Atomically publishes `(serial, hw_serial, epoch)` for the newly active device.
+    /// Returns `(old_serial, new_epoch)`.
+    fn commit_device_identity(
         &self,
         new_serial: &str,
         hw_serial: &str,
         model: &str,
         rom: &str,
         android_version: &str,
-    ) -> String {
-        let old_serial = {
-            let mut s = self.serial.write().unwrap();
-            std::mem::replace(&mut *s, new_serial.to_string())
+    ) -> (String, u64) {
+        let (old_serial, new_epoch) = {
+            let mut st = self.session.0.lock().unwrap_or_else(|e| e.into_inner());
+            let old = std::mem::replace(&mut st.ident.serial, new_serial.to_string());
+            if !hw_serial.is_empty() || old != new_serial {
+                st.ident.hw_serial = hw_serial.to_string();
+            }
+            st.ident.epoch = st.ident.epoch.wrapping_add(1).max(1);
+            st.ident.transitioning = false;
+            (old, st.ident.epoch)
         };
-        if !hw_serial.is_empty() || old_serial != new_serial {
-            *self.active_hw_serial.write().unwrap() = hw_serial.to_string();
-        }
+        self.reset_viewer_first_frame_flags();
         if !model.is_empty() {
             *self.active_model.write().unwrap() = model.to_string();
         }
@@ -771,7 +1568,16 @@ impl LiveHub {
         if !android_version.is_empty() || old_serial != new_serial {
             *self.active_android_version.write().unwrap() = android_version.to_string();
         }
-        old_serial
+        (old_serial, new_epoch)
+    }
+
+    fn set_conn_state(&self, next: &str) -> bool {
+        let mut guard = self.conn_state.write().unwrap();
+        if *guard == next {
+            return false;
+        }
+        *guard = next.to_string();
+        true
     }
 
     fn push_log(&self, level: &str, msg: impl Into<String>) {
@@ -790,13 +1596,71 @@ impl LiveHub {
         self.broadcast_text(&entry.to_string());
     }
 
-    fn update_discovery_for_serial_switch(&self, old_serial: &str, new_serial: &str) {
-        if old_serial != new_serial {
+    /// Mints a one-time bootstrap URL (`/?boot=<nonce>`) for the overlay / browser launcher.
+    fn mint_boot_url(&self) -> String {
+        let nonce = generate_random_hex_128();
+        if let Ok(mut map) = self.boot_nonces.lock() {
+            let now = Instant::now();
+            map.retain(|_, exp| *exp > now);
+            while map.len() >= MAX_BOOT_NONCES {
+                let Some(oldest) = map
+                    .iter()
+                    .min_by_key(|(_, exp)| **exp)
+                    .map(|(k, _)| k.clone())
+                else {
+                    break;
+                };
+                map.remove(&oldest);
+            }
+            map.insert(nonce.clone(), now + BOOT_NONCE_TTL);
+        }
+        format!("http://127.0.0.1:{}/?boot={}", self.port, nonce)
+    }
+
+    /// Redeems a bootstrap nonce exactly once; returns a session id (reusing `existing_sid` if
+    /// already valid on this browser profile, else minting a fresh one with LRU eviction `X-P2-18`).
+    fn redeem_boot_nonce(&self, nonce: &str, existing_sid: Option<&str>) -> Option<String> {
+        let mut nonces = self.boot_nonces.lock().ok()?;
+        let mut sessions = self.deck_sessions.lock().ok()?;
+        redeem_boot_nonce_in(
+            &mut nonces,
+            &mut sessions,
+            nonce,
+            existing_sid,
+            Instant::now(),
+        )
+    }
+
+    fn is_valid_deck_session(&self, sid: &str) -> bool {
+        let Ok(mut sessions) = self.deck_sessions.lock() else {
+            return false;
+        };
+        if let Some(pos) = sessions.iter().position(|known| ct_eq(known, sid)) {
+            if let Some(val) = sessions.remove(pos) {
+                sessions.push_back(val);
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    fn update_discovery_for_serial_switch(
+        &self,
+        old_serial: &str,
+        new_serial: &str,
+        hw_serial: &str,
+    ) {
+        if !old_serial.is_empty() && old_serial != new_serial {
             remove_discovery_if_owned(old_serial, &self.instance_id);
+        }
+        if new_serial.is_empty() {
+            return;
         }
         let rec = LiveDiscoveryRecord {
             port: self.port,
             serial: new_serial.to_string(),
+            hw_serial: hw_serial.to_string(),
             pid: std::process::id(),
             instance_id: self.instance_id.clone(),
             token: self.token.clone(),
@@ -876,31 +1740,244 @@ impl LiveHub {
         st.reset_gop_cache();
     }
 
+    fn has_visible_clients(&self) -> bool {
+        let st = self.stream.lock().unwrap();
+        !st.paused_for_visibility && st.visible_client_count() > 0
+    }
+
+    /// Returns `Some(owner)` if the discovery file on disk for `serial` now belongs to a
+    /// DIFFERENT live Live Deck instance whose PID is still alive.
+    fn competing_discovery_owner(&self, serial: &str) -> Option<LiveDiscoveryRecord> {
+        let rec = read_discovery_record(serial)?;
+        if ct_eq(&rec.instance_id, &self.instance_id) {
+            return None;
+        }
+        if rec.pid > 0 && !is_pid_alive(rec.pid) {
+            return None;
+        }
+        Some(rec)
+    }
+
+    /// Pauses the video pump cleanly when another live Live Deck instance owns `serial`,
+    /// preventing ping-pong eviction & reconnect storms, and persists structured conflict info (`X-UX-P1-02`).
+    fn pause_for_competing_owner(&self, serial: &str, owner: &LiveDiscoveryRecord) {
+        self.stop_video_pump_cleanly();
+        let message = format!(
+            "Another DroidDOM Live Deck (:{}) is currently connected to {}. Close the other window or click Reconnect to retry.",
+            owner.port, serial
+        );
+        *self.conflict_reason.lock().unwrap() = Some(StreamConflictInfo {
+            kind: "competing_owner".into(),
+            message: message.clone(),
+            owner_port: Some(owner.port),
+            owner_serial: Some(owner.serial.clone()),
+        });
+        let newly_paused = self.stream_health.lock().unwrap().mark_conflict_paused();
+        if newly_paused {
+            self.push_log(
+                "warn",
+                format!(
+                    "Another Live Deck instance (pid {}, port {}) now owns {} — pausing video pump to avoid reconnect storm.",
+                    owner.pid, owner.port, serial
+                ),
+            );
+            let payload = json!({
+                "type": "stream_error",
+                "error": "STREAM_CONFLICT",
+                "kind": "competing_owner",
+                "ownerPort": owner.port,
+                "ownerSerial": owner.serial,
+                "message": message
+            })
+            .to_string();
+            self.broadcast_text(&payload);
+        }
+    }
+
+    fn finish_hide_pause(self: &Arc<Self>, handle: Option<(TcpStream, Option<u64>)>) {
+        let Some((sock, stream_gen)) = handle else {
+            return;
+        };
+        let screen_off = self.screen_power_off.load(Ordering::SeqCst);
+        let snap = self.session_snapshot();
+        let privilege = self.privilege;
+        let _ = thread::Builder::new()
+            .name("droiddom-hide-pause".into())
+            .spawn(move || {
+                if screen_off
+                    && let Some(sg) = stream_gen
+                    && !snap.serial.is_empty()
+                    && let Ok(mut c) = DaemonClient::connect_or_spawn(Some(&snap.serial), privilege)
+                {
+                    let _ = c.request_with_timeout(&format!("stream_pause\t{}", sg), 500);
+                }
+                drain_socket_fin(sock, Duration::from_millis(500));
+            });
+    }
+
+    /// Queries live `screenPowerOff`, `interactive`, and `rotationFrozen` from the agent on unhide
+    /// or reconnect (`X-UX-P1-09` / `X-UX-P1-10`), fenced on `(serial, sessionEpoch)` (`X-BUG-P1-11`).
+    fn sync_live_device_power_state_async(self: &Arc<Self>) {
+        let snap = self.session_snapshot();
+        if snap.serial.is_empty() || snap.transitioning || self.current_conn_state() != "connected"
+        {
+            return;
+        }
+        let hub = Arc::clone(self);
+        let _ = thread::Builder::new()
+            .name("droiddom-power-sync".into())
+            .spawn(move || {
+                let Ok(mut c) = DaemonClient::connect_or_spawn(Some(&snap.serial), hub.privilege)
+                else {
+                    return;
+                };
+                let Ok(raw) = c.request_with_timeout("info", 1500) else {
+                    return;
+                };
+                let Ok(v) = serde_json::from_str::<Value>(&raw) else {
+                    return;
+                };
+                if !session_still_current(&hub, &snap.serial, snap.epoch) {
+                    return;
+                }
+                let off = v
+                    .get("screenPowerOff")
+                    .and_then(|b| b.as_bool())
+                    .unwrap_or_else(|| hub.screen_power_off.load(Ordering::SeqCst));
+                let interactive = v
+                    .get("interactive")
+                    .and_then(|b| b.as_bool())
+                    .unwrap_or_else(|| hub.device_interactive.load(Ordering::SeqCst));
+                let rot_frozen = v
+                    .get("rotationFrozen")
+                    .and_then(|b| b.as_bool())
+                    .unwrap_or_else(|| hub.rotation_frozen.load(Ordering::SeqCst));
+                hub.screen_power_off.store(off, Ordering::SeqCst);
+                hub.device_interactive.store(interactive, Ordering::SeqCst);
+                hub.rotation_frozen.store(rot_frozen, Ordering::SeqCst);
+                hub.broadcast_text(
+                    &json!({
+                        "type": "display_power",
+                        "off": off,
+                        "deviceInteractive": interactive,
+                        "rotationFrozen": rot_frozen,
+                        "serial": snap.serial,
+                        "sessionEpoch": snap.epoch
+                    })
+                    .to_string(),
+                );
+            });
+    }
+
     fn restart_video_pump_if_visible(self: &Arc<Self>) {
         if self.shutdown_flag.load(Ordering::SeqCst) || self.current_conn_state() != "connected" {
             return;
         }
-        let spawn_epoch = {
+        let conflict_paused = self.is_conflict_paused();
+        let screen_off = self.screen_power_off.load(Ordering::SeqCst);
+        let has_native_overlay = self
+            .overlay_proxy
+            .lock()
+            .map(|g| g.is_some())
+            .unwrap_or(false);
+        let (spawn_epoch, hide_handle) = {
             let mut st = self.stream.lock().unwrap();
             if st.visible_client_count() == 0 {
-                st.paused_for_visibility = true;
-                st.stop_upstream_socket();
-                st.pump_running = false;
-                None
+                if !st.clients.is_empty() || has_native_overlay {
+                    st.paused_for_visibility = true;
+                    let h = st.pause_upstream_for_hide(screen_off);
+                    st.pump_running = false;
+                    (None, h)
+                } else {
+                    st.paused_for_visibility = false;
+                    st.stop_upstream_socket();
+                    st.pump_running = false;
+                    (None, None)
+                }
             } else {
-                st.paused_for_visibility = false;
                 st.stop_upstream_socket();
                 st.reset_gop_cache();
-                st.pump_running = true;
+                st.pump_running = false;
                 st.pump_epoch = st.pump_epoch.wrapping_add(1);
-                Some(st.pump_epoch)
+                (
+                    self.maybe_start_video_pump_locked(&mut st, conflict_paused),
+                    None,
+                )
             }
         };
+        if hide_handle.is_some() {
+            self.finish_hide_pause(hide_handle);
+        }
         if let Some(epoch) = spawn_epoch {
             spawn_shared_video_pump(self, epoch);
         }
     }
 
+    fn is_conflict_paused(&self) -> bool {
+        self.stream_health.lock().unwrap().is_conflict_paused()
+    }
+
+    /// Single pump-admission helper (`P1-17`): EVERY pump start (viewer registration, visibility,
+    /// IDR request, recovery, switch) goes through here so a tripped rapid-EOF / competing-owner
+    /// circuit breaker (`conflict_paused`) and shutdown are always respected. Only an explicit
+    /// user Reconnect (`POST /api/stream/reconnect`) or a session change clears the breaker.
+    /// `conflict_paused` must be sampled BEFORE taking the `stream` lock (lock ordering).
+    fn maybe_start_video_pump_locked(
+        &self,
+        st: &mut StreamCoordinator,
+        conflict_paused: bool,
+    ) -> Option<u64> {
+        if conflict_paused
+            || self.shutdown_flag.load(Ordering::SeqCst)
+            || st.pump_running
+            || st.visible_client_count() == 0
+        {
+            return None;
+        }
+        st.paused_for_visibility = false;
+        st.pending_hide = false;
+        st.pump_running = true;
+        st.pump_epoch = st.pump_epoch.wrapping_add(1);
+        st.reset_gop_cache();
+        Some(st.pump_epoch)
+    }
+
+    /// Explicit user Reconnect: clears the circuit breaker + persisted conflict and restarts stream.
+    fn manual_stream_reconnect(self: &Arc<Self>) {
+        *self.conflict_reason.lock().unwrap() = None;
+        self.stream_health.lock().unwrap().reset_for_manual_retry();
+        self.restart_video_pump_if_visible();
+    }
+
+    fn map_deck_lock_error(
+        &self,
+        target_serial: &str,
+        target_hw_serial: &str,
+        err: DeckLockAcquireError,
+    ) -> SwitchDeviceError {
+        match err {
+            DeckLockAcquireError::Contended { holder } => {
+                if let Some(owner) =
+                    find_other_live_deck_owner(target_serial, target_hw_serial, &self.instance_id)
+                {
+                    return SwitchDeviceError::OwnedByOther {
+                        owner_port: owner.port,
+                        owner_serial: owner.serial,
+                    };
+                }
+                SwitchDeviceError::Failed(format!(
+                    "Device '{}' is currently locked by another Live Deck ({})",
+                    target_serial, holder
+                ))
+            }
+            DeckLockAcquireError::Io(e) => SwitchDeviceError::Failed(e),
+        }
+    }
+
+    /// Transitions to `waiting_for_device` for `failed_serial` ONLY if that exact session is still
+    /// active. ALL side effects (cache invalidation, forward reset, pump stop, state change) run
+    /// under the transition lock and re-check the session identity AFTER blocking I/O, so an old
+    /// phone's drop can never zero a new phone's forward or clobber a committed switch (`P1-12`).
     fn enter_waiting_for_device(
         &self,
         failed_serial: &str,
@@ -911,13 +1988,28 @@ impl LiveHub {
         if self.shutdown_flag.load(Ordering::SeqCst) {
             return;
         }
-        if self.current_session_epoch() != expected_session_epoch
-            || self.active_serial() != failed_serial
-        {
+        let _transition_guard = self.device_switch_lock.lock().unwrap();
+        let still_active = |hub: &Self| {
+            let s = hub.session_snapshot();
+            s.epoch == expected_session_epoch && s.serial == failed_serial && !s.transitioning
+        };
+        if self.shutdown_flag.load(Ordering::SeqCst) || !still_active(self) {
             return;
         }
-        invalidate_device_caches(failed_serial);
+        let expected_fwd_port = *self.video_fwd_port.lock().unwrap();
+        invalidate_device_caches_for_port(
+            failed_serial,
+            (expected_fwd_port > 0).then_some(expected_fwd_port),
+        );
+        // Re-validate after blocking ADB I/O before mutating any shared state
+        if self.shutdown_flag.load(Ordering::SeqCst) || !still_active(self) {
+            return;
+        }
+        *self.caches_invalidated_serial.lock().unwrap() = Some(failed_serial.to_string());
         *self.video_fwd_port.lock().unwrap() = 0;
+        *self.conflict_reason.lock().unwrap() = None;
+        self.stream_health.lock().unwrap().reset_for_manual_retry();
+        self.reset_viewer_first_frame_flags();
         self.stop_video_pump_cleanly();
         let transitioned = self.set_conn_state("waiting_for_device");
         if transitioned {
@@ -965,28 +2057,72 @@ impl LiveHub {
         let old_hw_serial = self.active_hw_serial();
         let new_serial = target.serial.clone();
 
+        if !old_serial.is_empty()
+            && let Some(owner) = self.competing_discovery_owner(&old_serial)
+        {
+            self.pause_for_competing_owner(&old_serial, &owner);
+            return false;
+        }
+        if let Some(owner) = self.competing_discovery_owner(&new_serial) {
+            self.pause_for_competing_owner(&new_serial, &owner);
+            return false;
+        }
         if new_serial != old_serial
-            && find_other_live_deck_owner(&new_serial, "", &self.instance_id).is_some()
+            && find_other_live_deck_owner(&new_serial, &target.hw_serial, &self.instance_id)
+                .is_some()
         {
             return false;
         }
 
+        // Acquire pending lock extension / fresh lock BEFORE touching the stream, and commit ONLY
+        // on reconnect success so failed reconnects never leak kernel locks (`X-BUG-P1-12`).
+        let mut pending_ext: Option<PendingDeckLock> = None;
+        let mut fresh_lock: Option<DeckLockGuard> = None;
+        if old_serial.is_empty() {
+            match DeckLockGuard::acquire_for_device(
+                &new_serial,
+                &target.hw_serial,
+                &self.instance_id,
+            ) {
+                Ok(g) => fresh_lock = Some(g),
+                Err(_) => return false,
+            }
+        } else if new_serial != old_serial {
+            let guard = self.deck_lock.lock().unwrap();
+            let res = match guard.as_ref() {
+                Some(lease) => lease
+                    .prepare_extend_for_device(&new_serial, &target.hw_serial, &self.instance_id)
+                    .map(|p| pending_ext = Some(p)),
+                None => DeckLockGuard::acquire_for_device(
+                    &new_serial,
+                    &target.hw_serial,
+                    &self.instance_id,
+                )
+                .map(|g| fresh_lock = Some(g)),
+            };
+            drop(guard);
+            if res.is_err() {
+                return false;
+            }
+        }
+
+        let transition_epoch = self.begin_session_transition();
         self.set_conn_state("reconnecting");
         self.broadcast_text(
             &json!({
                 "type": "connection_state",
                 "state": "reconnecting",
                 "serial": new_serial,
-                "sessionEpoch": self.current_session_epoch(),
-                "message": if new_serial != old_serial {
+                "sessionEpoch": transition_epoch,
+                "message": if !old_serial.is_empty() && new_serial != old_serial {
                     format!("Switching to {} ({})…", new_serial, target.transport)
                 } else {
-                    format!("Reconnecting to {}…", new_serial)
+                    format!("Connecting to {}…", new_serial)
                 }
             })
             .to_string(),
         );
-        if new_serial != old_serial {
+        if !old_serial.is_empty() && new_serial != old_serial {
             self.push_log(
                 "info",
                 format!(
@@ -998,16 +2134,25 @@ impl LiveHub {
             self.push_log(
                 "info",
                 format!(
-                    "Device {} back online — reconnecting daemon & stream...",
+                    "Device {} online — connecting daemon & stream...",
                     new_serial
                 ),
             );
         }
 
-        invalidate_device_caches(&new_serial);
+        // Skip redundant cache invalidation when `enter_waiting_for_device` already cleared caches for `new_serial`
+        let already_invalidated = {
+            let guard = self.caches_invalidated_serial.lock().unwrap();
+            guard.as_deref() == Some(new_serial.as_str())
+        };
+        if !already_invalidated {
+            invalidate_device_caches(&new_serial);
+            *self.caches_invalidated_serial.lock().unwrap() = Some(new_serial.clone());
+        }
         let mut client = match DaemonClient::connect_or_spawn(Some(&new_serial), self.privilege) {
             Ok(c) => c,
             Err(e) => {
+                let reverted_epoch = self.abort_session_transition();
                 self.set_conn_state("waiting_for_device");
                 self.push_log(
                     "warn",
@@ -1019,7 +2164,7 @@ impl LiveHub {
                         "state": "waiting_for_device",
                         "reasonCode": "offline",
                         "serial": old_serial,
-                        "sessionEpoch": self.current_session_epoch(),
+                        "sessionEpoch": reverted_epoch,
                         "message": "Device disconnected — waiting to reconnect..."
                     })
                     .to_string(),
@@ -1037,6 +2182,7 @@ impl LiveHub {
         let new_fwd_port = match ensure_video_forward_port(&new_serial) {
             Ok(p) => p,
             Err(e) => {
+                self.abort_session_transition();
                 self.set_conn_state("waiting_for_device");
                 self.push_log(
                     "warn",
@@ -1097,27 +2243,57 @@ impl LiveHub {
             .get("screenPowerOff")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
+        let interactive = info_v
+            .get("interactive")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        let rot_frozen = info_v
+            .get("rotationFrozen")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
 
         let migrated_ctrl = {
             let mut ctrl = self.control.lock().unwrap();
-            let next_ctrl = migrate_or_reset_control_gate(
+            match migrate_or_reset_control_gate(
                 &old_serial,
                 &old_hw_serial,
                 &new_serial,
                 &hw_serial,
                 &ctrl,
                 std::process::id(),
-            );
-            *ctrl = next_ctrl.clone();
-            next_ctrl
+            ) {
+                Ok(next_ctrl) => {
+                    *ctrl = next_ctrl.clone();
+                    next_ctrl
+                }
+                Err(e) => {
+                    drop(ctrl);
+                    self.abort_session_transition();
+                    self.set_conn_state("waiting_for_device");
+                    self.push_log("error", format!("Failed persisting control gate: {}", e));
+                    return false;
+                }
+            }
         };
 
-        let new_session_epoch = self.bump_session_epoch();
-        self.apply_device_identity(&new_serial, &hw_serial, &model, &rom, &android_version);
+        let (_, new_session_epoch) =
+            self.commit_device_identity(&new_serial, &hw_serial, &model, &rom, &android_version);
+        if let Some(lock) = fresh_lock {
+            *self.deck_lock.lock().unwrap() = Some(lock);
+        } else if let Some(ext) = pending_ext
+            && let Some(lease) = self.deck_lock.lock().unwrap().as_mut()
+        {
+            lease.commit_extension(ext);
+        }
         *self.video_fwd_port.lock().unwrap() = new_fwd_port;
+        *self.caches_invalidated_serial.lock().unwrap() = None;
+        *self.conflict_reason.lock().unwrap() = None;
+        self.stream_health.lock().unwrap().reset_for_manual_retry();
         self.screen_power_off.store(screen_off, Ordering::SeqCst);
+        self.device_interactive.store(interactive, Ordering::SeqCst);
+        self.rotation_frozen.store(rot_frozen, Ordering::SeqCst);
         *self.xray_state.lock().unwrap() = None;
-        self.update_discovery_for_serial_switch(&old_serial, &new_serial);
+        self.update_discovery_for_serial_switch(&old_serial, &new_serial, &hw_serial);
         self.update_viewport_and_notify_overlay(w.max(1), h.max(1), rot);
         self.set_conn_state("connected");
 
@@ -1136,11 +2312,15 @@ impl LiveHub {
                 "androidVersion": android_version,
                 "transport": transport,
                 "hwSerial": hw_serial,
+                "hostOs": host_os_name(),
                 "sessionEpoch": new_session_epoch,
                 "screenW": w.max(1),
                 "screenH": h.max(1),
                 "rotation": rot,
-                "screenPowerOff": screen_off
+                "screenPowerOff": screen_off,
+                "deviceInteractive": interactive,
+                "rotationFrozen": rot_frozen,
+                "conflict": Value::Null
             })
             .to_string(),
         );
@@ -1156,13 +2336,17 @@ impl LiveHub {
         self.broadcast_text(
             &json!({
                 "type": "display_power",
-                "off": screen_off
+                "off": screen_off,
+                "deviceInteractive": interactive,
+                "rotationFrozen": rot_frozen,
+                "serial": new_serial,
+                "sessionEpoch": new_session_epoch
             })
             .to_string(),
         );
         self.push_log(
             "info",
-            format!("Reconnected to {} ({} · {})", new_serial, model, transport),
+            format!("Connected to {} ({} · {})", new_serial, model, transport),
         );
 
         self.restart_video_pump_if_visible();
@@ -1175,18 +2359,25 @@ impl LiveHub {
     ) -> Result<Value, SwitchDeviceError> {
         validate_serial(target_serial).map_err(SwitchDeviceError::Failed)?;
         let _switch_guard = self.device_switch_lock.lock().unwrap();
+        if self.shutdown_flag.load(Ordering::SeqCst) {
+            return Err(SwitchDeviceError::Failed(
+                "Live Deck is shutting down; device switch refused".into(),
+            ));
+        }
         let old_serial = self.active_serial();
         let old_hw_serial = self.active_hw_serial();
+        let was_connected = !old_serial.is_empty() && self.current_conn_state() == "connected";
 
         let devices_list = list_adb_devices_detailed(true).unwrap_or_default();
         let dev_entry = devices_list.iter().find(|d| d.serial == target_serial);
         let target_hw_serial = dev_entry.map(|d| d.hw_serial.clone()).unwrap_or_default();
-        let same_physical = is_same_physical_device(
-            &old_serial,
-            &old_hw_serial,
-            target_serial,
-            &target_hw_serial,
-        );
+        let same_physical = !old_serial.is_empty()
+            && is_same_physical_device(
+                &old_serial,
+                &old_hw_serial,
+                target_serial,
+                &target_hw_serial,
+            );
 
         // Enforce per-physical-device hub ownership: never steal a device already owned by another Live Deck (`P1-4`)
         if !same_physical
@@ -1207,48 +2398,46 @@ impl LiveHub {
             });
         }
 
-        // Only restore physical screen power when switching to a genuinely DIFFERENT phone (`P1-1`/`P1-6`)
-        if !same_physical
-            && self.screen_power_off.load(Ordering::SeqCst)
-            && let Ok(mut old_client) =
-                DaemonClient::connect_or_spawn(Some(&old_serial), self.privilege)
-            && let Ok(ack) = old_client.request_with_timeout("screen_power\ton", 2000)
-            && check_agent_ok(&ack).is_ok()
-        {
-            self.screen_power_off.store(false, Ordering::SeqCst);
+        // Acquire pending kernel-held physical-identity lease for target BEFORE touching daemons;
+        // committed ONLY on switch success so failed switches NEVER leak locks (`X-BUG-P1-12`).
+        let mut pending_ext: Option<PendingDeckLock> = None;
+        let mut next_lock: Option<DeckLockGuard> = None;
+        if old_serial == target_serial {
+            // already locked
+        } else if same_physical {
+            let guard = self.deck_lock.lock().unwrap();
+            let res = match guard.as_ref() {
+                Some(lease) => lease
+                    .prepare_extend_for_device(target_serial, &target_hw_serial, &self.instance_id)
+                    .map(|p| pending_ext = Some(p)),
+                None => DeckLockGuard::acquire_for_device(
+                    target_serial,
+                    &target_hw_serial,
+                    &self.instance_id,
+                )
+                .map(|g| next_lock = Some(g)),
+            };
+            drop(guard);
+            if let Err(e) = res {
+                return Err(self.map_deck_lock_error(target_serial, &target_hw_serial, e));
+            }
+        } else {
+            match DeckLockGuard::acquire_for_device(
+                target_serial,
+                &target_hw_serial,
+                &self.instance_id,
+            ) {
+                Ok(g) => next_lock = Some(g),
+                Err(e) => {
+                    return Err(self.map_deck_lock_error(target_serial, &target_hw_serial, e));
+                }
+            }
         }
 
-        self.stop_video_pump_cleanly();
-        *self.xray_state.lock().unwrap() = None;
-        let switching_epoch = self.bump_session_epoch();
-        self.set_conn_state("reconnecting");
-        self.broadcast_text(
-            &json!({
-                "type": "connection_state",
-                "state": "reconnecting",
-                "serial": target_serial,
-                "sessionEpoch": switching_epoch,
-                "message": format!("Switching to {}…", target_serial)
-            })
-            .to_string(),
-        );
-
+        // Probe target B BEFORE waking A or interrupting A's live session (`X-BUG-P1-11`)!
         let mut client = match DaemonClient::connect_or_spawn(Some(target_serial), self.privilege) {
             Ok(c) => c,
             Err(e) => {
-                let reverted_epoch = self.bump_session_epoch();
-                self.set_conn_state("connected");
-                self.broadcast_text(
-                    &json!({
-                        "type": "connection_state",
-                        "state": "connected",
-                        "serial": old_serial,
-                        "sessionEpoch": reverted_epoch,
-                        "message": ""
-                    })
-                    .to_string(),
-                );
-                self.restart_video_pump_if_visible();
                 self.push_log(
                     "error",
                     format!("Failed switching to {}: {}", target_serial, e),
@@ -1266,19 +2455,6 @@ impl LiveHub {
         let new_fwd_port = match ensure_video_forward_port(target_serial) {
             Ok(p) => p,
             Err(e) => {
-                let reverted_epoch = self.bump_session_epoch();
-                self.set_conn_state("connected");
-                self.broadcast_text(
-                    &json!({
-                        "type": "connection_state",
-                        "state": "connected",
-                        "serial": old_serial,
-                        "sessionEpoch": reverted_epoch,
-                        "message": ""
-                    })
-                    .to_string(),
-                );
-                self.restart_video_pump_if_visible();
                 self.push_log(
                     "error",
                     format!("Failed forwarding video for {}: {}", target_serial, e),
@@ -1292,6 +2468,44 @@ impl LiveHub {
             .ok()
             .and_then(|s| serde_json::from_str::<Value>(&s).ok())
             .unwrap_or_else(|| json!({}));
+
+        // Target B is confirmed ready — now drain in-flight operations on A cleanly
+        let switching_epoch = self.begin_session_transition();
+        self.stop_video_pump_cleanly();
+        *self.xray_state.lock().unwrap() = None;
+        self.set_conn_state("reconnecting");
+        self.broadcast_text(
+            &json!({
+                "type": "connection_state",
+                "state": "reconnecting",
+                "serial": target_serial,
+                "sessionEpoch": switching_epoch,
+                "message": format!("Switching to {}…", target_serial)
+            })
+            .to_string(),
+        );
+
+        // X-P2-11: If a human touch drag was active on A when switching, emit `touch cancel` to A
+        if let Some((ptr_serial, px, py)) = self.active_touch_pointer.lock().unwrap().take()
+            && !old_serial.is_empty()
+            && ptr_serial == old_serial
+            && let Ok(mut old_c) = DaemonClient::connect_or_spawn(Some(&old_serial), self.privilege)
+        {
+            let _ =
+                old_c.request_with_timeout(&format!("touch\tcancel\t{:.1}\t{:.1}", px, py), 500);
+        }
+
+        // Restore physical screen power on A ONLY after B is verified and drained, when switching to a different phone (`X-BUG-P1-11`)
+        if !old_serial.is_empty()
+            && !same_physical
+            && self.screen_power_off.load(Ordering::SeqCst)
+            && let Ok(mut old_client) =
+                DaemonClient::connect_or_spawn(Some(&old_serial), self.privilege)
+            && let Ok(ack) = old_client.request_with_timeout("screen_power\ton", 2000)
+            && check_agent_ok(&ack).is_ok()
+        {
+            self.screen_power_off.store(false, Ordering::SeqCst);
+        }
 
         let model = info_v
             .get("model")
@@ -1340,26 +2554,93 @@ impl LiveHub {
             .get("screenPowerOff")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
+        let interactive = info_v
+            .get("interactive")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        let rot_frozen = info_v
+            .get("rotationFrozen")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
 
         let migrated_ctrl = {
             let mut ctrl = self.control.lock().unwrap();
-            let next_ctrl = migrate_or_reset_control_gate(
+            match migrate_or_reset_control_gate(
                 &old_serial,
                 &old_hw_serial,
                 target_serial,
                 &hw_serial,
                 &ctrl,
                 std::process::id(),
-            );
-            *ctrl = next_ctrl.clone();
-            next_ctrl
+            ) {
+                Ok(next_ctrl) => {
+                    *ctrl = next_ctrl.clone();
+                    next_ctrl
+                }
+                Err(e) => {
+                    drop(ctrl);
+                    let reverted_epoch = self.abort_session_transition();
+                    let restored_state = if was_connected {
+                        "connected"
+                    } else {
+                        "waiting_for_device"
+                    };
+                    self.set_conn_state(restored_state);
+                    // Broadcast current display_power + connection_state cleanly on rollback (`X-BUG-P1-11`)
+                    self.broadcast_text(
+                        &json!({
+                            "type": "display_power",
+                            "off": self.screen_power_off.load(Ordering::SeqCst),
+                            "deviceInteractive": self.device_interactive.load(Ordering::SeqCst),
+                            "rotationFrozen": self.rotation_frozen.load(Ordering::SeqCst),
+                            "serial": old_serial,
+                            "sessionEpoch": reverted_epoch
+                        })
+                        .to_string(),
+                    );
+                    self.broadcast_text(
+                        &json!({
+                            "type": "connection_state",
+                            "state": restored_state,
+                            "serial": old_serial,
+                            "sessionEpoch": reverted_epoch,
+                            "message": ""
+                        })
+                        .to_string(),
+                    );
+                    if was_connected {
+                        self.restart_video_pump_if_visible();
+                    }
+                    self.push_log("error", format!("Failed migrating control gate: {}", e));
+                    return Err(SwitchDeviceError::Failed(e));
+                }
+            }
         };
 
-        let final_epoch = self.bump_session_epoch();
-        self.apply_device_identity(target_serial, &hw_serial, &model, &rom, &android_version);
-        *self.video_fwd_port.lock().unwrap() = new_fwd_port;
+        let (_, final_epoch) =
+            self.commit_device_identity(target_serial, &hw_serial, &model, &rom, &android_version);
+        let old_fwd_port =
+            std::mem::replace(&mut *self.video_fwd_port.lock().unwrap(), new_fwd_port);
+        if !old_serial.is_empty() && old_serial != target_serial && old_fwd_port > 0 {
+            // The previous phone's video forward belongs to this deck only; drop it (command
+            // forward stays for headless CLI/MCP use).
+            remove_owned_video_forward(&old_serial, old_fwd_port);
+        }
+        *self.caches_invalidated_serial.lock().unwrap() = None;
+        *self.conflict_reason.lock().unwrap() = None;
+        self.stream_health.lock().unwrap().reset_for_manual_retry();
         self.screen_power_off.store(screen_off, Ordering::SeqCst);
-        self.update_discovery_for_serial_switch(&old_serial, target_serial);
+        self.device_interactive.store(interactive, Ordering::SeqCst);
+        self.rotation_frozen.store(rot_frozen, Ordering::SeqCst);
+        if let Some(lock) = next_lock {
+            // Replacing the lease releases the previous phone's kernel locks
+            *self.deck_lock.lock().unwrap() = Some(lock);
+        } else if let Some(ext) = pending_ext
+            && let Some(lease) = self.deck_lock.lock().unwrap().as_mut()
+        {
+            lease.commit_extension(ext);
+        }
+        self.update_discovery_for_serial_switch(&old_serial, target_serial, &hw_serial);
         self.update_viewport_and_notify_overlay(w.max(1), h.max(1), rot);
         self.set_conn_state("connected");
 
@@ -1371,18 +2652,26 @@ impl LiveHub {
             "androidVersion": android_version,
             "transport": transport,
             "hwSerial": hw_serial,
+            "hostOs": host_os_name(),
             "sessionEpoch": final_epoch,
             "screenW": w.max(1),
             "screenH": h.max(1),
             "rotation": rot,
             "screenPowerOff": screen_off,
+            "deviceInteractive": interactive,
+            "rotationFrozen": rot_frozen,
+            "conflict": Value::Null,
             "connState": "connected"
         });
         self.broadcast_text(&info_msg.to_string());
         self.broadcast_text(
             &json!({
                 "type": "display_power",
-                "off": screen_off
+                "off": screen_off,
+                "deviceInteractive": interactive,
+                "rotationFrozen": rot_frozen,
+                "serial": target_serial,
+                "sessionEpoch": final_epoch
             })
             .to_string(),
         );
@@ -1430,7 +2719,9 @@ impl LiveHub {
             "screenW": w.max(1),
             "screenH": h.max(1),
             "rotation": rot,
-            "screenPowerOff": screen_off
+            "screenPowerOff": screen_off,
+            "deviceInteractive": interactive,
+            "rotationFrozen": rot_frozen
         }))
     }
 
@@ -1446,24 +2737,33 @@ impl LiveHub {
     }
 
     fn register_ws_client(self: &Arc<Self>, client: Arc<WsClientHandle>) {
+        // Any authenticated `/ws` connect immediately cancels pending reload-grace / idle-shutdown timers (`X-P0-02` / `X-BUG-P1-08`)
+        self.had_viewer.store(true, Ordering::SeqCst);
+        self.viewer_grace_gen.fetch_add(1, Ordering::SeqCst);
+        self.viewer_renderers
+            .lock()
+            .unwrap()
+            .entry(client.id)
+            .or_default();
+
         let connected = self.current_conn_state() == "connected";
+        let conflict_paused = self.is_conflict_paused();
         let spawn_epoch = {
             let mut st = self.stream.lock().unwrap();
             st.clients.push(Arc::clone(&client));
-            st.paused_for_visibility = false;
             if !connected {
                 None
             } else if st.pump_running {
+                st.paused_for_visibility = false;
+                st.pending_hide = false;
                 let hydrated_full_gop = st.hydrate_client(&client);
                 if !hydrated_full_gop {
                     st.send_idr_request();
                 }
                 None
             } else {
-                st.pump_running = true;
-                st.pump_epoch = st.pump_epoch.wrapping_add(1);
-                st.reset_gop_cache();
-                Some(st.pump_epoch)
+                // Registration NEVER resets the rapid-EOF breaker (`P1-17`)
+                self.maybe_start_video_pump_locked(&mut st, conflict_paused)
             }
         };
         if let Some(epoch) = spawn_epoch {
@@ -1471,47 +2771,210 @@ impl LiveHub {
         }
     }
 
-    fn remove_ws_client(&self, id: u64) {
-        let mut st = self.stream.lock().unwrap();
-        st.clients.retain(|c| c.id != id);
-        if st.visible_client_count() == 0 {
-            st.paused_for_visibility = true;
-            st.stop_upstream_socket();
+    fn remove_ws_client(self: &Arc<Self>, id: u64) {
+        self.viewer_renderers.lock().unwrap().remove(&id);
+        let screen_off = self.screen_power_off.load(Ordering::SeqCst);
+        let has_native_overlay = self
+            .overlay_proxy
+            .lock()
+            .map(|g| g.is_some())
+            .unwrap_or(false);
+
+        let mut hide_handle = None;
+        let mut schedule_browser_grace = false;
+        {
+            let mut st = self.stream.lock().unwrap();
+            st.clients.retain(|c| c.id != id);
+            let remaining = st.clients.len();
+            let visible = st.visible_client_count();
+            if visible > 0 {
+                // Another visible viewer remains active
+            } else if remaining > 0 {
+                // Connected-but-hidden (`clients > 0 && visible == 0`): send `'P'` hide-pause (`X-BUG-P1-08`)
+                st.paused_for_visibility = true;
+                hide_handle = st.pause_upstream_for_hide(screen_off);
+            } else if has_native_overlay {
+                // Native overlay window still manages lifecycle (`on_close` restores display at t=0)
+                st.paused_for_visibility = true;
+                hide_handle = st.pause_upstream_for_hide(screen_off);
+            } else if !self.shutdown_flag.load(Ordering::SeqCst) {
+                // Browser fallback / `--no-open` dropped to 0 clients (`X-P0-02` / `X-BUG-P1-08`):
+                // Preserve `user` lock and screen-off state across the 4s reload grace window
+                // (zero F5 flicker, zero premature agent release, zero `'P'`).
+                schedule_browser_grace = true;
+            }
         }
+
+        if hide_handle.is_some() {
+            self.finish_hide_pause(hide_handle);
+        }
+        if schedule_browser_grace {
+            self.spawn_browser_reload_grace_timer();
+        }
+    }
+
+    /// 4s browser reload grace timer + secondary 12s idle shutdown (`X-P0-02` / `X-BUG-P1-08`).
+    fn spawn_browser_reload_grace_timer(self: &Arc<Self>) {
+        let my_gen = self.viewer_grace_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        let hub = Arc::clone(self);
+        let _ = thread::Builder::new()
+            .name("droiddom-reload-grace".into())
+            .spawn(move || {
+                let sleep_interruptible = |dur: Duration| -> bool {
+                    let deadline = Instant::now() + dur;
+                    while Instant::now() < deadline {
+                        if hub.shutdown_flag.load(Ordering::SeqCst)
+                            || hub.viewer_grace_gen.load(Ordering::SeqCst) != my_gen
+                        {
+                            return false;
+                        }
+                        let rem = deadline.saturating_duration_since(Instant::now());
+                        thread::sleep(rem.min(Duration::from_millis(100)));
+                    }
+                    !hub.shutdown_flag.load(Ordering::SeqCst)
+                        && hub.viewer_grace_gen.load(Ordering::SeqCst) == my_gen
+                };
+
+                if !sleep_interruptible(BROWSER_RELOAD_GRACE) {
+                    return;
+                }
+
+                let client_count = hub.stream.lock().unwrap().clients.len();
+                let has_native_overlay = hub
+                    .overlay_proxy
+                    .lock()
+                    .map(|g| g.is_some())
+                    .unwrap_or(false);
+                let decision = evaluate_reload_grace_expiry(
+                    hub.viewer_grace_gen.load(Ordering::SeqCst) == my_gen,
+                    hub.shutdown_flag.load(Ordering::SeqCst),
+                    client_count,
+                    hub.auto_open_window,
+                    hub.had_viewer.load(Ordering::SeqCst),
+                    has_native_overlay,
+                );
+                if decision == ReloadGraceAction::Cancelled {
+                    return;
+                }
+
+                // Grace expired with STILL 0 viewers: stop upstream WITHOUT `'P'`, restore physical
+                // display via command channel if screen_power_off, and release `user -> agent`
+                // (NEVER releasing `handoff`!).
+                {
+                    let mut st = hub.stream.lock().unwrap();
+                    if !st.clients.is_empty()
+                        || hub.viewer_grace_gen.load(Ordering::SeqCst) != my_gen
+                    {
+                        return;
+                    }
+                    st.paused_for_visibility = false;
+                    st.pump_epoch = st.pump_epoch.wrapping_add(1);
+                    st.pump_running = false;
+                    st.stop_upstream_socket();
+                    st.reset_gop_cache();
+                }
+
+                let snap = hub.session_snapshot();
+                if hub.screen_power_off.load(Ordering::SeqCst)
+                    && !snap.serial.is_empty()
+                    && hub.current_conn_state() == "connected"
+                    && let Ok(mut c) =
+                        DaemonClient::connect_or_spawn(Some(&snap.serial), hub.privilege)
+                    && let Ok(ack) = c.request_with_timeout("screen_power\ton", 2500)
+                    && check_agent_ok(&ack).is_ok()
+                {
+                    hub.screen_power_off.store(false, Ordering::SeqCst);
+                }
+
+                let released_user = {
+                    let mut ctrl = hub.control.lock().unwrap();
+                    if ctrl.mode == "user" {
+                        let next = ControlState::default_agent();
+                        if snap.serial.is_empty()
+                            || persist_control_gate_state(&snap.serial, &snap.hw_serial, &next)
+                                .is_ok()
+                        {
+                            *ctrl = next;
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                };
+                if released_user {
+                    hub.push_log(
+                        "info",
+                        "All browser viewers disconnected (4s reload grace elapsed) — restored display and returned control to agent.",
+                    );
+                }
+
+                if decision == ReloadGraceAction::CleanupAndScheduleIdleShutdown {
+                    if !sleep_interruptible(BROWSER_IDLE_SHUTDOWN_DELAY) {
+                        return;
+                    }
+                    let still_empty = hub.stream.lock().unwrap().clients.is_empty();
+                    let still_browser = hub
+                        .overlay_proxy
+                        .lock()
+                        .map(|g| g.is_none())
+                        .unwrap_or(true);
+                    if still_empty
+                        && still_browser
+                        && hub.viewer_grace_gen.load(Ordering::SeqCst) == my_gen
+                    {
+                        hub.graceful_shutdown(false);
+                    }
+                }
+            });
     }
 
     fn set_client_visibility(self: &Arc<Self>, id: u64, visible: bool) {
         let connected = self.current_conn_state() == "connected";
+        let conflict_paused = self.is_conflict_paused();
+        let screen_off = self.screen_power_off.load(Ordering::SeqCst);
+        let mut hide_handle = None;
+        let mut sync_power = false;
         let spawn_epoch = {
             let mut st = self.stream.lock().unwrap();
             let Some(client) = st.clients.iter().find(|c| c.id == id).cloned() else {
                 return;
             };
+            let was_paused = st.paused_for_visibility;
             client.set_visible(visible);
             let vis_count = st.visible_client_count();
             if vis_count == 0 {
-                // True 0% Android encode + 0% desktop decode while all viewers are minimized/hidden (`R2-P1-05`)
+                // True 0% Android encode + 0% desktop decode while all viewers are minimized/hidden
+                // (`R2-P1-05`); half-close `'P'` + `stream_pause` keeps Screen-Off Mirroring alive (`X-BUG-P1-09`).
                 st.paused_for_visibility = true;
-                st.stop_upstream_socket();
+                hide_handle = st.pause_upstream_for_hide(screen_off);
                 None
             } else if visible && connected {
-                st.paused_for_visibility = false;
+                if was_paused {
+                    sync_power = true;
+                }
                 if st.pump_running {
+                    st.paused_for_visibility = false;
+                    st.pending_hide = false;
                     let hydrated_full_gop = st.hydrate_client(&client);
                     if !hydrated_full_gop {
                         st.send_idr_request();
                     }
                     None
                 } else {
-                    st.pump_running = true;
-                    st.pump_epoch = st.pump_epoch.wrapping_add(1);
-                    st.reset_gop_cache();
-                    Some(st.pump_epoch)
+                    self.maybe_start_video_pump_locked(&mut st, conflict_paused)
                 }
             } else {
                 None
             }
         };
+        if hide_handle.is_some() {
+            self.finish_hide_pause(hide_handle);
+        }
+        if sync_power {
+            self.sync_live_device_power_state_async();
+        }
         if let Some(epoch) = spawn_epoch {
             spawn_shared_video_pump(self, epoch);
         }
@@ -1521,19 +2984,14 @@ impl LiveHub {
         if self.current_conn_state() != "connected" {
             return;
         }
+        let conflict_paused = self.is_conflict_paused();
         let spawn_epoch = {
             let mut st = self.stream.lock().unwrap();
             if st.pump_running {
                 st.send_idr_request();
                 None
-            } else if st.visible_client_count() > 0 && !self.shutdown_flag.load(Ordering::SeqCst) {
-                st.paused_for_visibility = false;
-                st.pump_running = true;
-                st.pump_epoch = st.pump_epoch.wrapping_add(1);
-                st.reset_gop_cache();
-                Some(st.pump_epoch)
             } else {
-                None
+                self.maybe_start_video_pump_locked(&mut st, conflict_paused)
             }
         };
         if let Some(epoch) = spawn_epoch {
@@ -1569,20 +3027,26 @@ impl LiveHub {
         }
     }
 
-    /// Serialized shutdown barrier (`P1-2`): guarantees exactly ONE caller runs physical display
-    /// restore, control-gate release, discovery cleanup, and socket teardown, while any concurrent
-    /// caller (Tao `on_close`, `/api/shutdown`, watchdog) waits until cleanup completes before exiting!
-    fn graceful_shutdown(&self, user_initiated_close: bool) {
+    /// Serialized shutdown barrier (`P1-2`/`P1-13`): exactly ONE caller runs cleanup while any
+    /// concurrent caller (Tao `on_close`, `/api/shutdown`, watchdog) waits for it. Order:
+    /// reject new operations -> drain in-flight switches (transition lock) and device leases
+    /// (session write lock) -> restore display power -> control gate -> discovery -> close
+    /// viewers/upstream -> remove ONLY this deck's video `adb forward` (the command forward stays
+    /// for headless CLI/MCP) -> release the kernel deck lease LAST.
+    /// Returns whether the physical display is confirmed on (or was never turned off).
+    fn graceful_shutdown(&self, user_initiated_close: bool) -> bool {
         {
             let (lock, cvar) = &self.cleanup_state;
             let mut phase = lock.lock().unwrap();
             match *phase {
-                CleanupPhase::Done => return,
+                CleanupPhase::Done => {
+                    return self.display_restored_on_shutdown.load(Ordering::SeqCst);
+                }
                 CleanupPhase::InProgress => {
                     while *phase != CleanupPhase::Done {
                         phase = cvar.wait(phase).unwrap();
                     }
-                    return;
+                    return self.display_restored_on_shutdown.load(Ordering::SeqCst);
                 }
                 CleanupPhase::Running => {
                     *phase = CleanupPhase::InProgress;
@@ -1591,19 +3055,52 @@ impl LiveHub {
         }
 
         self.shutdown_flag.store(true, Ordering::SeqCst);
-        let serial = self.active_serial();
-        if self.screen_power_off.load(Ordering::SeqCst)
-            && let Ok(mut client) = DaemonClient::connect_or_spawn(Some(&serial), self.privilege)
-            && let Ok(ack) = client.request_with_timeout("screen_power\ton", 2500)
-            && check_agent_ok(&ack).is_ok()
-        {
-            self.screen_power_off.store(false, Ordering::SeqCst);
+        self.viewer_grace_gen.fetch_add(1, Ordering::SeqCst);
+        // Drain/block concurrent switches & hot-plug transitions, then in-flight device leases.
+        let transition_guard = self.device_switch_lock.lock().unwrap();
+        self.begin_session_transition();
+        let snap = self.session_snapshot();
+        let serial = snap.serial;
+        let hw_serial = snap.hw_serial;
+
+        let mut display_restored = true;
+        if !serial.is_empty() && self.screen_power_off.load(Ordering::SeqCst) {
+            display_restored = DaemonClient::connect_or_spawn(Some(&serial), self.privilege)
+                .and_then(|mut client| client.request_with_timeout("screen_power\ton", 2500))
+                .and_then(|ack| check_agent_ok(&ack).map(|_| ()))
+                .is_ok();
+            if display_restored {
+                self.screen_power_off.store(false, Ordering::SeqCst);
+            }
         }
-        let handoff_reason_if_active: Option<String> = {
+        // X-UX-P1-10: thaw rotation on graceful shutdown if DroidDOM locked it
+        if !serial.is_empty()
+            && self.rotation_frozen.load(Ordering::SeqCst)
+            && let Ok(mut client) = DaemonClient::connect_or_spawn(Some(&serial), self.privilege)
+            && client
+                .request_with_timeout("rotate\tauto", 1500)
+                .and_then(|ack| check_agent_ok(&ack).map(|_| ()))
+                .is_ok()
+        {
+            self.rotation_frozen.store(false, Ordering::SeqCst);
+        }
+        self.display_restored_on_shutdown
+            .store(display_restored, Ordering::SeqCst);
+
+        let handoff_reason_if_active: Option<String> = if serial.is_empty() {
+            None
+        } else {
             let mut ctrl = self.control.lock().unwrap();
             if ctrl.mode == "user" {
-                *ctrl = ControlState::default_agent();
-                persist_control_gate_state(&serial, &ctrl);
+                if user_initiated_close {
+                    // Explicit human release (window close) returns control to the agent
+                    *ctrl = ControlState::default_agent();
+                } else {
+                    // Agent / watchdog / crash-style close: preserve the human takeover gate
+                    // until the user explicitly resumes (`P0-07`); detach it from this PID.
+                    ctrl.owner_pid = 0;
+                }
+                let _ = persist_control_gate_state(&serial, &hw_serial, &ctrl);
                 None
             } else if ctrl.mode == "handoff" {
                 Some(ctrl.reason.clone())
@@ -1615,27 +3112,41 @@ impl LiveHub {
             // Ensure human is still notified on-device if desktop mirror closes during handoff (`R2-P1-11`)
             let _ = crate::adb_ops::post_android_handoff_notification(&serial, &reason);
         }
-        if user_initiated_close {
+        if user_initiated_close && !serial.is_empty() {
             mark_user_dismissed_with_owner(&serial, self.owner_parent_pid.unwrap_or(0));
         }
-        remove_discovery_if_owned(&serial, &self.instance_id);
+        if !serial.is_empty() {
+            remove_discovery_if_owned(&serial, &self.instance_id);
+        }
         let clients_to_close = {
             let mut st = self.stream.lock().unwrap();
+            st.pump_epoch = st.pump_epoch.wrapping_add(1);
+            st.pump_running = false;
             st.stop_upstream_socket();
             std::mem::take(&mut st.clients)
         };
         for c in clients_to_close {
             c.close();
         }
+        let video_port = std::mem::take(&mut *self.video_fwd_port.lock().unwrap());
+        if !serial.is_empty() && video_port > 0 {
+            remove_owned_video_forward(&serial, video_port);
+        }
         // Unblock listener.incoming() cleanly
         let _ = TcpStream::connect_timeout(
             &SocketAddr::from(([127, 0, 0, 1], self.port)),
             Duration::from_millis(120),
         );
+        drop(transition_guard);
+        // Release the kernel-held physical-device lease LAST
+        if let Ok(mut lock) = self.deck_lock.lock() {
+            lock.take();
+        }
 
         let (lock, cvar) = &self.cleanup_state;
         *lock.lock().unwrap() = CleanupPhase::Done;
         cvar.notify_all();
+        display_restored
     }
 }
 
@@ -1650,10 +3161,108 @@ fn spawn_device_watcher_thread(hub: Arc<LiveHub>) {
                     continue;
                 }
                 let active_serial = hub.active_serial();
-                // Populate hw_serial / android_version if still empty on initial attach
-                if let Some(cur_dev) = devices.iter().find(|d| d.serial == active_serial) {
+                // Delayed `hw_serial` discovery (`X-BUG-P1-12`): acquire the physical `hw` lock
+                // under `device_switch_lock` BEFORE publishing `hw_serial`, and handle contention
+                // cleanly instead of discarding lock failure with `let _ =`!
+                if !active_serial.is_empty()
+                    && let Some(cur_dev) = devices.iter().find(|d| d.serial == active_serial)
+                {
                     if !cur_dev.hw_serial.is_empty() && hub.active_hw_serial().is_empty() {
-                        *hub.active_hw_serial.write().unwrap() = cur_dev.hw_serial.clone();
+                        let mut conflict_owner: Option<LiveDiscoveryRecord> = None;
+                        let mut lock_contended_holder: Option<String> = None;
+                        {
+                            let _switch_guard = hub.device_switch_lock.lock().unwrap();
+                            let snap = hub.session_snapshot();
+                            if snap.epoch == polled_epoch
+                                && snap.serial == active_serial
+                                && snap.hw_serial.is_empty()
+                                && !snap.transitioning
+                            {
+                                let pending_res = {
+                                    let guard = hub.deck_lock.lock().unwrap();
+                                    match guard.as_ref() {
+                                        Some(lease) => lease.prepare_extend_for_device(
+                                            &active_serial,
+                                            &cur_dev.hw_serial,
+                                            &hub.instance_id,
+                                        ),
+                                        None => Ok(PendingDeckLock {
+                                            locks: Vec::new(),
+                                            keys: Vec::new(),
+                                        }),
+                                    }
+                                };
+                                match pending_res {
+                                    Ok(pending) => {
+                                        if let Some(lease) = hub.deck_lock.lock().unwrap().as_mut()
+                                        {
+                                            lease.commit_extension(pending);
+                                        }
+                                        {
+                                            let mut st = hub
+                                                .session
+                                                .0
+                                                .lock()
+                                                .unwrap_or_else(|e| e.into_inner());
+                                            if st.ident.serial == active_serial
+                                                && st.ident.hw_serial.is_empty()
+                                            {
+                                                st.ident.hw_serial = cur_dev.hw_serial.clone();
+                                            }
+                                        }
+                                        hub.update_discovery_for_serial_switch(
+                                            &active_serial,
+                                            &active_serial,
+                                            &cur_dev.hw_serial,
+                                        );
+                                    }
+                                    Err(DeckLockAcquireError::Contended { holder }) => {
+                                        conflict_owner = find_other_live_deck_owner(
+                                            &active_serial,
+                                            &cur_dev.hw_serial,
+                                            &hub.instance_id,
+                                        );
+                                        lock_contended_holder = Some(holder);
+                                    }
+                                    Err(DeckLockAcquireError::Io(e)) => {
+                                        hub.push_log(
+                                            "warn",
+                                            format!(
+                                                "Failed extending physical lock for {}: {}",
+                                                active_serial, e
+                                            ),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(owner) = conflict_owner {
+                            hub.pause_for_competing_owner(&active_serial, &owner);
+                        } else if let Some(holder) = lock_contended_holder {
+                            hub.stop_video_pump_cleanly();
+                            let msg = format!(
+                                "Physical device {} is already owned by another Live Deck ({}). Close the other window or click Reconnect to retry.",
+                                active_serial, holder
+                            );
+                            *hub.conflict_reason.lock().unwrap() = Some(StreamConflictInfo {
+                                kind: "competing_owner".into(),
+                                message: msg.clone(),
+                                owner_port: None,
+                                owner_serial: Some(active_serial.clone()),
+                            });
+                            if hub.stream_health.lock().unwrap().mark_conflict_paused() {
+                                hub.push_log("warn", msg.clone());
+                                hub.broadcast_text(
+                                    &json!({
+                                        "type": "stream_error",
+                                        "error": "STREAM_CONFLICT",
+                                        "kind": "competing_owner",
+                                        "message": msg
+                                    })
+                                    .to_string(),
+                                );
+                            }
+                        }
                     }
                     if !cur_dev.android_version.is_empty()
                         && hub.active_android_version().is_empty()
@@ -1666,7 +3275,12 @@ fn spawn_device_watcher_thread(hub: Arc<LiveHub>) {
                 let active_hw_serial = hub.active_hw_serial();
                 let conn_state = hub.current_conn_state();
 
-                if conn_state == "connected" {
+                if !active_serial.is_empty()
+                    && let Some(owner) = hub.competing_discovery_owner(&active_serial)
+                {
+                    hub.pause_for_competing_owner(&active_serial, &owner);
+                } else if conn_state == "connected" && !active_serial.is_empty() {
+                    // Keep hotplug unplug/offline detection active EVEN while `conflict_paused` (`X-UX-P1-02`)!
                     let active_dev = devices.iter().find(|d| d.serial == active_serial);
                     let is_online = active_dev.is_some_and(|d| d.state == "device");
                     if !is_online {
@@ -1692,11 +3306,27 @@ fn spawn_device_watcher_thread(hub: Arc<LiveHub>) {
                             hub.attempt_hotplug_reconnect(&target);
                         }
                     }
-                } else if conn_state == "waiting_for_device"
-                    && let Some(target) =
+                } else if conn_state == "waiting_for_device" {
+                    let target = if active_serial.is_empty() {
+                        // X-P2-01: 0-device startup automatically attaches to the first unowned online device
+                        devices
+                            .iter()
+                            .find(|d| {
+                                d.state == "device"
+                                    && find_other_live_deck_owner(
+                                        &d.serial,
+                                        &d.hw_serial,
+                                        &hub.instance_id,
+                                    )
+                                    .is_none()
+                            })
+                            .cloned()
+                    } else {
                         find_recovery_target(&devices, &active_serial, &active_hw_serial)
-                {
-                    hub.attempt_hotplug_reconnect(&target);
+                    };
+                    if let Some(target) = target {
+                        hub.attempt_hotplug_reconnect(&target);
+                    }
                 }
 
                 let fp = compute_devices_fingerprint(&hub, &devices);
@@ -1835,9 +3465,15 @@ fn is_pid_alive(pid: u32) -> bool {
     }
 }
 
+/// Guard preventing `u32 -> i32` wraparound (`u32::MAX` becoming `kill(-1, 0)`) on Unix (`X-P2-19`).
+#[cfg(any(unix, test))]
+fn is_valid_unix_pid(pid: u32) -> bool {
+    pid > 0 && pid <= i32::MAX as u32
+}
+
 #[cfg(unix)]
 fn is_pid_alive(pid: u32) -> bool {
-    if pid == 0 {
+    if !is_valid_unix_pid(pid) {
         return false;
     }
     unsafe extern "C" {
@@ -1881,24 +3517,152 @@ fn ct_eq(a: &str, b: &str) -> bool {
     diff == 0
 }
 
+/// Private per-user state dir (`0700` on Unix) holding discovery, gate, dismissed and lock files
+/// so other local users can never read a deck's bearer token or tamper with control gates (`P0-03`).
+fn deck_state_dir() -> PathBuf {
+    let dir = crate::adb::private_state_dir();
+    ensure_private_dir(&dir);
+    dir
+}
+
 pub fn live_port_discovery_file(serial: &str) -> PathBuf {
     let safe = sanitize_serial_for_filename(serial);
-    env::temp_dir().join(format!("droiddom_live_{}.port", safe))
+    deck_state_dir().join(format!("live_{}.port", safe))
 }
 
 pub fn control_gate_file(serial: &str) -> PathBuf {
     let safe = sanitize_serial_for_filename(serial);
-    env::temp_dir().join(format!("droiddom_gate_{}.json", safe))
+    deck_state_dir().join(format!("gate_{}.json", safe))
+}
+
+pub fn control_gate_hw_file(hw_serial: &str) -> PathBuf {
+    let safe = sanitize_serial_for_filename(hw_serial);
+    deck_state_dir().join(format!("gate_hw_{}.json", safe))
+}
+
+fn control_gate_primary_file(serial: &str, hw_serial: &str) -> PathBuf {
+    let hw = hw_serial.trim();
+    if !hw.is_empty() {
+        control_gate_hw_file(hw)
+    } else {
+        control_gate_file(serial)
+    }
+}
+
+fn any_hw_gate_or_discovery_exists() -> bool {
+    let Ok(entries) = fs::read_dir(deck_state_dir()) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let s = name.to_string_lossy();
+        if (s.starts_with("gate_hw_") && s.ends_with(".json")) || is_discovery_file_name(&s) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Resolves verified physical `hw_serial` for `serial` using active discovery records first (0ms),
+/// then `adb::resolve_hw_serial_cached_or_probe` (`X-P0-04`).
+fn resolve_hw_serial_for_gate(serial: &str) -> Option<String> {
+    if let Some(rec) = read_discovery_record(serial)
+        && !rec.hw_serial.trim().is_empty()
+    {
+        return Some(rec.hw_serial);
+    }
+    if let Some(hw) = resolve_hw_serial_cached_or_probe(serial)
+        && !hw.trim().is_empty()
+    {
+        return Some(hw);
+    }
+    None
+}
+
+/// Locates an alive Live Deck owning `serial` OR the same physical `hw_serial` across USB↔Wi-Fi
+/// transport aliases (`X-P0-04`).
+fn find_discovery_for_device(serial: &str, hw_serial: Option<&str>) -> Option<LiveDiscoveryRecord> {
+    if let Some(rec) = read_discovery_record(serial) {
+        return Some(rec);
+    }
+    let hw = hw_serial.map(str::trim).filter(|s| !s.is_empty())?;
+    for rec in list_all_discovery_records() {
+        if rec.pid > 0 && !is_pid_alive(rec.pid) {
+            continue;
+        }
+        if !rec.hw_serial.is_empty() && rec.hw_serial == hw {
+            return Some(rec);
+        }
+        if rec.hw_serial.is_empty()
+            && let Ok(val) = probe_hub_control_gate(&rec, 150)
+            && val
+                .get("hwSerial")
+                .and_then(|s| s.as_str())
+                .is_some_and(|h| !h.is_empty() && h == hw)
+        {
+            return Some(rec);
+        }
+    }
+    None
 }
 
 fn user_dismissed_file(serial: &str) -> PathBuf {
     let safe = sanitize_serial_for_filename(serial);
-    env::temp_dir().join(format!("droiddom_dismissed_{}.flag", safe))
+    deck_state_dir().join(format!("dismissed_{}.flag", safe))
 }
 
 fn live_stderr_log_file(serial: &str) -> PathBuf {
     let safe = sanitize_serial_for_filename(serial);
-    env::temp_dir().join(format!("droiddom_live_{}.log", safe))
+    deck_state_dir().join(format!("live_{}.log", safe))
+}
+
+fn is_discovery_file_name(name: &str) -> bool {
+    name.starts_with("live_") && name.ends_with(".port")
+}
+
+/// Every parseable discovery record in the private state dir (any serial / transport).
+fn list_all_discovery_records() -> Vec<LiveDiscoveryRecord> {
+    let Ok(entries) = fs::read_dir(deck_state_dir()) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if !is_discovery_file_name(&name.to_string_lossy()) {
+            continue;
+        }
+        let Ok(txt) = fs::read_to_string(entry.path()) else {
+            continue;
+        };
+        if let Ok(rec) = serde_json::from_str::<LiveDiscoveryRecord>(txt.trim()) {
+            out.push(rec);
+        }
+    }
+    out
+}
+
+/// Locates a live deck by its immutable `instance_id` across ALL discovery files — finds decks
+/// that migrated USB <-> Wi-Fi after the caller recorded their original serial (`P0-07`).
+fn find_discovery_by_instance(instance_id: &str) -> Option<LiveDiscoveryRecord> {
+    if instance_id.is_empty() {
+        return None;
+    }
+    list_all_discovery_records()
+        .into_iter()
+        .find(|rec| ct_eq(&rec.instance_id, instance_id) && (rec.pid == 0 || is_pid_alive(rec.pid)))
+}
+
+/// Removes ONE host video forward (`tcp:<port>` -> device video socket) owned by this deck,
+/// leaving the command forward intact for headless CLI/MCP use (`P1-13`).
+fn remove_owned_video_forward(serial: &str, port: u16) {
+    if port == 0 || validate_serial(serial).is_err() {
+        return;
+    }
+    let spec = format!("tcp:{}", port);
+    if crate::adb_ops::run_adb_timeout(&["-s", serial, "forward", "--remove", &spec], 1500).is_err()
+    {
+        let _ = crate::adb_ops::run_adb_timeout(&["forward", "--remove", &spec], 1500);
+    }
 }
 
 fn mark_user_dismissed_with_owner(serial: &str, owner_pid: u32) {
@@ -1907,7 +3671,9 @@ fn mark_user_dismissed_with_owner(serial: &str, owner_pid: u32) {
         since_epoch_ms: now_epoch_ms(),
     };
     if let Ok(payload) = serde_json::to_string(&rec) {
-        let _ = atomic_write_file(&user_dismissed_file(serial), payload.as_bytes());
+        let path = user_dismissed_file(serial);
+        let _ = atomic_write_file(&path, payload.as_bytes());
+        set_owner_only_permissions(&path);
     }
 }
 
@@ -1988,27 +3754,9 @@ fn remove_discovery_if_owned(serial: &str, instance_id: &str) {
 }
 
 fn find_port_owner_other_than(port: u16, target_serial: &str) -> Option<LiveDiscoveryRecord> {
-    let entries = fs::read_dir(env::temp_dir()).ok()?;
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let name_str = name.to_string_lossy();
-        if !name_str.starts_with("droiddom_live_") || !name_str.ends_with(".port") {
-            continue;
-        }
-        let Ok(txt) = fs::read_to_string(entry.path()) else {
-            continue;
-        };
-        let Ok(rec) = serde_json::from_str::<LiveDiscoveryRecord>(txt.trim()) else {
-            continue;
-        };
-        if rec.port == port
-            && rec.serial != target_serial
-            && (rec.pid == 0 || is_pid_alive(rec.pid))
-        {
-            return Some(rec);
-        }
-    }
-    None
+    list_all_discovery_records().into_iter().find(|rec| {
+        rec.port == port && rec.serial != target_serial && (rec.pid == 0 || is_pid_alive(rec.pid))
+    })
 }
 
 /// Finds a verified alive Live Deck belonging to ANOTHER instance (`!ct_eq(rec.instance_id, my_instance_id)`)
@@ -2027,19 +3775,7 @@ fn find_other_live_deck_owner(
     if target_hw_serial.is_empty() {
         return None;
     }
-    let entries = fs::read_dir(env::temp_dir()).ok()?;
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let name_str = name.to_string_lossy();
-        if !name_str.starts_with("droiddom_live_") || !name_str.ends_with(".port") {
-            continue;
-        }
-        let Ok(txt) = fs::read_to_string(entry.path()) else {
-            continue;
-        };
-        let Ok(rec) = serde_json::from_str::<LiveDiscoveryRecord>(txt.trim()) else {
-            continue;
-        };
+    for rec in list_all_discovery_records() {
         if ct_eq(&rec.instance_id, my_instance_id) {
             continue;
         }
@@ -2056,21 +3792,104 @@ fn find_other_live_deck_owner(
     None
 }
 
-fn focus_existing_live_deck(rec: &LiveDiscoveryRecord) {
-    let _ = tiny_http_post_auth(rec.port, "/api/attention", Some(&rec.token), "{}", 250);
+/// Asks another deck to raise its window and reports `(focused, native_window)` truthfully (`P1-37` / `X-BUG-P1-18`).
+fn probe_existing_live_deck_attention(rec: &LiveDiscoveryRecord) -> (bool, bool) {
+    tiny_http_post_auth(rec.port, "/api/attention", Some(&rec.token), "{}", 400)
+        .ok()
+        .and_then(|body| serde_json::from_str::<Value>(&body).ok())
+        .map(|v| {
+            let focused = v.get("focused").and_then(|b| b.as_bool()).unwrap_or(false);
+            let native_window = v
+                .get("nativeWindow")
+                .and_then(|b| b.as_bool())
+                .unwrap_or(focused);
+            (focused, native_window)
+        })
+        .unwrap_or((false, false))
 }
 
-fn persist_control_gate_state(serial: &str, state: &ControlState) {
-    let gate_path = control_gate_file(serial);
+/// Asks another deck to raise its window. Returns the REAL outcome (`P1-37`): `focused` is
+/// `false` when that hub has no native window (browser fallback / `--no-open`).
+fn focus_existing_live_deck(rec: &LiveDiscoveryRecord) -> bool {
+    probe_existing_live_deck_attention(rec).0
+}
+
+/// Mints a one-time bootstrap URL from another (same-user) deck via its token-authenticated
+/// `/api/boot-url` route. Plain `/` without a nonce or session cookie is `403` (`P0-03`).
+fn request_boot_url_from(rec: &LiveDiscoveryRecord) -> Option<String> {
+    let body = tiny_http_post_auth(rec.port, "/api/boot-url", Some(&rec.token), "{}", 400).ok()?;
+    serde_json::from_str::<Value>(&body)
+        .ok()?
+        .get("url")
+        .and_then(|u| u.as_str())
+        .filter(|u| u.starts_with("http://127.0.0.1:"))
+        .map(String::from)
+}
+
+fn persist_control_gate_at(path: &Path, state: &ControlState) -> Result<(), String> {
     if state.mode == "agent" {
-        let _ = fs::remove_file(gate_path);
-    } else if let Ok(payload) = serde_json::to_string(state) {
-        let _ = atomic_write_file(&gate_path, payload.as_bytes());
-        set_owner_only_permissions(&gate_path);
+        match fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(format!(
+                "Failed removing control gate file '{}': {}",
+                path.display(),
+                e
+            )),
+        }
+    } else {
+        let payload = serde_json::to_string(state)
+            .map_err(|e| format!("Failed serializing control gate: {}", e))?;
+        atomic_write_file(path, payload.as_bytes())?;
+        set_owner_only_permissions(path);
+        // Verify on-disk readability before returning Ok (`X-BUG-P1-15`)
+        let readback = fs::read_to_string(path).map_err(|e| {
+            format!(
+                "Failed verifying persisted control gate '{}': {}",
+                path.display(),
+                e
+            )
+        })?;
+        if readback.trim().is_empty() {
+            return Err(format!(
+                "Persisted control gate '{}' is empty after write",
+                path.display()
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Fail-closed control-gate persistence (`X-P0-04` + `X-BUG-P1-15`):
+/// Keys authoritative gate files by verified physical `hw_serial` (`gate_hw_<hw>.json`), falling
+/// back to `gate_<serial>.json` when `hw_serial` is unknown. Writes & verifies disk FIRST before
+/// cleaning up any legacy per-serial alias file.
+fn persist_control_gate_state(
+    serial: &str,
+    hw_serial: &str,
+    state: &ControlState,
+) -> Result<(), String> {
+    let primary = control_gate_primary_file(serial, hw_serial);
+    let serial_alias = control_gate_file(serial);
+    if state.mode == "agent" {
+        persist_control_gate_at(&primary, state)?;
+        if serial_alias != primary {
+            persist_control_gate_at(&serial_alias, state)?;
+        }
+        Ok(())
+    } else {
+        persist_control_gate_at(&primary, state)?;
+        if serial_alias != primary {
+            let _ = fs::remove_file(&serial_alias);
+        }
+        Ok(())
     }
 }
 
 /// Pure reconciliation helper (unit-testable with injected PID liveness predicate).
+/// A human `user` takeover gate is PRESERVED when its owning deck process dies (agent close,
+/// watchdog, crash): it is only detached from the dead PID (`owner_pid = 0`) and stays active
+/// until the user explicitly resumes (`P0-07`). Returns `(state, changed)`.
 fn reconcile_gate_state_with<F>(mut state: ControlState, pid_alive: F) -> (ControlState, bool)
 where
     F: Fn(u32) -> bool,
@@ -2078,7 +3897,8 @@ where
     match state.mode.as_str() {
         "user" => {
             if state.owner_pid > 0 && !pid_alive(state.owner_pid) {
-                return (ControlState::default_agent(), true);
+                state.owner_pid = 0;
+                return (state, true);
             }
             (state, false)
         }
@@ -2090,20 +3910,52 @@ where
     }
 }
 
-fn load_and_reconcile_persisted_gate(serial: &str) -> ControlState {
-    let gate_path = control_gate_file(serial);
-    let Ok(raw) = fs::read_to_string(&gate_path) else {
-        return ControlState::default_agent();
-    };
+fn load_and_reconcile_gate_at(gate_path: &Path) -> Option<ControlState> {
+    let raw = fs::read_to_string(gate_path).ok()?;
     let Ok(parsed) = serde_json::from_str::<ControlState>(&raw) else {
-        let _ = fs::remove_file(&gate_path);
-        return ControlState::default_agent();
+        let _ = fs::remove_file(gate_path);
+        return None;
     };
-    let (reconciled, expired) = reconcile_gate_state_with(parsed, is_pid_alive);
-    if expired {
-        let _ = fs::remove_file(&gate_path);
+    let (reconciled, changed) = reconcile_gate_state_with(parsed, is_pid_alive);
+    if changed {
+        let _ = persist_control_gate_at(gate_path, &reconciled);
     }
-    reconciled
+    Some(reconciled)
+}
+
+/// Loads & reconciles the authoritative persisted control gate checking `gate_hw_<hw_serial>.json`
+/// FIRST and falling back to `gate_<serial>.json` (`X-P0-04`).
+fn load_and_reconcile_persisted_gate_for(serial: &str, hw_serial: &str) -> ControlState {
+    let hw = hw_serial.trim();
+    if !hw.is_empty()
+        && let Some(st) = load_and_reconcile_gate_at(&control_gate_hw_file(hw))
+        && (st.mode == "user" || st.mode == "handoff")
+    {
+        return st;
+    }
+    if !serial.is_empty()
+        && let Some(st) = load_and_reconcile_gate_at(&control_gate_file(serial))
+        && (st.mode == "user" || st.mode == "handoff")
+    {
+        return st;
+    }
+    ControlState::default_agent()
+}
+
+fn load_and_reconcile_persisted_gate(serial: &str) -> ControlState {
+    if let Some(st) = load_and_reconcile_gate_at(&control_gate_file(serial))
+        && (st.mode == "user" || st.mode == "handoff")
+    {
+        return st;
+    }
+    if any_hw_gate_or_discovery_exists()
+        && let Some(hw) = resolve_hw_serial_for_gate(serial)
+        && let Some(st) = load_and_reconcile_gate_at(&control_gate_hw_file(&hw))
+        && (st.mode == "user" || st.mode == "handoff")
+    {
+        return st;
+    }
+    ControlState::default_agent()
 }
 
 fn format_control_lockout_error(serial: &str, st: &ControlState, source: &str) -> String {
@@ -2138,10 +3990,16 @@ fn probe_hub_control_gate(rec: &LiveDiscoveryRecord, timeout_ms: u64) -> Result<
     Ok(val)
 }
 
-/// Returns the authoritative live/persisted control state for `serial`.
+/// Returns the authoritative live/persisted control state for `serial` (resolving USB↔Wi-Fi
+/// physical `hw_serial` aliases cleanly, `X-P0-04`).
 pub fn get_live_control_state(serial: &str) -> ControlState {
-    let persisted = load_and_reconcile_persisted_gate(serial);
-    if let Some(rec) = read_discovery_record(serial)
+    let hw_opt = if any_hw_gate_or_discovery_exists() {
+        resolve_hw_serial_for_gate(serial)
+    } else {
+        None
+    };
+    let persisted = load_and_reconcile_persisted_gate_for(serial, hw_opt.as_deref().unwrap_or(""));
+    if let Some(rec) = find_discovery_for_device(serial, hw_opt.as_deref())
         && let Ok(val) = probe_hub_control_gate(&rec, 180)
     {
         return ControlState {
@@ -2187,19 +4045,30 @@ pub fn wait_for_handoff_resume(serial: &str, timeout_s: u64) -> Result<ControlSt
     }
 }
 
-/// Checks if human takeover (`user`) or `handoff` is active (via persisted host gate or live hub).
-/// Fails CLOSED if an alive Live Deck hub for `serial` cannot be reached.
+/// Checks if human takeover (`user`) or `handoff` is active (via persisted physical `hw_serial`
+/// gate, serial gate, or live hub across USB↔Wi-Fi aliases, `X-P0-04`).
+/// Fails CLOSED if an alive Live Deck hub for this physical phone cannot be reached.
 pub fn enforce_live_control_gate(serial: &str) -> Result<(), String> {
-    let persisted = load_and_reconcile_persisted_gate(serial);
-    if persisted.mode == "user" || persisted.mode == "handoff" {
-        return Err(format_control_lockout_error(
-            serial,
-            &persisted,
-            "host gate",
-        ));
+    if let Some(st) = load_and_reconcile_gate_at(&control_gate_file(serial))
+        && (st.mode == "user" || st.mode == "handoff")
+    {
+        return Err(format_control_lockout_error(serial, &st, "host gate"));
     }
 
-    let Some(rec) = read_discovery_record(serial) else {
+    // Fast sub-0.05ms headless short-circuit when zero `gate_hw_*.json` and zero `live_*.port` exist
+    if !any_hw_gate_or_discovery_exists() {
+        return Ok(());
+    }
+
+    let hw_opt = resolve_hw_serial_for_gate(serial);
+    if let Some(ref hw) = hw_opt
+        && let Some(st) = load_and_reconcile_gate_at(&control_gate_hw_file(hw))
+        && (st.mode == "user" || st.mode == "handoff")
+    {
+        return Err(format_control_lockout_error(serial, &st, "host gate"));
+    }
+
+    let Some(rec) = find_discovery_for_device(serial, hw_opt.as_deref()) else {
         return Ok(());
     };
     match probe_hub_control_gate(&rec, 250) {
@@ -2231,7 +4100,7 @@ pub fn enforce_live_control_gate(serial: &str) -> Result<(), String> {
         }
         Err(err) => {
             if rec.pid > 0 && !is_pid_alive(rec.pid) {
-                remove_discovery_if_owned(serial, &rec.instance_id);
+                remove_discovery_if_owned(&rec.serial, &rec.instance_id);
                 return Ok(());
             }
             Err(format!(
@@ -2242,16 +4111,28 @@ pub fn enforce_live_control_gate(serial: &str) -> Result<(), String> {
     }
 }
 
-/// Emits real-time cursor/laser/action telemetry to `droiddom live` if active.
+/// Emits real-time cursor/laser/action telemetry to `droiddom live` if active (also across USB↔Wi-Fi
+/// aliases; `<0.05ms` short-circuit when no deck discovery file exists).
 pub fn emit_live_telemetry(serial: &str, event: Value) {
-    let Some(rec) = read_discovery_record(serial) else {
-        return;
+    let rec = match read_discovery_record(serial) {
+        Some(r) => r,
+        None => {
+            if !any_hw_gate_or_discovery_exists() {
+                return;
+            }
+            let hw = resolve_hw_serial_for_gate(serial);
+            let Some(r) = find_discovery_for_device(serial, hw.as_deref()) else {
+                return;
+            };
+            r
+        }
     };
     let body = event.to_string();
     let _ = tiny_http_post_auth(rec.port, "/api/telemetry", Some(&rec.token), &body, 60);
 }
 
 /// Explicitly sets control state (`agent` | `user` | `handoff`) from CLI or MCP (works in Headless & Visual!).
+/// Always sends `expectedSerial` (`X-P0-03`) and persists by physical `hw_serial` fail-closed (`X-P0-04`/`X-BUG-P1-15`).
 pub fn set_live_control_state(
     serial_opt: Option<&str>,
     ui_port_override: Option<u16>,
@@ -2267,6 +4148,7 @@ pub fn set_live_control_state(
         ));
     }
 
+    let hw_serial = resolve_hw_serial_for_gate(&serial).unwrap_or_default();
     let since = if mode == "agent" { 0 } else { now_epoch_ms() };
     let persisted_state = ControlState {
         mode: mode.to_string(),
@@ -2274,7 +4156,7 @@ pub fn set_live_control_state(
         since_epoch_ms: since,
         owner_pid: 0,
     };
-    persist_control_gate_state(&serial, &persisted_state);
+    persist_control_gate_state(&serial, &hw_serial, &persisted_state)?;
 
     if mode == "agent" {
         crate::adb_ops::cancel_android_handoff_notification(&serial);
@@ -2282,11 +4164,15 @@ pub fn set_live_control_state(
 
     let body = json!({
         "mode": mode,
-        "reason": reason
+        "reason": reason,
+        "expectedSerial": serial
     })
     .to_string();
 
-    let rec_opt = read_discovery_record(&serial);
+    let rec_opt = find_discovery_for_device(
+        &serial,
+        (!hw_serial.is_empty()).then_some(hw_serial.as_str()),
+    );
     if let Some(rec) = rec_opt {
         let port = ui_port_override.unwrap_or(rec.port);
         if port == rec.port
@@ -2297,7 +4183,7 @@ pub fn set_live_control_state(
                 if let Some(obj) = v.as_object_mut() {
                     obj.insert("serial".into(), json!(serial));
                     if !obj.contains_key("delivered_via") {
-                        obj.insert("delivered_via".into(), json!(["overlay"]));
+                        obj.insert("delivered_via".into(), json!(["none"]));
                     }
                 }
                 return Ok(v.to_string());
@@ -2410,13 +4296,31 @@ pub fn ensure_background_visual_deck_detailed(
         }
     }
 
-    // 1. Reuse already-running hub strictly verified for THIS serial (spawned_by_caller = false!)
-    if let Some(existing) = read_discovery_record(&serial)
-        && probe_hub_control_gate(&existing, 120).is_ok()
+    // 1. Reuse already-running hub strictly verified for THIS device (or its physical hw_serial alias)
+    let hw_opt = if any_hw_gate_or_discovery_exists() {
+        resolve_hw_serial_for_gate(&serial)
+    } else {
+        None
+    };
+    if let Some(existing) = find_discovery_for_device(&serial, hw_opt.as_deref())
+        && let Ok(gate_val) = probe_hub_control_gate(&existing, 120)
         && (ui_port == 0 || existing.port == ui_port)
     {
-        if open_window && force_reopen {
-            focus_existing_live_deck(&existing);
+        if open_window
+            && force_reopen
+            && !focus_existing_live_deck(&existing)
+            && let Some(boot_url) = request_boot_url_from(&existing)
+        {
+            // X-P0-06: check the real bool outcome of focus_existing_live_deck; when false (browser
+            // fallback / --no-open), mint a fresh one-time `/?boot=` URL and launch a browser window!
+            let is_landscape = {
+                let w = gate_val.get("physW").and_then(|n| n.as_u64()).unwrap_or(0);
+                let h = gate_val.get("physH").and_then(|n| n.as_u64()).unwrap_or(0);
+                w > h
+            };
+            if let Err(err) = launch_standalone_deck_window(&boot_url, is_landscape) {
+                eprintln!("[DroidDOM] {}", err);
+            }
         }
         return Ok(EnsureDeckOutcome {
             port: existing.port,
@@ -2581,38 +4485,158 @@ pub fn ensure_background_visual_deck_detailed(
     Err(err)
 }
 
-fn shutdown_discovery_record(serial: &str, rec: &LiveDiscoveryRecord) -> Option<u16> {
+#[derive(Debug, Clone, PartialEq)]
+enum DeckStopOutcome {
+    Stopped {
+        port: u16,
+        display_restored: Option<bool>,
+        process_exited: bool,
+    },
+    HumanInControl {
+        port: u16,
+        mode: String,
+        reason: String,
+    },
+    Failed {
+        port: u16,
+        error: String,
+    },
+}
+
+/// Parses the JSON body of a tiny-HTTP error string (`"HTTP <code>: <body>"`).
+fn parse_http_error_body(err: &str) -> Option<(u16, Value)> {
+    let rest = err.strip_prefix("HTTP ")?;
+    let (code_str, body) = rest.split_once(':')?;
+    let code = code_str.trim().parse::<u16>().ok()?;
+    let v = serde_json::from_str::<Value>(body.trim()).ok()?;
+    Some((code, v))
+}
+
+/// Sends `/api/shutdown` and VERIFIES the outcome (`P1-27`): waits up to `SHUTDOWN_RPC_TIMEOUT_MS`
+/// (beyond the deck's 2.5s display-restore budget), then confirms process exit. `caller_agent`
+/// makes the hub refuse (`409 HUMAN_IN_CONTROL`) while a human `user`/`handoff` gate is active.
+fn shutdown_discovery_record_as(rec: &LiveDiscoveryRecord, caller_agent: bool) -> DeckStopOutcome {
     let port = rec.port;
-    let res = tiny_http_post_auth(port, "/api/shutdown", Some(&rec.token), "{}", 400);
-    if res.is_ok() {
-        let deadline = Instant::now() + Duration::from_millis(600);
-        while Instant::now() < deadline {
-            if rec.pid == 0 || !is_pid_alive(rec.pid) {
-                break;
+    let body = if caller_agent {
+        r#"{"caller":"agent"}"#
+    } else {
+        "{}"
+    };
+    match tiny_http_post_auth(
+        port,
+        "/api/shutdown",
+        Some(&rec.token),
+        body,
+        SHUTDOWN_RPC_TIMEOUT_MS,
+    ) {
+        Ok(resp) => {
+            let v: Value = serde_json::from_str(&resp).unwrap_or_else(|_| json!({}));
+            let display_restored = v.get("displayRestored").and_then(|b| b.as_bool());
+            let deadline = Instant::now() + Duration::from_millis(1500);
+            let mut exited = rec.pid == 0 || !is_pid_alive(rec.pid);
+            while !exited && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(40));
+                exited = !is_pid_alive(rec.pid);
             }
-            thread::sleep(Duration::from_millis(40));
+            remove_discovery_if_owned(&rec.serial, &rec.instance_id);
+            DeckStopOutcome::Stopped {
+                port,
+                display_restored,
+                process_exited: exited,
+            }
         }
-        remove_discovery_if_owned(serial, &rec.instance_id);
-        return Some(port);
+        Err(e) => {
+            if let Some((409, v)) = parse_http_error_body(&e)
+                && v.get("code").and_then(|c| c.as_str()) == Some("HUMAN_IN_CONTROL")
+            {
+                return DeckStopOutcome::HumanInControl {
+                    port,
+                    mode: v
+                        .get("mode")
+                        .and_then(|m| m.as_str())
+                        .unwrap_or("user")
+                        .to_string(),
+                    reason: v
+                        .get("reason")
+                        .and_then(|m| m.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                };
+            }
+            if rec.pid > 0 && !is_pid_alive(rec.pid) {
+                remove_discovery_if_owned(&rec.serial, &rec.instance_id);
+                return DeckStopOutcome::Stopped {
+                    port,
+                    display_restored: None,
+                    process_exited: true,
+                };
+            }
+            DeckStopOutcome::Failed { port, error: e }
+        }
     }
-    if rec.pid > 0 && !is_pid_alive(rec.pid) {
-        remove_discovery_if_owned(serial, &rec.instance_id);
-    }
-    None
 }
 
 /// Gracefully shuts down any detached Visual Deck hub for `serial`, switching back to Headless mode.
+/// Human/CLI-initiated: does not apply the agent human-control refusal. Returns `Err` when the
+/// stop could not be verified OR when physical display restoration failed (`X-BUG-P1-16`).
 pub fn stop_background_visual_deck(serial_opt: Option<&str>) -> Result<Option<u16>, String> {
     let serial = resolve_serial(serial_opt)?;
     validate_serial(&serial)?;
-    let Some(rec) = read_discovery_record(&serial) else {
+    let hw_opt = if any_hw_gate_or_discovery_exists() {
+        resolve_hw_serial_for_gate(&serial)
+    } else {
+        None
+    };
+    let Some(rec) = find_discovery_for_device(&serial, hw_opt.as_deref()) else {
         return Ok(None);
     };
-    Ok(shutdown_discovery_record(&serial, &rec))
+    match shutdown_discovery_record_as(&rec, false) {
+        DeckStopOutcome::Stopped {
+            port,
+            display_restored: Some(false),
+            ..
+        } => Err(format!(
+            "Live Deck for '{}' on port {} stopped, but physical display restoration failed (displayRestored=false). Press the phone power button or run `droiddom -s {} screen on`.",
+            serial, port, serial
+        )),
+        DeckStopOutcome::Stopped { port, .. } => Ok(Some(port)),
+        DeckStopOutcome::HumanInControl { port, .. } => Err(format!(
+            "Live Deck for '{}' on port {} refused shutdown (human in control)",
+            serial, port
+        )),
+        DeckStopOutcome::Failed { port, error } => Err(format!(
+            "Failed stopping Live Deck for '{}' on port {} (pid {}): {}",
+            serial, port, rec.pid, error
+        )),
+    }
 }
 
-/// Gracefully shuts down a Visual Deck ONLY if the active hub's verified `instance_id` matches
-/// `expected_instance_id` — prevents MCP EOF from killing an adopted CLI/user Live Deck (`R2-P1-14`).
+/// Locates the deck to stop: by immutable `instance_id` across ALL discovery files first (USB <->
+/// Wi-Fi migrated decks), else the deck currently registered for `serial` (or its physical `hw_serial`).
+fn locate_deck_for_stop(
+    serial: Option<&str>,
+    expected_instance_id: Option<&str>,
+) -> Option<LiveDiscoveryRecord> {
+    if let Some(id) = expected_instance_id.filter(|s| !s.is_empty())
+        && let Some(rec) = find_discovery_by_instance(id)
+    {
+        return Some(rec);
+    }
+    serial.and_then(|s| {
+        let hw = if any_hw_gate_or_discovery_exists() {
+            resolve_hw_serial_for_gate(s)
+        } else {
+            None
+        };
+        find_discovery_for_device(s, hw.as_deref())
+    })
+}
+
+/// Gracefully shuts down a Visual Deck ONLY if the live hub's verified `instance_id` matches
+/// `expected_instance_id` — prevents MCP EOF from killing an adopted CLI/user Live Deck
+/// (`R2-P1-14`). Locates decks that migrated USB <-> Wi-Fi by `instance_id`, waits 4s for the
+/// shutdown RPC, respects an active human takeover (`Err([DROID_USER_IN_CONTROL] ...)`), and
+/// reports unconfirmed display restoration truthfully (`X-BUG-P1-16`).
 pub fn stop_background_visual_deck_if_instance(
     serial: &str,
     expected_instance_id: &str,
@@ -2621,14 +4645,14 @@ pub fn stop_background_visual_deck_if_instance(
     if expected_instance_id.is_empty() {
         return Ok(None);
     }
-    let Some(rec) = read_discovery_record(serial) else {
+    let Some(rec) = locate_deck_for_stop(Some(serial), Some(expected_instance_id)) else {
         return Ok(None);
     };
     if !ct_eq(&rec.instance_id, expected_instance_id) {
         return Ok(None);
     }
     // Verify the live process itself reports matching instance_id before sending shutdown
-    if let Ok(val) = probe_hub_control_gate(&rec, 150) {
+    if let Ok(val) = probe_hub_control_gate(&rec, 250) {
         let live_id = val
             .get("instance_id")
             .and_then(|v| v.as_str())
@@ -2637,13 +4661,125 @@ pub fn stop_background_visual_deck_if_instance(
             return Ok(None);
         }
     }
-    Ok(shutdown_discovery_record(serial, &rec))
+    match shutdown_discovery_record_as(&rec, true) {
+        DeckStopOutcome::Stopped {
+            port,
+            display_restored: Some(false),
+            ..
+        } => Err(format!(
+            "Owned Live Deck for '{}' on port {} stopped, but physical display restoration failed (displayRestored=false). Run `droiddom -s {} screen on`.",
+            rec.serial, port, rec.serial
+        )),
+        DeckStopOutcome::Stopped { port, .. } => Ok(Some(port)),
+        DeckStopOutcome::HumanInControl { mode, reason, .. } => {
+            let st = ControlState {
+                mode,
+                reason,
+                since_epoch_ms: 0,
+                owner_pid: rec.pid,
+            };
+            Err(format_control_lockout_error(&rec.serial, &st, "Live Deck"))
+        }
+        DeckStopOutcome::Failed { port, error } => Err(format!(
+            "Failed stopping owned Live Deck on port {} (pid {}): {}",
+            port, rec.pid, error
+        )),
+    }
 }
 
+/// Agent-initiated deck stop (e.g. `android_set_mode(headless)`): sends `{"caller":"agent"}` so the
+/// hub refuses while a human `user`/`handoff` gate is active (`P0-07`), locates owned decks by
+/// `expected_instance_id` across USB <-> Wi-Fi migrations, and verifies the stop (`P1-27`).
+/// Returns `{ "status": "stopped" | "absent", "port", "displayRestored", ... }`.
+pub fn stop_background_visual_deck_for_agent(
+    serial_opt: Option<&str>,
+    expected_instance_id: Option<&str>,
+) -> Result<Value, String> {
+    let serial = match serial_opt.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(s) => {
+            validate_serial(s)?;
+            Some(s.to_string())
+        }
+        None if expected_instance_id.is_some_and(|s| !s.is_empty()) => None,
+        None => Some(resolve_serial(None)?),
+    };
+    let Some(rec) = locate_deck_for_stop(serial.as_deref(), expected_instance_id) else {
+        return Ok(json!({
+            "status": "absent",
+            "serial": serial,
+            "port": Value::Null,
+            "displayRestored": Value::Null
+        }));
+    };
+    // Fail closed on a persisted human gate even before contacting the hub
+    let persisted = load_and_reconcile_persisted_gate(&rec.serial);
+    if persisted.mode == "user" || persisted.mode == "handoff" {
+        return Err(format_control_lockout_error(
+            &rec.serial,
+            &persisted,
+            "host gate",
+        ));
+    }
+    match shutdown_discovery_record_as(&rec, true) {
+        DeckStopOutcome::Stopped {
+            port,
+            display_restored,
+            process_exited,
+        } => Ok(json!({
+            "status": "stopped",
+            "serial": rec.serial,
+            "instanceId": rec.instance_id,
+            "port": port,
+            "displayRestored": display_restored,
+            "processExited": process_exited
+        })),
+        DeckStopOutcome::HumanInControl { mode, reason, .. } => {
+            let st = ControlState {
+                mode,
+                reason,
+                since_epoch_ms: 0,
+                owner_pid: rec.pid,
+            };
+            Err(format_control_lockout_error(&rec.serial, &st, "Live Deck"))
+        }
+        DeckStopOutcome::Failed { port, error } => Err(format!(
+            "Failed stopping Live Deck for '{}' on port {} (pid {}): {}",
+            rec.serial, port, rec.pid, error
+        )),
+    }
+}
+
+/// Read-only check returning the active Live Deck port for `serial_opt` with ZERO boot-nonce
+/// consumption (`X-BUG-P1-18`; used by `doctor`, `bench`, and status checks).
+pub fn is_visual_deck_active(serial_opt: Option<&str>) -> Option<u16> {
+    let serial = match serial_opt.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(s) => s.to_string(),
+        None => resolve_serial(None).ok()?,
+    };
+    let hw_opt = if any_hw_gate_or_discovery_exists() {
+        resolve_hw_serial_for_gate(&serial)
+    } else {
+        None
+    };
+    let rec = find_discovery_for_device(&serial, hw_opt.as_deref())?;
+    if probe_hub_control_gate(&rec, 120).is_ok() {
+        Some(rec.port)
+    } else {
+        None
+    }
+}
+
+/// Returns a ONE-TIME bootstrap URL (`/?boot=<nonce>`) for the running deck of `serial`, minted
+/// via its token-authenticated API. Never falls back to a bare `403` origin URL (`X-P0-06`).
 pub fn query_visual_deck_url(serial: &str) -> Option<String> {
-    let rec = read_discovery_record(serial)?;
+    let hw_opt = if any_hw_gate_or_discovery_exists() {
+        resolve_hw_serial_for_gate(serial)
+    } else {
+        None
+    };
+    let rec = find_discovery_for_device(serial, hw_opt.as_deref())?;
     if probe_hub_control_gate(&rec, 100).is_ok() {
-        Some(format!("http://127.0.0.1:{}", rec.port))
+        request_boot_url_from(&rec)
     } else {
         None
     }
@@ -2680,21 +4816,248 @@ pub fn run_live_server_with_parent(
         "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
     );
 
-    let mut boot_client = DaemonClient::connect_or_spawn(serial_opt, privilege)?;
-    let serial = boot_client.serial.clone();
-    validate_serial(&serial)?;
-    if auto_wake {
-        let _ = boot_client.request("wake");
-    }
+    // 1. Resolve serial & best-effort hw_serial BEFORE connecting or binding a new hub.
+    // X-P2-01: when no explicit `--serial` was forced and 0 devices are attached, enter
+    // `waiting_for_device` so users can plug in USB or pair Wi-Fi ADB right from the GUI!
+    let initial_serial_opt = match resolve_serial_detailed(serial_opt) {
+        Ok(s) => {
+            validate_serial(&s)?;
+            Some(s)
+        }
+        Err(e) if serial_opt.is_none() && e.code == "NO_ONLINE_DEVICE" => None,
+        Err(e) => return Err(e.message),
+    };
 
+    let handle_existing_owner = |existing: &LiveDiscoveryRecord| {
+        if auto_open_window {
+            // X-P0-06: verify real focus outcome; when false (browser fallback / --no-open),
+            // mint a fresh 2-minute `/?boot=<nonce>` and launch the browser window!
+            if focus_existing_live_deck(existing) {
+                println!(
+                    "DroidDOM Live Deck is already running for {} (port {}) — focused native overlay window.",
+                    existing.serial, existing.port
+                );
+            } else if let Some(boot_url) = request_boot_url_from(existing) {
+                let is_landscape = probe_hub_control_gate(existing, 250)
+                    .ok()
+                    .map(|v| {
+                        let w = v.get("physW").and_then(|n| n.as_u64()).unwrap_or(0);
+                        let h = v.get("physH").and_then(|n| n.as_u64()).unwrap_or(0);
+                        w > h
+                    })
+                    .unwrap_or(false);
+                match launch_standalone_deck_window(&boot_url, is_landscape) {
+                    Ok(()) => {
+                        println!(
+                            "DroidDOM Live Deck is already running for {} (port {}) — opened browser window.",
+                            existing.serial, existing.port
+                        );
+                    }
+                    Err(err) => {
+                        eprintln!("[DroidDOM] {}", err);
+                        println!(
+                            "DroidDOM Live Deck is already running for {} (port {}), but automatic browser launch failed. Open this one-time URL within 2 minutes:\n  {}",
+                            existing.serial, existing.port, boot_url
+                        );
+                    }
+                }
+            } else {
+                println!(
+                    "DroidDOM Live Deck is already running for {} (port {}), but could not focus or mint a launch link. Run `droiddom -s {} stop` and restart `droiddom live`.",
+                    existing.serial, existing.port, existing.serial
+                );
+            }
+        } else {
+            println!(
+                "DroidDOM Live Deck is already running for {} (port {}; run `droiddom -s {} live` to open or focus a window).",
+                existing.serial, existing.port, existing.serial
+            );
+        }
+    };
+
+    let token = generate_random_hex_128();
+    let instance_id = generate_random_hex_128();
     let initial_prefs = load_user_prefs();
-    let _ = boot_client.request(&format!(
-        "stream_config\t{}\t{}\t{}",
-        initial_prefs.max_edge, initial_prefs.bitrate, initial_prefs.fps
-    ));
 
-    let info_raw = boot_client.request("info")?;
-    let video_fwd_port = ensure_video_forward_port(&serial)?;
+    let (
+        serial,
+        hw_serial,
+        model,
+        rom,
+        android_version,
+        init_conn_state,
+        init_screen_off,
+        init_interactive,
+        init_rot_frozen,
+        init_w,
+        init_h,
+        init_rot,
+        video_fwd_port,
+        deck_lock,
+        initial_control,
+    ) = if let Some(serial) = initial_serial_opt {
+        let mut hw_serial = String::new();
+        let mut pre_android_version = String::new();
+        if let Ok(devs) = list_adb_devices_detailed(true)
+            && let Some(cur) = devs.iter().find(|d| d.serial == serial)
+        {
+            hw_serial = cur.hw_serial.clone();
+            pre_android_version = cur.android_version.clone();
+        }
+
+        // Single-owner guard: reuse/focus an existing healthy Live Deck instead of launching a competing twin
+        if let Some(existing) = find_other_live_deck_owner(&serial, &hw_serial, "") {
+            handle_existing_owner(&existing);
+            return Ok(());
+        }
+
+        // Acquire the kernel-held physical-identity lease (hw_serial + serial) BEFORE spawning the
+        // daemon, changing display power, or starting streams (`P1-10`/`P1-11`).
+        let deck_lock = match DeckLockGuard::acquire_for_device(&serial, &hw_serial, &instance_id) {
+            Ok(guard) => guard,
+            Err(DeckLockAcquireError::Contended { holder }) => {
+                // The holder may still be initializing; give it a moment to publish discovery
+                let wait_deadline = Instant::now() + Duration::from_millis(3000);
+                loop {
+                    if let Some(existing) =
+                        find_other_live_deck_owner(&serial, &hw_serial, &instance_id)
+                    {
+                        handle_existing_owner(&existing);
+                        return Ok(());
+                    }
+                    match DeckLockGuard::acquire_for_device(&serial, &hw_serial, &instance_id) {
+                        Ok(guard) => break guard,
+                        Err(DeckLockAcquireError::Io(e)) => return Err(e),
+                        Err(DeckLockAcquireError::Contended { .. }) => {}
+                    }
+                    if Instant::now() >= wait_deadline {
+                        let pid_note = deck_lock_contended_owner_pid(&holder)
+                            .map(|p| format!("pid {}", p))
+                            .unwrap_or_else(|| holder.clone());
+                        return Err(format!(
+                            "Another DroidDOM Live Deck ({}) already owns device '{}'",
+                            pid_note, serial
+                        ));
+                    }
+                    thread::sleep(Duration::from_millis(80));
+                }
+            }
+            Err(DeckLockAcquireError::Io(e)) => return Err(e),
+        };
+
+        // Re-check cross-transport (USB <-> Wi-Fi) ownership after acquiring our per-serial lockfile
+        if let Some(existing) = find_other_live_deck_owner(&serial, &hw_serial, &instance_id) {
+            drop(deck_lock);
+            handle_existing_owner(&existing);
+            return Ok(());
+        }
+
+        let mut boot_client = DaemonClient::connect_or_spawn(Some(&serial), privilege)?;
+        if auto_wake {
+            let _ = boot_client.request("wake");
+        }
+
+        let _ = boot_client.request(&format!(
+            "stream_config\t{}\t{}\t{}",
+            initial_prefs.max_edge, initial_prefs.bitrate, initial_prefs.fps
+        ));
+
+        let info_raw = boot_client.request("info")?;
+        let video_fwd_port = ensure_video_forward_port(&serial)?;
+
+        let info_v: Value = serde_json::from_str(&info_raw).unwrap_or_else(|_| json!({}));
+        let model = info_v
+            .get("model")
+            .and_then(|s| s.as_str())
+            .unwrap_or("Android")
+            .to_string();
+        let rom = info_v
+            .get("rom")
+            .and_then(|s| s.as_str())
+            .unwrap_or("-")
+            .to_string();
+        let mut android_version = info_v
+            .get("androidVersion")
+            .and_then(|s| s.as_str())
+            .unwrap_or("")
+            .to_string();
+        if android_version.is_empty() {
+            android_version = pre_android_version;
+        }
+        let init_screen_off = info_v
+            .get("screenPowerOff")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let init_interactive = info_v
+            .get("interactive")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        let init_rot_frozen = info_v
+            .get("rotationFrozen")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let init_w = info_v
+            .get("screenW")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(1080) as u32;
+        let init_h = info_v
+            .get("screenH")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(2400) as u32;
+        let init_rot = info_v.get("rotation").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+
+        if hw_serial.is_empty()
+            && let Ok(devs) = list_adb_devices_detailed(true)
+            && let Some(cur) = devs.iter().find(|d| d.serial == serial)
+        {
+            hw_serial = cur.hw_serial.clone();
+            if android_version.is_empty() {
+                android_version = cur.android_version.clone();
+            }
+        }
+
+        let mut initial_control = load_and_reconcile_persisted_gate_for(&serial, &hw_serial);
+        if initial_control.mode == "user" {
+            initial_control.owner_pid = std::process::id();
+            let _ = persist_control_gate_state(&serial, &hw_serial, &initial_control);
+        }
+
+        (
+            serial,
+            hw_serial,
+            model,
+            rom,
+            android_version,
+            "connected".to_string(),
+            init_screen_off,
+            init_interactive,
+            init_rot_frozen,
+            init_w,
+            init_h,
+            init_rot,
+            video_fwd_port,
+            Some(deck_lock),
+            initial_control,
+        )
+    } else {
+        (
+            String::new(),
+            String::new(),
+            "No device connected".to_string(),
+            "-".to_string(),
+            String::new(),
+            "waiting_for_device".to_string(),
+            false,
+            true,
+            false,
+            1080u32,
+            2400u32,
+            0i32,
+            0u16,
+            None,
+            ControlState::default_agent(),
+        )
+    };
 
     let bind_addr = format!("127.0.0.1:{}", ui_port);
     let listener = TcpListener::bind(&bind_addr)
@@ -2704,63 +5067,20 @@ pub fn run_live_server_with_parent(
         .map_err(|e| format!("Failed reading bound address: {}", e))?
         .port();
 
-    let token = generate_random_hex_128();
-    let instance_id = generate_random_hex_128();
-    let discovery = LiveDiscoveryRecord {
-        port: actual_port,
-        serial: serial.clone(),
-        pid: std::process::id(),
-        instance_id: instance_id.clone(),
-        token: token.clone(),
+    let marker_file = if !serial.is_empty() {
+        let discovery = LiveDiscoveryRecord {
+            port: actual_port,
+            serial: serial.clone(),
+            hw_serial: hw_serial.clone(),
+            pid: std::process::id(),
+            instance_id: instance_id.clone(),
+            token: token.clone(),
+        };
+        write_discovery_record(&discovery)?;
+        live_port_discovery_file(&serial)
+    } else {
+        PathBuf::new()
     };
-    write_discovery_record(&discovery)?;
-    let marker_file = live_port_discovery_file(&serial);
-
-    let info_v: Value = serde_json::from_str(&info_raw).unwrap_or_else(|_| json!({}));
-    let model = info_v
-        .get("model")
-        .and_then(|s| s.as_str())
-        .unwrap_or("Android")
-        .to_string();
-    let rom = info_v
-        .get("rom")
-        .and_then(|s| s.as_str())
-        .unwrap_or("-")
-        .to_string();
-    let mut android_version = info_v
-        .get("androidVersion")
-        .and_then(|s| s.as_str())
-        .unwrap_or("")
-        .to_string();
-    let init_screen_off = info_v
-        .get("screenPowerOff")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    let init_w = info_v
-        .get("screenW")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(1080) as u32;
-    let init_h = info_v
-        .get("screenH")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(2400) as u32;
-    let init_rot = info_v.get("rotation").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
-
-    let mut hw_serial = String::new();
-    if let Ok(devs) = list_adb_devices_detailed(true)
-        && let Some(cur) = devs.iter().find(|d| d.serial == serial)
-    {
-        hw_serial = cur.hw_serial.clone();
-        if android_version.is_empty() {
-            android_version = cur.android_version.clone();
-        }
-    }
-
-    let mut initial_control = load_and_reconcile_persisted_gate(&serial);
-    if initial_control.mode == "user" {
-        initial_control.owner_pid = std::process::id();
-        persist_control_gate_state(&serial, &initial_control);
-    }
 
     let effective_parent_pid = parent_pid
         .or_else(|| {
@@ -2770,34 +5090,72 @@ pub fn run_live_server_with_parent(
         })
         .filter(|&p| p > 0);
 
-    let url = format!("http://127.0.0.1:{}", actual_port);
-    println!("DroidDOM v0.4 Live Overlay");
-    println!("  Device  : {} ({} · {})", serial, model, rom);
-    println!(
-        "  Stream  : {}fps H.264 (127.0.0.1:{} -> device:27919)",
-        initial_prefs.fps, video_fwd_port
-    );
-    println!("  Overlay : {}", url);
+    println!("DroidDOM v{} Live Overlay", env!("CARGO_PKG_VERSION"));
+    if !serial.is_empty() {
+        println!("  Device  : {} ({} · {})", serial, model, rom);
+        println!(
+            "  Stream  : {}fps H.264 (127.0.0.1:{} -> device:27919)",
+            initial_prefs.fps, video_fwd_port
+        );
+    } else {
+        println!(
+            "  Device  : Waiting for device (plug in USB or pair Wi-Fi ADB in Devices & Wi-Fi)"
+        );
+    }
+    // Never print a clickable bare origin URL (returns 403 without session cookie, `X-P0-06`)
+    if auto_open_window {
+        println!(
+            "  Overlay : 127.0.0.1:{} (local session-cookie auth)",
+            actual_port
+        );
+    } else {
+        println!(
+            "  Overlay : 127.0.0.1:{} (local session-cookie auth; run `droiddom live` to open window)",
+            actual_port
+        );
+    }
 
     let initial_pinned = initial_prefs.pinned;
     let overlay_proxy = Arc::new(Mutex::new(None));
     let hub = Arc::new(LiveHub {
-        serial: RwLock::new(serial.clone()),
-        active_hw_serial: RwLock::new(hw_serial),
+        session: (
+            Mutex::new(SessionState {
+                ident: ActiveSessionIdentity {
+                    serial: serial.clone(),
+                    hw_serial,
+                    epoch: 1,
+                    transitioning: false,
+                },
+                in_flight: 0,
+            }),
+            Condvar::new(),
+        ),
         active_model: RwLock::new(model.clone()),
         active_rom: RwLock::new(rom),
         active_android_version: RwLock::new(android_version),
-        conn_state: RwLock::new("connected".into()),
-        session_epoch: AtomicU64::new(1),
+        conn_state: RwLock::new(init_conn_state),
         screen_power_off: AtomicBool::new(init_screen_off),
+        device_interactive: AtomicBool::new(init_interactive),
+        rotation_frozen: AtomicBool::new(init_rot_frozen),
+        conflict_reason: Mutex::new(None),
+        active_touch_pointer: Mutex::new(None),
         logs: Mutex::new(VecDeque::with_capacity(MAX_HUB_LOGS)),
         prefs: Mutex::new(initial_prefs),
         device_switch_lock: Mutex::new(()),
         cleanup_state: (Mutex::new(CleanupPhase::Running), Condvar::new()),
+        display_restored_on_shutdown: AtomicBool::new(true),
+        deck_lock: Mutex::new(deck_lock),
+        stream_health: Mutex::new(RapidEofTracker::new()),
+        caches_invalidated_serial: Mutex::new(None),
         privilege,
         port: actual_port,
+        auto_open_window,
+        had_viewer: AtomicBool::new(false),
+        viewer_grace_gen: AtomicU64::new(0),
         instance_id,
         token,
+        boot_nonces: Mutex::new(HashMap::new()),
+        deck_sessions: Mutex::new(VecDeque::new()),
         owner_parent_pid: effective_parent_pid,
         video_fwd_port: Mutex::new(video_fwd_port),
         control: Mutex::new(initial_control),
@@ -2809,18 +5167,26 @@ pub fn run_live_server_with_parent(
         next_client_id: AtomicU64::new(1),
         active_conns: AtomicUsize::new(0),
         shutdown_flag: AtomicBool::new(false),
+        viewer_renderers: Mutex::new(HashMap::new()),
         overlay_proxy: Arc::clone(&overlay_proxy),
     });
 
-    hub.push_log(
-        "info",
-        format!(
-            "Live Deck connected to {} ({} · {})",
-            serial,
-            model,
-            infer_transport(&serial)
-        ),
-    );
+    if !serial.is_empty() {
+        hub.push_log(
+            "info",
+            format!(
+                "Live Deck connected to {} ({} · {})",
+                serial,
+                model,
+                infer_transport(&serial)
+            ),
+        );
+    } else {
+        hub.push_log(
+            "info",
+            "Live Deck started with 0 devices — plug in USB or pair Wi-Fi ADB in Devices & Wi-Fi.",
+        );
+    }
     spawn_device_watcher_thread(Arc::clone(&hub));
 
     if let Some(ppid) = effective_parent_pid {
@@ -2883,15 +5249,16 @@ pub fn run_live_server_with_parent(
     if auto_open_window {
         let pin_hub = Arc::clone(&hub);
         let on_pin_change: Box<dyn Fn(bool) + Send> = Box::new(move |pinned| {
-            let updated = match update_and_persist_prefs(&json!({ "pinned": pinned })) {
+            let (updated, save_error) = match update_and_persist_prefs(&json!({ "pinned": pinned }))
+            {
                 Ok(merged) => {
                     *pin_hub.prefs.lock().unwrap() = merged.clone();
-                    merged
+                    (merged, None)
                 }
-                Err(_) => {
+                Err(e) => {
                     let mut p = pin_hub.prefs.lock().unwrap();
                     p.pinned = pinned;
-                    p.clone()
+                    (p.clone(), Some(e))
                 }
             };
             pin_hub.broadcast_text(
@@ -2903,29 +5270,63 @@ pub fn run_live_server_with_parent(
                     "maxEdge": updated.max_edge,
                     "bitrate": updated.bitrate,
                     "fps": updated.fps,
-                    "wifiPort": updated.wifi_port
+                    "wifiPort": updated.wifi_port,
+                    "saveError": save_error
                 })
                 .to_string(),
             );
         });
+        let zoom_hub = Arc::clone(&hub);
+        let on_zoom_change: Box<dyn Fn(crate::overlay_win::ZoomTelemetry) + Send> =
+            Box::new(move |z| {
+                zoom_hub.broadcast_text(
+                    &json!({
+                        "type": "zoom_update",
+                        "requestedZoom": z.requested_zoom,
+                        "effectiveZoom": z.effective_zoom,
+                        "fitExpanded": z.fit_expanded,
+                        "clampedByMonitor": z.clamped_by_monitor
+                    })
+                    .to_string(),
+                );
+            });
         let close_hub = Arc::clone(&hub);
         let on_close: Box<dyn FnOnce(bool) + Send> = Box::new(move |user_initiated| {
             close_hub.graceful_shutdown(user_initiated);
         });
+        // Each WebView build attempt gets its own fresh single-use bootstrap URL (`P0-03`)
+        let url_hub = Arc::clone(&hub);
+        let url_provider: Box<dyn Fn() -> String + Send> =
+            Box::new(move || url_hub.mint_boot_url());
         if let Err(err) = crate::overlay_win::run_transparent_overlay(
-            &url,
+            url_provider,
             (init_w.max(1), init_h.max(1), init_rot),
             initial_pinned,
             overlay_proxy,
             marker_file,
-            Some(on_pin_change),
-            Some(on_close),
+            crate::overlay_win::OverlayCallbacks {
+                on_pin_change: Some(on_pin_change),
+                on_zoom_change: Some(on_zoom_change),
+                on_close: Some(on_close),
+            },
         ) {
             eprintln!(
                 "[DroidDOM] Transparent native overlay unavailable ({}), falling back to standalone app window.",
                 err
             );
-            launch_standalone_deck_window(&url, init_w > init_h);
+            hub.push_log(
+                "warn",
+                format!(
+                    "Native overlay unavailable, using browser fallback: {}",
+                    err
+                ),
+            );
+            if let Err(launch_err) =
+                launch_standalone_deck_window(&hub.mint_boot_url(), init_w > init_h)
+            {
+                eprintln!("[DroidDOM] {}", launch_err);
+                hub.push_log("error", launch_err);
+            }
             let _ = accept_handle.join();
         }
     } else {
@@ -2936,43 +5337,104 @@ pub fn run_live_server_with_parent(
     Ok(())
 }
 
-fn launch_standalone_deck_window(url: &str, is_landscape: bool) {
+#[cfg(any(target_os = "windows", test))]
+fn windows_app_browser_candidates(local_app_data: Option<&std::ffi::OsStr>) -> Vec<PathBuf> {
+    let mut paths = vec![
+        PathBuf::from(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"),
+        PathBuf::from(r"C:\Program Files\Microsoft\Edge\Application\msedge.exe"),
+        PathBuf::from(r"C:\Program Files\Google\Chrome\Application\chrome.exe"),
+        PathBuf::from(r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe"),
+    ];
+    if let Some(local) = local_app_data
+        && !local.is_empty()
+    {
+        paths.push(
+            PathBuf::from(local)
+                .join("Google")
+                .join("Chrome")
+                .join("Application")
+                .join("chrome.exe"),
+        );
+    }
+    paths
+}
+
+/// Opens the deck in a standalone browser/app window (fallback when the native overlay is
+/// unavailable). Propagates launcher failures with the one-time URL to open manually and the GUI
+/// prerequisites (`P1-07`) instead of silently discarding them.
+fn launch_standalone_deck_window(url: &str, is_landscape: bool) -> Result<(), String> {
+    let hint = |detail: String| -> String {
+        let prereq = if cfg!(target_os = "windows") {
+            "Install Microsoft Edge/Chrome or the WebView2 Runtime (`winget install Microsoft.EdgeWebView2Runtime`)."
+        } else if cfg!(target_os = "macos") {
+            "Ensure a desktop session and a default browser (Chrome/Edge/Safari 16.4+ with WebCodecs)."
+        } else {
+            "Run inside an X11/Wayland desktop session with `xdg-open` and a Chromium-based browser (WebCodecs), or install webkit2gtk-4.1 for the native overlay."
+        };
+        format!(
+            "Failed to open Live Deck window ({}). Open this one-time URL manually within 2 minutes: {} — {}",
+            detail, url, prereq
+        )
+    };
     #[cfg(target_os = "windows")]
     {
         let app_arg = format!("--app={}", url);
         let win_size = if is_landscape {
             "--window-size=920,560"
         } else {
-            "--window-size=500,860"
+            // X-UX-P1-03: widen portrait browser fallback so side drawer doesn't drop into <520px sheet
+            "--window-size=760,860"
         };
-        let edge_paths = [
-            r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
-            r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
-        ];
-        for p in edge_paths {
-            if std::path::Path::new(p).exists() {
-                let mut cmd = Command::new(p);
+        let mut last_err = String::from("no Edge/Chrome installation found");
+        for p in windows_app_browser_candidates(env::var_os("LOCALAPPDATA").as_deref()) {
+            if p.exists() {
+                let mut cmd = Command::new(&p);
                 cmd.args([&app_arg, win_size]);
                 crate::adb_ops::apply_no_window(&mut cmd);
-                if cmd.spawn().is_ok() {
-                    return;
+                match cmd.spawn() {
+                    Ok(_) => return Ok(()),
+                    Err(e) => last_err = format!("{}: {}", p.display(), e),
                 }
             }
         }
         let mut cmd = Command::new("cmd");
         cmd.args(["/C", "start", "", url]);
         crate::adb_ops::apply_no_window(&mut cmd);
-        let _ = cmd.spawn();
+        match cmd.spawn().and_then(|mut c| c.wait()) {
+            Ok(status) if status.success() => Ok(()),
+            Ok(status) => Err(hint(format!(
+                "{}; `start` exited with {}",
+                last_err, status
+            ))),
+            Err(e) => Err(hint(format!("{}; `start` failed: {}", last_err, e))),
+        }
     }
     #[cfg(target_os = "macos")]
     {
         let _ = is_landscape;
-        let _ = Command::new("open").arg(url).spawn();
+        match Command::new("open").arg(url).status() {
+            Ok(s) if s.success() => Ok(()),
+            Ok(s) => Err(hint(format!("`open` exited with {}", s))),
+            Err(e) => Err(hint(format!("`open` failed: {}", e))),
+        }
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
         let _ = is_landscape;
-        let _ = Command::new("xdg-open").arg(url).spawn();
+        if env::var_os("DISPLAY").is_none() && env::var_os("WAYLAND_DISPLAY").is_none() {
+            return Err(hint("no DISPLAY or WAYLAND_DISPLAY in environment".into()));
+        }
+        match Command::new("xdg-open")
+            .arg(url)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+        {
+            Ok(s) if s.success() => Ok(()),
+            Ok(s) => Err(hint(format!("`xdg-open` exited with {}", s))),
+            Err(e) => Err(hint(format!("`xdg-open` failed: {}", e))),
+        }
     }
 }
 
@@ -3068,6 +5530,91 @@ fn inject_deck_bootstrap(html: &str, token: &str, serial: &str, model: &str) -> 
     }
 }
 
+const DECK_FORBIDDEN_HTML: &[u8] = b"<!doctype html><html><head><meta charset=\"utf-8\"><title>DroidDOM Live Deck</title></head><body style=\"font-family:system-ui;background:#111;color:#ddd;padding:24px\"><h1>403 Forbidden</h1><p>This Live Deck only opens through its one-time launch link. Run <code>droiddom live</code> (or <code>droiddom mode visual</code>) to open or focus the window.</p></body></html>";
+
+/// Extracts one cookie value from a `Cookie:` header.
+fn extract_cookie(cookie_header: Option<&str>, name: &str) -> Option<String> {
+    cookie_header?.split(';').find_map(|pair| {
+        let (k, v) = pair.trim().split_once('=')?;
+        (k.trim() == name).then(|| v.trim().to_string())
+    })
+}
+
+fn is_hex_token_128(s: &str) -> bool {
+    s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Pure single-use nonce redemption with LRU eviction and session reuse (`X-P2-18`):
+/// an unknown, malformed, already-used or expired nonce yields `None`; a valid one is consumed
+/// and reuses `existing_sid` if already valid (bumping it to MRU) or mints a fresh session id
+/// evicting the least-recently-used entry when at capacity.
+fn redeem_boot_nonce_in(
+    nonces: &mut HashMap<String, Instant>,
+    sessions: &mut VecDeque<String>,
+    nonce: &str,
+    existing_sid: Option<&str>,
+    now: Instant,
+) -> Option<String> {
+    let nonce = nonce.trim();
+    if !is_hex_token_128(nonce) {
+        return None;
+    }
+    let key = nonces.keys().find(|k| ct_eq(k, nonce)).cloned()?;
+    let expiry = nonces.remove(&key)?;
+    if expiry <= now {
+        return None;
+    }
+    if let Some(cur) = existing_sid
+        && is_hex_token_128(cur)
+        && let Some(pos) = sessions.iter().position(|known| ct_eq(known, cur))
+        && let Some(reused) = sessions.remove(pos)
+    {
+        sessions.push_back(reused.clone());
+        return Some(reused);
+    }
+    while sessions.len() >= MAX_DECK_SESSIONS {
+        sessions.pop_front();
+    }
+    let sid = generate_random_hex_128();
+    sessions.push_back(sid.clone());
+    Some(sid)
+}
+
+/// `GET /` gate (`P0-03` / `X-BUG-P1-06`): a valid one-time `?boot=<nonce>` is exchanged for a
+/// port-scoped `droiddom_sid_<port>` `HttpOnly; SameSite=Strict; Path=/` session cookie
+/// (303 -> `/`, so the nonce leaves the address bar); reloads authenticate with the cookie.
+/// Anything else gets `403` with ZERO token exposure.
+fn serve_deck_bootstrap(
+    stream: &mut TcpStream,
+    hub: &LiveHub,
+    head: &ParsedHttpHead,
+) -> Result<(), String> {
+    let cookie_name = session_cookie_name(hub.port);
+    let existing_sid = extract_cookie(head.cookie.as_deref(), &cookie_name);
+    if let Some(nonce) = extract_query_param(&head.raw_path, "boot")
+        && let Some(sid) = hub.redeem_boot_nonce(&nonce, existing_sid.as_deref())
+    {
+        let cookie = format!("{}={}; HttpOnly; SameSite=Strict; Path=/", cookie_name, sid);
+        return write_http_response_with_headers(
+            stream,
+            303,
+            "text/plain; charset=utf-8",
+            b"See Other",
+            &[("Set-Cookie", cookie.as_str()), ("Location", "/")],
+        );
+    }
+    let authed = existing_sid
+        .as_deref()
+        .is_some_and(|sid| is_hex_token_128(sid) && hub.is_valid_deck_session(sid));
+    if !authed {
+        return write_http_response(stream, 403, "text/html; charset=utf-8", DECK_FORBIDDEN_HTML);
+    }
+    let serial = hub.active_serial();
+    let model = hub.active_model();
+    let html = inject_deck_bootstrap(LIVE_DECK_HTML, &hub.token, &serial, &model);
+    write_http_response(stream, 200, "text/html; charset=utf-8", html.as_bytes())
+}
+
 #[derive(Debug)]
 struct ParsedHttpHead {
     method: String,
@@ -3079,6 +5626,7 @@ struct ParsedHttpHead {
     content_type: Option<String>,
     auth_token: Option<String>,
     ws_key: Option<String>,
+    cookie: Option<String>,
 }
 
 fn parse_http_head<R: BufRead>(reader: &mut R) -> Result<Option<ParsedHttpHead>, (u16, String)> {
@@ -3105,6 +5653,7 @@ fn parse_http_head<R: BufRead>(reader: &mut R) -> Result<Option<ParsedHttpHead>,
     let mut content_type: Option<String> = None;
     let mut auth_token: Option<String> = None;
     let mut ws_key: Option<String> = None;
+    let mut cookie: Option<String> = None;
 
     for _ in 0..MAX_HTTP_HEADERS {
         let remaining = MAX_HTTP_HEADER_BYTES.saturating_sub(total_bytes);
@@ -3125,6 +5674,7 @@ fn parse_http_head<R: BufRead>(reader: &mut R) -> Result<Option<ParsedHttpHead>,
                 content_type,
                 auth_token,
                 ws_key,
+                cookie,
             }));
         }
         if let Some((k, v)) = line.split_once(':') {
@@ -3141,6 +5691,7 @@ fn parse_http_head<R: BufRead>(reader: &mut R) -> Result<Option<ParsedHttpHead>,
                 "content-type" => content_type = Some(val_trim.to_string()),
                 "x-droiddom-token" => auth_token = Some(val_trim.to_string()),
                 "sec-websocket-key" => ws_key = Some(val_trim.to_string()),
+                "cookie" => cookie = Some(val_trim.to_string()),
                 _ => {}
             }
         }
@@ -3202,6 +5753,10 @@ fn handle_http_or_ws(mut stream: TcpStream, hub: Arc<LiveHub>) -> Result<(), Str
         );
     }
 
+    if head.method == "GET" && (head.path == "/" || head.path == "/index.html") {
+        return serve_deck_bootstrap(&mut stream, &hub, &head);
+    }
+
     if head.method == "GET" && head.path == "/ws" {
         let query_tok = extract_query_param(&head.raw_path, "token");
         let provided = query_tok.as_deref().or(head.auth_token.as_deref());
@@ -3225,13 +5780,19 @@ fn handle_http_or_ws(mut stream: TcpStream, hub: Arc<LiveHub>) -> Result<(), Str
         return serve_websocket_client(stream, hub, &key);
     }
 
-    if head.content_len > MAX_HTTP_BODY_BYTES {
-        return write_http_response(
-            &mut stream,
-            413,
-            "application/json",
-            br#"{"ok":false,"error":"Request body exceeds 1 MiB limit"}"#,
-        );
+    let max_body = if head.method == "POST" && head.path == "/api/file/upload" {
+        MAX_FILE_UPLOAD_BODY_BYTES
+    } else {
+        MAX_HTTP_BODY_BYTES
+    };
+    if head.content_len > max_body {
+        let msg = if max_body == MAX_FILE_UPLOAD_BODY_BYTES {
+            br#"{"ok":false,"error":"Upload request exceeds 36 MiB limit (max 25 MiB file)"}"#
+                .as_slice()
+        } else {
+            br#"{"ok":false,"error":"Request body exceeds 1 MiB limit"}"#.as_slice()
+        };
+        return write_http_response(&mut stream, 413, "application/json", msg);
     }
 
     if head.path.starts_with("/api/") {
@@ -3260,6 +5821,14 @@ fn handle_http_or_ws(mut stream: TcpStream, hub: Arc<LiveHub>) -> Result<(), Str
         }
     }
 
+    if head.method == "POST" && head.path == "/api/file/upload" {
+        // Large authenticated uploads & `adb push` need a longer I/O deadline than control RPCs
+        let _ = reader
+            .get_ref()
+            .set_read_timeout(Some(Duration::from_millis(30_000)));
+        let _ = stream.set_write_timeout(Some(Duration::from_millis(30_000)));
+    }
+
     let mut body_bytes = vec![0u8; head.content_len];
     if !body_bytes.is_empty()
         && let Err(e) = reader.read_exact(&mut body_bytes)
@@ -3270,7 +5839,16 @@ fn handle_http_or_ws(mut stream: TcpStream, hub: Arc<LiveHub>) -> Result<(), Str
     }
     let body_str = String::from_utf8_lossy(&body_bytes);
 
-    match dispatch_http_route(&head.method, &head.path, &body_str, &hub, &mut stream) {
+    let is_ui_caller = head.origin.is_some();
+    match dispatch_http_route(
+        &head.method,
+        &head.path,
+        &head.raw_path,
+        &body_str,
+        is_ui_caller,
+        &hub,
+        &mut stream,
+    ) {
         Ok(()) => Ok(()),
         Err((status, msg)) => {
             let err_json = json!({ "ok": false, "error": msg }).to_string();
@@ -3279,67 +5857,576 @@ fn handle_http_or_ws(mut stream: TcpStream, hub: Arc<LiveHub>) -> Result<(), Str
     }
 }
 
-fn check_session_epoch_or_409(
+/// Validates `sessionEpoch` (+ optional `expectedSerial`) and returns a non-blocking RAII
+/// `SessionLease` across device dispatch, or writes `400 MISSING_SESSION_EPOCH` /
+/// `409 STALE_SESSION` and returns `None` (`P0-01` / `X-BUG-P1-07`).
+fn lease_session_or_respond<'a>(
     stream: &mut TcpStream,
-    hub: &LiveHub,
-    v: &Value,
-) -> Result<bool, (u16, String)> {
-    if let Some(req_epoch) = v.get("sessionEpoch").and_then(|n| n.as_u64()) {
-        let cur_epoch = hub.current_session_epoch();
-        if req_epoch != cur_epoch {
-            let body = json!({
-                "ok": false,
-                "code": "STALE_SESSION",
-                "error": "Active device session changed; stale request dropped",
-                "sessionEpoch": cur_epoch
-            })
-            .to_string();
-            write_http_response(stream, 409, "application/json", body.as_bytes())
-                .map_err(|e| (500, e))?;
-            return Ok(false);
+    hub: &'a LiveHub,
+    req_epoch: Option<&Value>,
+    expected_serial: Option<&str>,
+) -> Result<Option<SessionLease<'a>>, (u16, String)> {
+    match hub.acquire_session_lease(req_epoch, expected_serial) {
+        Ok(lease) => Ok(Some(lease)),
+        Err(err) => {
+            let (status, body) = err.status_and_body();
+            write_http_response(
+                stream,
+                status,
+                "application/json",
+                body.to_string().as_bytes(),
+            )
+            .map_err(|e| (500, e))?;
+            Ok(None)
         }
     }
-    Ok(true)
+}
+
+fn lease_from_body<'a>(
+    stream: &mut TcpStream,
+    hub: &'a LiveHub,
+    v: &Value,
+) -> Result<Option<SessionLease<'a>>, (u16, String)> {
+    lease_session_or_respond(
+        stream,
+        hub,
+        v.get("sessionEpoch"),
+        v.get("expectedSerial").and_then(|s| s.as_str()),
+    )
+}
+
+fn lease_from_query<'a>(
+    stream: &mut TcpStream,
+    hub: &'a LiveHub,
+    raw_path: &str,
+) -> Result<Option<SessionLease<'a>>, (u16, String)> {
+    let epoch = query_session_epoch_value(raw_path);
+    let expected = extract_query_param(raw_path, "expectedSerial");
+    lease_session_or_respond(stream, hub, epoch.as_ref(), expected.as_deref())
+}
+
+/// MIME -> canonical file extension for pasted/dropped uploads (`P1-38`).
+fn extension_for_mime(mime: &str) -> Option<&'static str> {
+    let main = mime
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    Some(match main.as_str() {
+        "image/png" => "png",
+        "image/jpeg" | "image/jpg" | "image/pjpeg" => "jpg",
+        "image/webp" => "webp",
+        "image/gif" => "gif",
+        "image/bmp" | "image/x-ms-bmp" => "bmp",
+        "image/heic" => "heic",
+        "image/heif" => "heif",
+        "image/avif" => "avif",
+        "image/svg+xml" => "svg",
+        "video/mp4" => "mp4",
+        "video/webm" => "webm",
+        "video/quicktime" => "mov",
+        "audio/mpeg" => "mp3",
+        "audio/ogg" => "ogg",
+        "audio/wav" | "audio/x-wav" => "wav",
+        "application/pdf" => "pdf",
+        "application/zip" => "zip",
+        "application/vnd.android.package-archive" => "apk",
+        "application/json" => "json",
+        "text/plain" => "txt",
+        "text/csv" => "csv",
+        _ => return None,
+    })
+}
+
+fn is_media_extension(ext: &str) -> bool {
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "png"
+            | "jpg"
+            | "jpeg"
+            | "webp"
+            | "gif"
+            | "bmp"
+            | "heic"
+            | "heif"
+            | "avif"
+            | "mp4"
+            | "webm"
+            | "mov"
+            | "mp3"
+            | "ogg"
+            | "wav"
+    )
+}
+
+/// Applies the MIME-derived extension to a sanitized upload name: appends it when the name has
+/// no extension (or the `.bin` placeholder) and replaces an extension that contradicts an image
+/// MIME type (e.g. `photo.bin` + `image/jpeg` -> `photo.jpg`).
+fn apply_mime_extension(sanitized_name: &str, mime: Option<&str>) -> String {
+    let Some(ext) = mime.and_then(extension_for_mime) else {
+        return sanitized_name.to_string();
+    };
+    let (stem, cur_ext) = match sanitized_name.rsplit_once('.') {
+        Some((s, e)) if !s.is_empty() => (s, Some(e.to_ascii_lowercase())),
+        _ => (sanitized_name, None),
+    };
+    let equivalent = |a: &str, b: &str| {
+        a == b || matches!((a, b), ("jpg", "jpeg") | ("jpeg", "jpg") | ("heic", "heif"))
+    };
+    match cur_ext.as_deref() {
+        None | Some("bin") => format!("{}.{}", stem, ext),
+        Some(cur) if equivalent(cur, ext) => sanitized_name.to_string(),
+        Some(cur) if ext_is_image(ext) && (!is_media_extension(cur) || ext_is_image(cur)) => {
+            format!("{}.{}", stem, ext)
+        }
+        _ => sanitized_name.to_string(),
+    }
+}
+
+fn ext_is_image(ext: &str) -> bool {
+    is_image_filename(&format!("x.{}", ext))
+}
+
+/// Returns `name`, or `stem_1.ext`, `stem_2.ext`, ... — the first candidate not in `existing`.
+fn dedupe_upload_name(name: &str, existing: &HashSet<String>) -> String {
+    if !existing.contains(name) {
+        return name.to_string();
+    }
+    let (stem, ext) = match name.rsplit_once('.') {
+        Some((s, e)) if !s.is_empty() => (s, Some(e)),
+        _ => (name, None),
+    };
+    for i in 1..10_000u32 {
+        let cand = match ext {
+            Some(e) => format!("{}_{}.{}", stem, i, e),
+            None => format!("{}_{}", stem, i),
+        };
+        if !existing.contains(&cand) {
+            return cand;
+        }
+    }
+    format!("{}_{}", generate_random_hex_128(), name)
+}
+
+/// Lists existing file names in an on-device directory for upload deduplication (`X-BUG-P1-02`).
+/// Propagates ADB/shell errors instead of swallowing them with `.unwrap_or_default()`.
+fn list_remote_dir_names(serial: &str, remote_dir: &str) -> Result<HashSet<String>, String> {
+    let out =
+        crate::adb_ops::run_adb_timeout(&["-s", serial, "shell", "ls", "-1", remote_dir], 4000)
+            .map_err(|e| format!("Failed listing remote directory {}: {}", remote_dir, e))?;
+    if out.contains("Permission denied") || out.contains("Not a directory") {
+        return Err(format!(
+            "Failed listing remote directory {}: {}",
+            remote_dir,
+            out.trim()
+        ));
+    }
+    Ok(out
+        .lines()
+        .map(|l| l.trim().to_string())
+        .filter(|l| !l.is_empty() && !l.contains("No such file"))
+        .collect())
+}
+
+type UploadDirLockMap = Mutex<HashMap<(String, String), Arc<Mutex<()>>>>;
+
+/// Serializes upload naming + atomic no-clobber remote rename per `(serial, remote_dir)` (`X-BUG-P1-02`).
+fn upload_dir_mutex(serial: &str, remote_dir: &str) -> Arc<Mutex<()>> {
+    static LOCKS: OnceLock<UploadDirLockMap> = OnceLock::new();
+    let map = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    Arc::clone(
+        guard
+            .entry((serial.to_string(), remote_dir.to_string()))
+            .or_insert_with(|| Arc::new(Mutex::new(()))),
+    )
+}
+
+struct RemoteTempCleanupGuard {
+    serial: String,
+    remote_tmp_path: String,
+    armed: bool,
+}
+
+impl RemoteTempCleanupGuard {
+    fn new(serial: String, remote_tmp_path: String) -> Self {
+        Self {
+            serial,
+            remote_tmp_path,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for RemoteTempCleanupGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let rm_cmd = format!("rm -f -- '{}'", self.remote_tmp_path);
+            let _ = crate::adb_ops::run_adb_timeout(&["-s", &self.serial, "shell", &rm_cmd], 2500);
+        }
+    }
+}
+
+/// Extracts a `content://...` URI from `content call --method scan_file` output if present.
+fn extract_content_uri(text: &str) -> Option<String> {
+    let start = text.find("content://")?;
+    let rest = &text[start..];
+    let end = rest
+        .find(|c: char| c.is_whitespace() || matches!(c, '}' | ']' | ',' | ')' | '"' | '\''))
+        .unwrap_or(rest.len());
+    let uri = &rest[..end];
+    if uri.len() > "content://".len() {
+        Some(uri.to_string())
+    } else {
+        None
+    }
+}
+
+/// Parses `content call --uri content://media --method scan_file` output (`X-BUG-P1-24`):
+/// - `Some(Some(uri))` when a concrete `content://...` URI was returned.
+/// - `Some(None)` when Android 13–17 printed a lazy Parcelable (`android.intent.extra.STREAM=Supplier{VAL_PARCELABLE@`),
+///   which confirms MediaProvider indexed the file.
+/// - `None` when scanning was not confirmed (e.g. `uri=null`, error, or legacy broadcast output).
+fn parse_content_call_scan_output(text: &str) -> Option<Option<String>> {
+    if let Some(uri) = extract_content_uri(text) {
+        return Some(Some(uri));
+    }
+    if text.contains("android.intent.extra.STREAM=Supplier{VAL_PARCELABLE@") {
+        return Some(None);
+    }
+    None
+}
+
+/// Triggers a single real Android 10+ media scan via micro-agent `scan_media\t<path>` (with
+/// `content call --uri content://media --method scan_file` fallback) and returns the honest
+/// `(media_scanned, media_scan_uri, media_scan_error)` tuple (`X-BUG-P1-24`).
+fn scan_uploaded_media(
+    serial: &str,
+    privilege: PrivilegeMode,
+    remote_path: &str,
+) -> (bool, Option<String>, Option<String>) {
+    if let Ok(mut client) = DaemonClient::connect_or_spawn(Some(serial), privilege)
+        && let Ok(raw) = client.request_with_timeout(&format!("scan_media\t{}", remote_path), 4000)
+        && let Ok(val) = check_agent_ok(&raw)
+    {
+        let scanned = val
+            .get("scanned")
+            .and_then(|b| b.as_bool())
+            .unwrap_or(false);
+        let uri = val
+            .get("uri")
+            .and_then(|s| s.as_str())
+            .map(str::trim)
+            .filter(|s| s.starts_with("content://"))
+            .map(String::from);
+        let err = val
+            .get("err")
+            .and_then(|s| s.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+        if scanned {
+            return (true, uri, None);
+        }
+        return (
+            false,
+            uri,
+            Some(err.unwrap_or_else(|| "MediaStore scan did not confirm indexing".into())),
+        );
+    }
+
+    // Fallback: Android 10+ MediaStore content call (never falsely claims success from result=0!)
+    let call_cmd = format!(
+        "content call --uri content://media --method scan_file --arg '{}' 2>&1",
+        remote_path
+    );
+    match crate::adb_ops::run_adb_timeout(&["-s", serial, "shell", &call_cmd], 4000) {
+        Ok(out) => {
+            if let Some(uri_opt) = parse_content_call_scan_output(&out) {
+                (true, uri_opt, None)
+            } else {
+                (
+                    false,
+                    None,
+                    Some(format!(
+                        "MediaStore scan not confirmed: {}",
+                        out.trim().chars().take(160).collect::<String>()
+                    )),
+                )
+            }
+        }
+        Err(e) => (false, None, Some(format!("MediaStore scan failed: {}", e))),
+    }
+}
+
+/// Fast `<1ms` preemption signal to cancel any in-flight automated touch gesture on the phone (`X-BUG-P1-05`).
+fn send_abort_input_fast(serial: &str, privilege: PrivilegeMode) {
+    if serial.is_empty() {
+        return;
+    }
+    if let Ok(mut client) = DaemonClient::connect_or_spawn(Some(serial), privilege) {
+        let _ = client.request_with_timeout("abort_input", 200);
+    }
+}
+
+/// Exclusive, randomly named private temp file for one upload (`P1-28`); removed on drop, which
+/// the caller holds until `adb push` has finished reading it.
+struct UploadTempFile {
+    path: PathBuf,
+}
+
+impl UploadTempFile {
+    fn create(bytes: &[u8]) -> Result<Self, String> {
+        let dir = deck_state_dir().join("uploads");
+        ensure_private_dir(&dir);
+        for _ in 0..4 {
+            let path = dir.join(format!("upload_{}.tmp", generate_random_hex_128()));
+            match OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(mut f) => {
+                    set_owner_only_permissions(&path);
+                    let guard = Self { path };
+                    f.write_all(bytes)
+                        .and_then(|_| f.sync_all())
+                        .map_err(|e| format!("Failed writing upload temp file: {}", e))?;
+                    return Ok(guard);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(format!("Failed creating upload temp file: {}", e)),
+            }
+        }
+        Err("Failed creating a unique upload temp file".into())
+    }
+}
+
+impl Drop for UploadTempFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+fn is_image_filename(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    [".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"]
+        .iter()
+        .any(|ext| lower.ends_with(ext))
+}
+
+fn sanitize_upload_filename(raw: &str, now_ms: u64) -> String {
+    let leaf = raw
+        .rsplit(['/', '\\'])
+        .find(|seg| !seg.is_empty())
+        .unwrap_or("")
+        .trim();
+
+    let (raw_stem, raw_ext) = match leaf.rsplit_once('.') {
+        Some((s, e))
+            if !e.is_empty() && e.len() <= 12 && e.bytes().all(|b| b.is_ascii_alphanumeric()) =>
+        {
+            (s, Some(e))
+        }
+        _ => (leaf, None),
+    };
+
+    let clean_piece = |s: &str| -> String {
+        let mut out = String::with_capacity(s.len());
+        let mut prev_us = false;
+        for ch in s.chars() {
+            if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.') {
+                out.push(ch);
+                prev_us = ch == '_';
+            } else if !prev_us {
+                out.push('_');
+                prev_us = true;
+            }
+        }
+        while out.contains("..") {
+            out = out.replace("..", "_");
+        }
+        out.trim_matches(['.', '_', '-']).to_string()
+    };
+
+    let mut stem = clean_piece(raw_stem);
+    if stem.is_empty() || stem.bytes().all(|b| matches!(b, b'_' | b'.' | b'-')) {
+        stem = format!("paste_{}", now_ms);
+    }
+
+    const MAX_STEM_LEN: usize = 96;
+    if stem.len() > MAX_STEM_LEN {
+        stem.truncate(MAX_STEM_LEN);
+        stem = stem.trim_end_matches(['.', '_', '-']).to_string();
+        if stem.is_empty() {
+            stem = format!("paste_{}", now_ms);
+        }
+    }
+
+    match raw_ext {
+        Some(ext) => format!("{}.{}", stem, ext),
+        None => {
+            if leaf.is_empty() || clean_piece(leaf).is_empty() {
+                format!("paste_{}.bin", now_ms)
+            } else {
+                stem
+            }
+        }
+    }
+}
+
+fn resolve_upload_target_dir(
+    target_dir: &str,
+    sanitized_name: &str,
+) -> Result<&'static str, String> {
+    match target_dir.trim().to_ascii_lowercase().as_str() {
+        "" | "auto" => {
+            if is_image_filename(sanitized_name) {
+                Ok("/sdcard/Pictures/DroidDOM")
+            } else {
+                Ok("/sdcard/Download/DroidDOM")
+            }
+        }
+        "pictures" => Ok("/sdcard/Pictures/DroidDOM"),
+        "download" => Ok("/sdcard/Download/DroidDOM"),
+        other => Err(format!(
+            "Invalid targetDir '{}'; expected auto|download|pictures",
+            other
+        )),
+    }
 }
 
 fn dispatch_http_route(
     method: &str,
     path: &str,
+    raw_path: &str,
     body_str: &str,
+    is_ui_caller: bool,
     hub: &Arc<LiveHub>,
     stream: &mut TcpStream,
 ) -> Result<(), (u16, String)> {
     match (method, path) {
-        ("GET", "/") | ("GET", "/index.html") => {
-            let serial = hub.active_serial();
-            let model = hub.active_model();
-            let html = inject_deck_bootstrap(LIVE_DECK_HTML, &hub.token, &serial, &model);
-            write_http_response(stream, 200, "text/html; charset=utf-8", html.as_bytes())
+        ("POST", "/api/boot-url") => {
+            // Token-authenticated (same-user discovery file) mint of a one-time bootstrap URL
+            let out = json!({ "ok": true, "url": hub.mint_boot_url() }).to_string();
+            write_http_response(stream, 200, "application/json", out.as_bytes())
+                .map_err(|e| (500, e))
+        }
+
+        ("POST", "/api/open-in-browser") => {
+            // X-UX-P1-01: mints a fresh 2-min one-time URL and (unless launch:false / open:false)
+            // launches a standalone browser window!
+            let v: Value = if body_str.trim().is_empty() {
+                json!({})
+            } else {
+                serde_json::from_str(body_str)
+                    .map_err(|e| (400, format!("Invalid JSON body: {}", e)))?
+            };
+            let should_launch = v.get("launch").and_then(|b| b.as_bool()).unwrap_or(true)
+                && v.get("open").and_then(|b| b.as_bool()).unwrap_or(true);
+            let url = hub.mint_boot_url();
+            let out = if !should_launch {
+                json!({
+                    "ok": true,
+                    "launched": false,
+                    "url": url
+                })
+            } else {
+                let (w, h, _) = *hub.viewport.lock().unwrap();
+                let is_landscape = w > h;
+                match launch_standalone_deck_window(&url, is_landscape) {
+                    Ok(()) => json!({
+                        "ok": true,
+                        "launched": true,
+                        "url": url
+                    }),
+                    Err(err) => json!({
+                        "ok": true,
+                        "launched": false,
+                        "url": url,
+                        "error": err
+                    }),
+                }
+            }
+            .to_string();
+            write_http_response(stream, 200, "application/json", out.as_bytes())
+                .map_err(|e| (500, e))
+        }
+
+        ("POST", "/api/stream/reconnect") => {
+            // Explicit user Reconnect: the ONLY non-session path that clears `conflict_paused`
+            hub.manual_stream_reconnect();
+            write_http_response(stream, 200, "application/json", br#"{"ok":true}"#)
                 .map_err(|e| (500, e))
         }
 
         ("GET", "/api/control-gate") | ("GET", "/api/health") => {
-            let serial = hub.active_serial();
-            let hw_serial = hub.active_hw_serial();
+            // Nanosecond short-mutex snapshot — NEVER blocks behind a 60s file upload (`X-BUG-P1-07`)
+            let ident = hub.session_snapshot();
+            let serial = ident.serial;
+            let hw_serial = ident.hw_serial;
+            let session_epoch = ident.epoch;
             let model = hub.active_model();
             let rom = hub.active_rom();
             let android_version = hub.active_android_version();
             let conn_state = hub.current_conn_state();
-            let session_epoch = hub.current_session_epoch();
             let screen_power_off = hub.screen_power_off.load(Ordering::SeqCst);
+            let device_interactive = hub.device_interactive.load(Ordering::SeqCst);
+            let rotation_frozen = hub.rotation_frozen.load(Ordering::SeqCst);
+            let conflict = hub.current_conflict_json();
             let st = hub.control.lock().unwrap().clone();
             let (phys_w, phys_h, rotation) = *hub.viewport.lock().unwrap();
+            // Per-(viewer_id, sessionEpoch, streamGen) renderer readiness (`X-BUG-P1-18`)
+            let (renderer_connected, cur_stream_gen) = {
+                let s = hub.stream.lock().unwrap();
+                (
+                    !s.clients.is_empty(),
+                    s.latest_stream_init.as_ref().map(|(g, _)| *g).unwrap_or(0),
+                )
+            };
+            let (first_frame_painted, webcodecs) = {
+                let rmap = hub.viewer_renderers.lock().unwrap();
+                let painted = renderer_connected
+                    && rmap.values().any(|r| {
+                        r.first_frame_painted
+                            && r.session_epoch == session_epoch
+                            && (cur_stream_gen == 0
+                                || r.stream_gen == 0
+                                || r.stream_gen == cur_stream_gen)
+                    });
+                let wc = if !renderer_connected {
+                    Value::Null
+                } else if rmap.values().any(|r| r.webcodecs_supported == Some(true)) {
+                    json!(true)
+                } else if rmap.values().any(|r| r.webcodecs_supported == Some(false)) {
+                    json!(false)
+                } else {
+                    Value::Null
+                };
+                (painted, wc)
+            };
+            let native_window = hub
+                .overlay_proxy
+                .lock()
+                .map(|g| g.is_some())
+                .unwrap_or(false);
             let j = json!({
                 "ok": true,
+                "version": env!("CARGO_PKG_VERSION"),
                 "serial": serial,
                 "hwSerial": hw_serial,
                 "model": model,
                 "rom": rom,
                 "androidVersion": android_version,
-                "transport": infer_transport(&serial),
+                "transport": if serial.is_empty() { "" } else { infer_transport(&serial) },
+                "hostOs": host_os_name(),
                 "connState": conn_state,
                 "sessionEpoch": session_epoch,
                 "screenPowerOff": screen_power_off,
+                "deviceInteractive": device_interactive,
+                "rotationFrozen": rotation_frozen,
+                "conflict": conflict,
                 "instance_id": hub.instance_id,
                 "pid": std::process::id(),
                 "mode": st.mode,
@@ -3348,22 +6435,33 @@ fn dispatch_http_route(
                 "owner_pid": st.owner_pid,
                 "physW": phys_w,
                 "physH": phys_h,
-                "rotation": rotation
+                "rotation": rotation,
+                "hubReady": true,
+                "nativeWindow": native_window,
+                "rendererConnected": renderer_connected,
+                "firstFramePainted": first_frame_painted,
+                "webcodecsSupported": webcodecs
             })
             .to_string();
             write_http_response(stream, 200, "application/json", j.as_bytes()).map_err(|e| (500, e))
         }
 
         ("POST", "/api/attention") => {
+            // Report the REAL focus outcome (`P1-37`): false when this hub has no native window
+            let mut focused = false;
             if let Ok(guard) = hub.overlay_proxy.lock()
                 && let Some(proxy) = guard.as_ref()
             {
-                let _ = proxy.send_event(crate::overlay_win::OverlayCmd::Attention);
+                focused = proxy
+                    .send_event(crate::overlay_win::OverlayCmd::Attention)
+                    .is_ok();
             }
             let out = json!({
                 "ok": true,
-                "focused": true,
-                "serial": hub.active_serial()
+                "focused": focused,
+                "nativeWindow": focused,
+                "serial": hub.active_serial(),
+                "url": hub.mint_boot_url()
             })
             .to_string();
             write_http_response(stream, 200, "application/json", out.as_bytes())
@@ -3435,18 +6533,22 @@ fn dispatch_http_route(
             if target_serial == hub.active_serial()
                 || (!target_hw.is_empty() && target_hw == hub.active_hw_serial())
             {
+                let mut focused = false;
                 if let Ok(guard) = hub.overlay_proxy.lock()
                     && let Some(proxy) = guard.as_ref()
                 {
-                    let _ = proxy.send_event(crate::overlay_win::OverlayCmd::Attention);
+                    focused = proxy
+                        .send_event(crate::overlay_win::OverlayCmd::Attention)
+                        .is_ok();
                 }
                 let out = json!({
                     "ok": true,
                     "serial": target_serial,
                     "port": hub.port,
                     "spawned": false,
-                    "focused": true,
-                    "url": format!("http://127.0.0.1:{}", hub.port)
+                    "focused": focused,
+                    "nativeWindow": focused,
+                    "url": hub.mint_boot_url()
                 })
                 .to_string();
                 return write_http_response(stream, 200, "application/json", out.as_bytes())
@@ -3455,21 +6557,31 @@ fn dispatch_http_route(
             if let Some(owner) =
                 find_other_live_deck_owner(target_serial, target_hw, &hub.instance_id)
             {
-                focus_existing_live_deck(&owner);
+                let focused = focus_existing_live_deck(&owner);
                 hub.push_log(
                     "info",
-                    format!(
-                        "Focused existing Live Deck window for {} on port {}",
-                        owner.serial, owner.port
-                    ),
+                    if focused {
+                        format!(
+                            "Focused existing Live Deck window for {} on port {}",
+                            owner.serial, owner.port
+                        )
+                    } else {
+                        format!(
+                            "Live Deck for {} on port {} has no native window — use Open URL",
+                            owner.serial, owner.port
+                        )
+                    },
                 );
+                let url = request_boot_url_from(&owner)
+                    .unwrap_or_else(|| format!("http://127.0.0.1:{}", owner.port));
                 let out = json!({
                     "ok": true,
                     "serial": owner.serial,
                     "port": owner.port,
                     "spawned": false,
-                    "focused": true,
-                    "url": format!("http://127.0.0.1:{}", owner.port)
+                    "focused": focused,
+                    "nativeWindow": focused,
+                    "url": url
                 })
                 .to_string();
                 return write_http_response(stream, 200, "application/json", out.as_bytes())
@@ -3501,13 +6613,35 @@ fn dispatch_http_route(
             if let Ok(devs) = list_adb_devices_detailed(true) {
                 hub.broadcast_devices_update(&devs);
             }
+            let (focused, native_window, url) = match read_discovery_record(target_serial) {
+                Some(rec) if rec.port == outcome.port => {
+                    // X-BUG-P1-18: ALWAYS probe real `/api/attention` instead of faking `focused: true`
+                    // when `spawned_by_caller`! Give a freshly spawned native overlay a brief grace
+                    // window to register its proxy, then report the REAL outcome.
+                    let mut res = probe_existing_live_deck_attention(&rec);
+                    if outcome.spawned_by_caller && !res.0 {
+                        for _ in 0..3 {
+                            thread::sleep(Duration::from_millis(150));
+                            res = probe_existing_live_deck_attention(&rec);
+                            if res.0 {
+                                break;
+                            }
+                        }
+                    }
+                    let url = request_boot_url_from(&rec)
+                        .unwrap_or_else(|| format!("http://127.0.0.1:{}", outcome.port));
+                    (res.0, res.1, url)
+                }
+                _ => (false, false, format!("http://127.0.0.1:{}", outcome.port)),
+            };
             let out = json!({
                 "ok": true,
                 "serial": target_serial,
                 "port": outcome.port,
                 "spawned": outcome.spawned_by_caller,
-                "focused": !outcome.spawned_by_caller,
-                "url": format!("http://127.0.0.1:{}", outcome.port)
+                "focused": focused,
+                "nativeWindow": native_window,
+                "url": url
             })
             .to_string();
             write_http_response(stream, 200, "application/json", out.as_bytes())
@@ -3521,6 +6655,45 @@ fn dispatch_http_route(
                 serde_json::from_str(body_str)
                     .map_err(|e| (400, format!("Invalid JSON body: {}", e)))?
             };
+            // X-P0-03: fence `/api/wifi/enable` on `(sessionEpoch, expectedSerial)` and only
+            // auto-switch stream after `wifi_enable_and_connect` if `sessionEpoch` is still current!
+            let ident = hub.session_snapshot();
+            let expected_serial_opt = v
+                .get("expectedSerial")
+                .and_then(|s| s.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if v.get("sessionEpoch").is_some_and(|val| !val.is_null()) {
+                if let Err(err) =
+                    validate_session_request(&ident, v.get("sessionEpoch"), expected_serial_opt)
+                {
+                    let (status, body) = err.status_and_body();
+                    return write_http_response(
+                        stream,
+                        status,
+                        "application/json",
+                        body.to_string().as_bytes(),
+                    )
+                    .map_err(|e| (500, e));
+                }
+            } else if let Some(exp) = expected_serial_opt
+                && (ident.transitioning || exp != ident.serial)
+            {
+                let err = SessionLeaseError::Stale {
+                    current_epoch: ident.epoch,
+                    active_serial: ident.serial.clone(),
+                };
+                let (status, body) = err.status_and_body();
+                return write_http_response(
+                    stream,
+                    status,
+                    "application/json",
+                    body.to_string().as_bytes(),
+                )
+                .map_err(|e| (500, e));
+            }
+            let start_epoch = ident.epoch;
+
             let target_serial = match v
                 .get("serial")
                 .and_then(|s| s.as_str())
@@ -3531,8 +6704,13 @@ fn dispatch_http_route(
                     validate_serial(s).map_err(|e| (400, e))?;
                     s.to_string()
                 }
-                None => hub.active_serial(),
+                None => expected_serial_opt
+                    .map(String::from)
+                    .unwrap_or_else(|| ident.serial.clone()),
             };
+            if target_serial.is_empty() {
+                return Err((400, "No active USB device selected for Wi-Fi enable".into()));
+            }
             let default_port = hub.prefs.lock().unwrap().wifi_port;
             let port = v
                 .get("port")
@@ -3576,15 +6754,22 @@ fn dispatch_http_route(
             let mut switched = false;
             let mut switch_error: Option<String> = None;
             if switch_to_wifi && let Some(ref target) = wifi_target {
-                match hub.switch_active_device(target) {
-                    Ok(_) => switched = true,
-                    Err(SwitchDeviceError::OwnedByOther { owner_port, .. }) => {
-                        switch_error = Some(format!(
-                            "Device {} is already open in another window (:{})",
-                            target, owner_port
-                        ));
+                if hub.current_session_epoch() != start_epoch {
+                    switch_error = Some(
+                        "Active device session changed while enabling Wi-Fi; skipped auto-switch"
+                            .into(),
+                    );
+                } else {
+                    match hub.switch_active_device(target) {
+                        Ok(_) => switched = true,
+                        Err(SwitchDeviceError::OwnedByOther { owner_port, .. }) => {
+                            switch_error = Some(format!(
+                                "Device {} is already open in another window (:{})",
+                                target, owner_port
+                            ));
+                        }
+                        Err(SwitchDeviceError::Failed(e)) => switch_error = Some(e),
                     }
-                    Err(SwitchDeviceError::Failed(e)) => switch_error = Some(e),
                 }
             }
             if let Ok(devs) = list_adb_devices_detailed(true) {
@@ -3753,6 +6938,46 @@ fn dispatch_http_route(
                 .map_err(|e| (500, e))
         }
 
+        ("POST", "/api/wifi/disable-tcpip") => {
+            // Separate "disconnect host" from "disable the device's legacy TCP 5555 listener"
+            // (`adb usb`) so a failed/abandoned Wi-Fi session never leaves 5555 open (`P1-37`).
+            let v: Value = if body_str.trim().is_empty() {
+                json!({})
+            } else {
+                serde_json::from_str(body_str)
+                    .map_err(|e| (400, format!("Invalid JSON body: {}", e)))?
+            };
+            let target_serial = match v
+                .get("serial")
+                .and_then(|s| s.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(s) => {
+                    validate_serial(s).map_err(|e| (400, e))?;
+                    s.to_string()
+                }
+                None => hub.active_serial(),
+            };
+            let msg = crate::adb_ops::wifi_disable_device_tcpip(&target_serial).map_err(|e| {
+                hub.push_log(
+                    "error",
+                    format!("Disable TCP 5555 on {} failed: {}", target_serial, e),
+                );
+                (502, e)
+            })?;
+            hub.push_log(
+                "info",
+                format!("Disabled device TCP listener on {}: {}", target_serial, msg),
+            );
+            if let Ok(devs) = list_adb_devices_detailed(true) {
+                hub.broadcast_devices_update(&devs);
+            }
+            let out = json!({ "ok": true, "serial": target_serial, "message": msg }).to_string();
+            write_http_response(stream, 200, "application/json", out.as_bytes())
+                .map_err(|e| (500, e))
+        }
+
         ("POST", "/api/stream/quality") => {
             let v: Value = serde_json::from_str(body_str)
                 .map_err(|e| (400, format!("Invalid JSON body: {}", e)))?;
@@ -3780,7 +7005,10 @@ fn dispatch_http_route(
             );
 
             // Validate & send to Android daemon FIRST; persist prefs ONLY after confirmed ok:true (`P1-7`)
-            let serial = hub.active_serial();
+            let Some(lease) = lease_from_body(stream, hub, &v)? else {
+                return Ok(());
+            };
+            let serial = lease.serial.clone();
             let mut client = DaemonClient::connect_or_spawn(Some(&serial), hub.privilege)
                 .map_err(|e| (502, e))?;
             let raw = client
@@ -3790,6 +7018,7 @@ fn dispatch_http_route(
                 ))
                 .map_err(|e| (502, e))?;
             let ack = check_agent_ok(&raw).map_err(|e| (502, e))?;
+            drop(lease);
 
             let eff_max_edge = ack
                 .get("maxEdge")
@@ -3860,11 +7089,14 @@ fn dispatch_http_route(
         ("POST", "/api/display/power") => {
             let v: Value = serde_json::from_str(body_str)
                 .map_err(|e| (400, format!("Invalid JSON body: {}", e)))?;
-            if !check_session_epoch_or_409(stream, hub, &v)? {
+            let Some(lease) = lease_from_body(stream, hub, &v)? else {
                 return Ok(());
-            }
+            };
+            // Accept both `mode` and `power` (`[CONTRACT-X74]` / `X-UX-P1-09`); works whenever
+            // command channel is connected regardless of video stream state!
             let mode = v
                 .get("mode")
+                .or_else(|| v.get("power"))
                 .and_then(|s| s.as_str())
                 .map(str::trim)
                 .unwrap_or("");
@@ -3874,7 +7106,8 @@ fn dispatch_http_route(
                     "Invalid display power `mode`; expected 'off' or 'on'".into(),
                 ));
             }
-            let serial = hub.active_serial();
+            let serial = lease.serial.clone();
+            let lease_epoch = lease.epoch;
             let mut client = DaemonClient::connect_or_spawn(Some(&serial), hub.privilege)
                 .map_err(|e| (502, e))?;
             let raw = client
@@ -3886,8 +7119,29 @@ fn dispatch_http_route(
                 .get("screenPowerOff")
                 .and_then(|b| b.as_bool())
                 .unwrap_or(mode == "off");
-            hub.screen_power_off.store(off, Ordering::SeqCst);
-            hub.broadcast_text(&json!({ "type": "display_power", "off": off }).to_string());
+            let interactive = ack
+                .get("interactive")
+                .and_then(|b| b.as_bool())
+                .unwrap_or_else(|| hub.device_interactive.load(Ordering::SeqCst));
+            // X-BUG-P1-11: fence state mutation & broadcast on `(serial, sessionEpoch)` BEFORE dropping lease!
+            if session_still_current(hub, &serial, lease_epoch) {
+                hub.screen_power_off.store(off, Ordering::SeqCst);
+                hub.device_interactive.store(interactive, Ordering::SeqCst);
+                hub.broadcast_text(
+                    &json!({
+                        "type": "display_power",
+                        "off": off,
+                        "deviceInteractive": interactive,
+                        "serial": serial,
+                        "sessionEpoch": lease_epoch
+                    })
+                    .to_string(),
+                );
+            }
+            drop(lease);
+            if !off && session_still_current(hub, &serial, lease_epoch) {
+                hub.request_upstream_idr();
+            }
             hub.push_log(
                 "info",
                 if off {
@@ -3896,7 +7150,15 @@ fn dispatch_http_route(
                     "Physical phone screen turned ON"
                 },
             );
-            let out = json!({ "ok": true, "mode": mode, "off": off }).to_string();
+            let out = json!({
+                "ok": true,
+                "mode": mode,
+                "off": off,
+                "deviceInteractive": interactive,
+                "serial": serial,
+                "sessionEpoch": lease_epoch
+            })
+            .to_string();
             write_http_response(stream, 200, "application/json", out.as_bytes())
                 .map_err(|e| (500, e))
         }
@@ -3908,9 +7170,9 @@ fn dispatch_http_route(
                 serde_json::from_str(body_str)
                     .map_err(|e| (400, format!("Invalid JSON body: {}", e)))?
             };
-            if !check_session_epoch_or_409(stream, hub, &v)? {
+            let Some(lease) = lease_from_body(stream, hub, &v)? else {
                 return Ok(());
-            }
+            };
             let mode = v
                 .get("mode")
                 .and_then(|s| s.as_str())
@@ -3925,15 +7187,38 @@ fn dispatch_http_route(
                     ),
                 ));
             }
-            let serial = hub.active_serial();
+            let serial = lease.serial.clone();
+            let lease_epoch = lease.epoch;
             let mut client = DaemonClient::connect_or_spawn(Some(&serial), hub.privilege)
                 .map_err(|e| (502, e))?;
             let raw = client
                 .request(&format!("rotate\t{}", mode))
                 .map_err(|e| (502, e))?;
-            check_agent_ok(&raw).map_err(|e| (502, e))?;
+            let mut ack = check_agent_ok(&raw).map_err(|e| (502, e))?;
+            let rot_frozen = ack
+                .get("rotationFrozen")
+                .and_then(|b| b.as_bool())
+                .unwrap_or(mode != "auto");
+            if session_still_current(hub, &serial, lease_epoch) {
+                hub.rotation_frozen.store(rot_frozen, Ordering::SeqCst);
+                hub.broadcast_text(
+                    &json!({
+                        "type": "rotation_state",
+                        "rotationFrozen": rot_frozen,
+                        "serial": serial,
+                        "sessionEpoch": lease_epoch
+                    })
+                    .to_string(),
+                );
+            }
+            drop(lease);
+            if let Some(obj) = ack.as_object_mut() {
+                obj.insert("ok".into(), json!(true));
+                obj.insert("mode".into(), json!(mode));
+                obj.insert("rotationFrozen".into(), json!(rot_frozen));
+            }
             hub.push_log("info", format!("Display rotate -> {}", mode));
-            write_http_response(stream, 200, "application/json", raw.as_bytes())
+            write_http_response(stream, 200, "application/json", ack.to_string().as_bytes())
                 .map_err(|e| (500, e))
         }
 
@@ -3944,9 +7229,9 @@ fn dispatch_http_route(
                 serde_json::from_str(body_str)
                     .map_err(|e| (400, format!("Invalid JSON body: {}", e)))?
             };
-            if !check_session_epoch_or_409(stream, hub, &v)? {
+            let Some(lease) = lease_from_body(stream, hub, &v)? else {
                 return Ok(());
-            }
+            };
             let action = v
                 .get("action")
                 .and_then(|s| s.as_str())
@@ -3964,7 +7249,7 @@ fn dispatch_http_route(
                     ),
                 ));
             }
-            let serial = hub.active_serial();
+            let serial = lease.serial.clone();
             let msg = crate::adb_ops::sys_statusbar(Some(&serial), action).map_err(|e| (502, e))?;
             let out = json!({ "ok": true, "action": action, "message": msg }).to_string();
             write_http_response(stream, 200, "application/json", out.as_bytes())
@@ -4033,7 +7318,8 @@ fn dispatch_http_route(
                 && let Ok(guard) = hub.overlay_proxy.lock()
                 && let Some(proxy) = guard.as_ref()
             {
-                let _ = proxy.send_event(crate::overlay_win::OverlayCmd::SetPinned(pinned));
+                // X-P2-07: use non-persisting `ApplyPinned` so prefs aren't double-written on disk
+                let _ = proxy.send_event(crate::overlay_win::OverlayCmd::ApplyPinned(pinned));
             }
             hub.broadcast_text(
                 &json!({
@@ -4065,12 +7351,49 @@ fn dispatch_http_route(
                 .map_err(|e| (400, format!("Invalid JSON body: {}", e)))?;
             let mode = v
                 .get("mode")
+                .or_else(|| v.get("owner"))
                 .and_then(|s| s.as_str())
                 .unwrap_or("agent")
                 .to_string();
             if !matches!(mode.as_str(), "agent" | "user" | "handoff") {
                 return Err((400, format!("Invalid control mode '{}'", mode)));
             }
+            let expected_serial = v
+                .get("expectedSerial")
+                .and_then(|s| s.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let require_epoch =
+                is_ui_caller || v.get("caller").and_then(|s| s.as_str()) == Some("ui");
+
+            // X-P0-03 & X-BUG-P1-07: validate under short non-blocking mutex (NEVER behind upload I/O!)
+            let ident = hub.session_snapshot();
+            let expected_hw = if !require_epoch
+                && v.get("sessionEpoch").is_none_or(|val| val.is_null())
+                && expected_serial.is_some_and(|exp| exp != ident.serial)
+                && !ident.hw_serial.is_empty()
+            {
+                expected_serial.and_then(resolve_hw_serial_for_gate)
+            } else {
+                None
+            };
+            if let Err(err) = validate_control_request(
+                &ident,
+                v.get("sessionEpoch"),
+                expected_serial,
+                expected_hw.as_deref(),
+                require_epoch,
+            ) {
+                let (status, body) = err.status_and_body();
+                return write_http_response(
+                    stream,
+                    status,
+                    "application/json",
+                    body.to_string().as_bytes(),
+                )
+                .map_err(|e| (500, e));
+            }
+
             let reason = v
                 .get("reason")
                 .and_then(|s| s.as_str())
@@ -4088,34 +7411,91 @@ fn dispatch_http_route(
                 since_epoch_ms: since,
                 owner_pid,
             };
-            let serial = hub.active_serial();
+            let serial = ident.serial.clone();
+            let hw_serial = ident.hw_serial.clone();
+            let session_epoch = ident.epoch;
+
+            // X-BUG-P1-15: write & verify disk gate FIRST (fail closed before mutating in-memory gate!)
             {
                 let mut guard = hub.control.lock().unwrap();
+                if !session_still_current(hub, &serial, session_epoch) {
+                    let cur = hub.session_snapshot();
+                    let body = SessionLeaseError::Stale {
+                        current_epoch: cur.epoch,
+                        active_serial: cur.serial,
+                    }
+                    .status_and_body()
+                    .1;
+                    return write_http_response(
+                        stream,
+                        409,
+                        "application/json",
+                        body.to_string().as_bytes(),
+                    )
+                    .map_err(|e| (500, e));
+                }
+                if !serial.is_empty() {
+                    persist_control_gate_state(&serial, &hw_serial, &new_state)
+                        .map_err(|e| (500, e))?;
+                }
                 *guard = new_state.clone();
             }
-            persist_control_gate_state(&serial, &new_state);
 
-            let mut delivered_via: Vec<&str> = vec!["overlay"];
+            // X-BUG-P1-05: on human takeover, send fast `<1ms` `abort_input` so any in-flight automated swipe cancels immediately
+            if mode == "user" && !serial.is_empty() && hub.current_conn_state() == "connected" {
+                send_abort_input_fast(&serial, hub.privilege);
+            }
+
+            // X-BUG-P1-17: compute `delivered_via` truthfully — never fake `"overlay"` when absent!
+            let mut delivered_via: Vec<&str> = Vec::new();
             if mode == "handoff" {
-                // Raise/un-minimize/flash desktop overlay AND dual-deliver Android notification (`R2-P1-12`)
                 if let Ok(guard) = hub.overlay_proxy.lock()
                     && let Some(proxy) = guard.as_ref()
+                    && proxy
+                        .send_event(crate::overlay_win::OverlayCmd::Attention)
+                        .is_ok()
                 {
-                    let _ = proxy.send_event(crate::overlay_win::OverlayCmd::Attention);
+                    delivered_via.push("overlay");
                 }
-                if crate::adb_ops::post_android_handoff_notification(&serial, &reason) {
+                if !hub.stream.lock().unwrap().clients.is_empty() {
+                    delivered_via.push("browser_viewer");
+                }
+                if !serial.is_empty()
+                    && crate::adb_ops::post_android_handoff_notification(&serial, &reason)
+                {
                     delivered_via.push("android_notification");
                 }
-            } else if mode == "agent" {
-                // Always clear any lingering Android handoff notification on resume (`R2-P1-13`)
-                crate::adb_ops::cancel_android_handoff_notification(&serial);
+                if delivered_via.is_empty() {
+                    delivered_via.push("none");
+                }
+            } else {
+                if hub
+                    .overlay_proxy
+                    .lock()
+                    .map(|g| g.is_some())
+                    .unwrap_or(false)
+                {
+                    delivered_via.push("overlay");
+                }
+                if !hub.stream.lock().unwrap().clients.is_empty() {
+                    delivered_via.push("browser_viewer");
+                }
+                if delivered_via.is_empty() {
+                    delivered_via.push("none");
+                }
+                if mode == "agent" && !serial.is_empty() {
+                    // Always clear any lingering Android handoff notification on resume (`R2-P1-13`)
+                    crate::adb_ops::cancel_android_handoff_notification(&serial);
+                }
             }
 
             let ws_msg = json!({
                 "type": "control_state",
                 "mode": mode,
                 "reason": reason,
-                "since_epoch_ms": since
+                "since_epoch_ms": since,
+                "serial": serial,
+                "sessionEpoch": session_epoch
             })
             .to_string();
             hub.broadcast_text(&ws_msg);
@@ -4123,6 +7503,7 @@ fn dispatch_http_route(
             let resp = json!({
                 "ok": true,
                 "serial": serial,
+                "sessionEpoch": session_epoch,
                 "mode": mode,
                 "reason": reason,
                 "since_epoch_ms": since,
@@ -4161,14 +7542,20 @@ fn dispatch_http_route(
         }
 
         ("GET", "/api/xray") | ("POST", "/api/xray") => {
-            if !body_str.trim().is_empty()
-                && let Ok(v) = serde_json::from_str::<Value>(body_str)
-                && !check_session_epoch_or_409(stream, hub, &v)?
-            {
+            // X-Ray is device-scoped: lease the session so coordinates can never be scanned on
+            // Phone A and then cached for Phone B (`P0-01`).
+            let lease = if method == "GET" {
+                lease_from_query(stream, hub, raw_path)?
+            } else {
+                let v: Value = serde_json::from_str(body_str)
+                    .map_err(|e| (400, format!("Invalid JSON body: {}", e)))?;
+                lease_from_body(stream, hub, &v)?
+            };
+            let Some(lease) = lease else {
                 return Ok(());
-            }
+            };
             let t0 = Instant::now();
-            let serial = hub.active_serial();
+            let serial = lease.serial.clone();
             let mut client = DaemonClient::connect_or_spawn(Some(&serial), hub.privilege)
                 .map_err(|e| (502, e))?;
             // Use `snapshot_readonly` so Live Deck X-Ray NEVER resets agent @ref liveNodes or epoch!
@@ -4228,9 +7615,9 @@ fn dispatch_http_route(
         ("POST", "/api/act") => {
             let v: Value = serde_json::from_str(body_str)
                 .map_err(|e| (400, format!("Invalid JSON body: {}", e)))?;
-            if !check_session_epoch_or_409(stream, hub, &v)? {
+            let Some(lease) = lease_from_body(stream, hub, &v)? else {
                 return Ok(());
-            }
+            };
             let ref_id = v.get("ref_id").and_then(|n| n.as_u64()).unwrap_or(0) as usize;
             let req_scan_id = v.get("scan_id").and_then(|n| n.as_u64());
             let label = v
@@ -4268,7 +7655,7 @@ fn dispatch_http_route(
             };
 
             let _input_guard = hub.input_lock.lock().unwrap();
-            let serial = hub.active_serial();
+            let serial = lease.serial.clone();
             let t0 = Instant::now();
             let res_str = if let (Some(sock), Some(sel)) = (&el.cdp_socket, &el.cdp_selector) {
                 cdp::click_css_selector_in_target(&serial, sock, el.target_id.as_deref(), sel)
@@ -4306,17 +7693,16 @@ fn dispatch_http_route(
         ("POST", "/api/input") | ("POST", "/api/human-input") => {
             let v: Value = serde_json::from_str(body_str)
                 .map_err(|e| (400, format!("Invalid JSON body: {}", e)))?;
-            if !check_session_epoch_or_409(stream, hub, &v)? {
+            let Some(lease) = lease_from_body(stream, hub, &v)? else {
                 return Ok(());
-            }
+            };
             let op = v.get("op").and_then(|s| s.as_str()).unwrap_or("");
             // Serialize all device input injections per hub so concurrent HTTP workers never
-            // reorder touch down/move/up or fast keystrokes (`R2-P1-07`)
+            // reorder touch down/move/up or fast keystrokes (`R2-P1-07`). The session lease taken
+            // above is held across dispatch, so a switch can never redirect this input (`P0-01`).
             let _input_guard = hub.input_lock.lock().unwrap();
-            if !check_session_epoch_or_409(stream, hub, &v)? {
-                return Ok(());
-            }
-            let serial = hub.active_serial();
+            let serial = lease.serial.clone();
+            let lease_epoch = lease.epoch;
             let mut client = DaemonClient::connect_or_spawn(Some(&serial), hub.privilege)
                 .map_err(|e| (502, e))?;
 
@@ -4374,10 +7760,24 @@ fn dispatch_http_route(
                         ));
                     }
                     let (x, y) = parse_xy(&v, "x", "y")?;
+                    // X-BUG-P1-05: preempt any in-flight automated swipe in <1ms on human pointer-down
+                    if action == "down" {
+                        let _ = client.request_with_timeout("abort_input", 150);
+                    }
                     let r = client
                         .request(&format!("touch\t{}\t{:.1}\t{:.1}", action, x, y))
                         .map_err(|e| (502, e))?;
                     check_agent_ok(&r).map_err(|e| (502, e))?;
+                    // X-P2-11: track active touch pointer so device-switch drain can emit `touch cancel`
+                    match action {
+                        "down" | "move" => {
+                            *hub.active_touch_pointer.lock().unwrap() =
+                                Some((serial.clone(), x, y));
+                        }
+                        _ => {
+                            *hub.active_touch_pointer.lock().unwrap() = None;
+                        }
+                    }
                     r
                 }
                 "key" => {
@@ -4388,9 +7788,24 @@ fn dispatch_http_route(
                     if !(0..=1000).contains(&kc) {
                         return Err((400, format!("Out-of-range keycode {}", kc)));
                     }
-                    let r = client
-                        .request(&format!("key\t{}", kc))
-                        .map_err(|e| (502, e))?;
+                    let meta = match v.get("meta") {
+                        None | Some(Value::Null) => 0i32,
+                        Some(mv) => {
+                            let m = mv
+                                .as_i64()
+                                .ok_or_else(|| (400, "Invalid integer `meta`".to_string()))?;
+                            i32::try_from(m)
+                                .ok()
+                                .filter(|&x| x >= 0)
+                                .ok_or_else(|| (400, format!("Out-of-range key `meta` {}", m)))?
+                        }
+                    };
+                    let cmd = if meta != 0 {
+                        format!("key\t{}\t{}", kc, meta)
+                    } else {
+                        format!("key\t{}", kc)
+                    };
+                    let r = client.request(&cmd).map_err(|e| (502, e))?;
                     check_agent_ok(&r).map_err(|e| (502, e))?;
                     r
                 }
@@ -4435,14 +7850,29 @@ fn dispatch_http_route(
                     if hub.screen_power_off.load(Ordering::SeqCst)
                         && let Ok(sp_raw) = client.request("screen_power\ton")
                         && check_agent_ok(&sp_raw).is_ok()
+                        && session_still_current(hub, &serial, lease_epoch)
                     {
                         hub.screen_power_off.store(false, Ordering::SeqCst);
+                        hub.device_interactive.store(true, Ordering::SeqCst);
                         hub.broadcast_text(
-                            &json!({ "type": "display_power", "off": false }).to_string(),
+                            &json!({
+                                "type": "display_power",
+                                "off": false,
+                                "deviceInteractive": true,
+                                "serial": serial,
+                                "sessionEpoch": lease_epoch
+                            })
+                            .to_string(),
                         );
                     }
                     let r = client.request("wake").map_err(|e| (502, e))?;
                     check_agent_ok(&r).map_err(|e| (502, e))?;
+                    if session_still_current(hub, &serial, lease_epoch) {
+                        hub.device_interactive.store(true, Ordering::SeqCst);
+                    }
+                    // Immediately nudge ScreenStreamer for a fresh IDR (and start the pump if
+                    // stopped while visible viewers exist) so waking paints the screen right away.
+                    hub.request_upstream_idr();
                     r
                 }
                 _ => {
@@ -4454,20 +7884,299 @@ fn dispatch_http_route(
                 .map_err(|e| (500, e))
         }
 
-        ("POST", "/api/shutdown") => {
-            let user_dismissed = serde_json::from_str::<Value>(body_str)
-                .ok()
-                .and_then(|v| v.get("user_dismissed").and_then(|b| b.as_bool()))
+        ("GET", "/api/clipboard") => {
+            let Some(lease) = lease_from_query(stream, hub, raw_path)? else {
+                return Ok(());
+            };
+            let serial = lease.serial.clone();
+            // Explicit error / empty status (`P1-22`): never map helper failures to "" success
+            let clip_err = |stream: &mut TcpStream, code: &str, msg: String| {
+                let body = json!({ "ok": false, "code": code, "error": msg }).to_string();
+                write_http_response(stream, 502, "application/json", body.as_bytes())
+                    .map_err(|e| (500, e))
+            };
+            let mut client = match DaemonClient::connect_or_spawn(Some(&serial), hub.privilege) {
+                Ok(c) => c,
+                Err(e) => return clip_err(stream, "CLIPBOARD_UNAVAILABLE", e),
+            };
+            let raw = match client.request_with_timeout("clip_get", 5000) {
+                Ok(r) => r,
+                Err(e) => return clip_err(stream, "CLIPBOARD_UNAVAILABLE", e),
+            };
+            drop(lease);
+            let val = match check_agent_ok(&raw) {
+                Ok(v) => v,
+                Err(e) => return clip_err(stream, "CLIPBOARD_ERROR", e),
+            };
+            let Some(text) = val.get("text").and_then(|s| s.as_str()) else {
+                return clip_err(
+                    stream,
+                    "CLIPBOARD_ERROR",
+                    "Device clipboard helper returned no text".into(),
+                );
+            };
+            let timestamp = val.get("timestamp").and_then(|n| n.as_u64()).unwrap_or(0);
+            let has_non_text = val
+                .get("hasNonText")
+                .and_then(|b| b.as_bool())
                 .unwrap_or(false);
-            // Run serialized cleanup FIRST (screen restore + gate release + discovery removal),
-            // emit HTTP 200 AFTER cleanup finishes, THEN trigger Tao exit (`P1-2`)!
-            hub.graceful_shutdown(user_dismissed);
-            let _ = write_http_response(
-                stream,
-                200,
-                "application/json",
-                br#"{"ok":true,"stopped":true}"#,
+            let out = json!({
+                "ok": true,
+                "text": text,
+                "empty": text.is_empty(),
+                "timestamp": timestamp,
+                "hasNonText": has_non_text
+            })
+            .to_string();
+            write_http_response(stream, 200, "application/json", out.as_bytes())
+                .map_err(|e| (500, e))
+        }
+
+        ("POST", "/api/clipboard") => {
+            let v: Value = serde_json::from_str(body_str)
+                .map_err(|e| (400, format!("Invalid JSON body: {}", e)))?;
+            let text = v
+                .get("text")
+                .and_then(|s| s.as_str())
+                .ok_or_else(|| (400, "Missing string `text`".to_string()))?;
+            if text.len() > MAX_CLIPBOARD_TEXT_BYTES {
+                return Err((413, "Clipboard text exceeds 256 KiB limit".into()));
+            }
+            let paste = v.get("paste").and_then(|b| b.as_bool()).unwrap_or(false);
+            let Some(lease) = lease_from_body(stream, hub, &v)? else {
+                return Ok(());
+            };
+            // X-UX-P1-08: pasting into the phone requires human control (`user` or `handoff`)
+            if paste {
+                let ctrl_mode = hub.control.lock().unwrap().mode.clone();
+                if ctrl_mode != "user" && ctrl_mode != "handoff" {
+                    let body = json!({
+                        "ok": false,
+                        "code": "HUMAN_CONTROL_REQUIRED",
+                        "error": "Clipboard paste requires human control (`user` or `handoff` mode)"
+                    })
+                    .to_string();
+                    return write_http_response(stream, 409, "application/json", body.as_bytes())
+                        .map_err(|e| (500, e));
+                }
+            }
+
+            let _input_guard = hub.input_lock.lock().unwrap();
+            let serial = lease.serial.clone();
+            let mut client = DaemonClient::connect_or_spawn(Some(&serial), hub.privilege)
+                .map_err(|e| (502, e))?;
+            let b64 = base64_encode(text.as_bytes());
+            let r1 = client
+                .request_with_timeout(&format!("clip_set\t{}", b64), 8000)
+                .map_err(|e| (502, e))?;
+            check_agent_ok(&r1).map_err(|e| (502, e))?;
+            if paste {
+                let r2 = client.request("key\t279").map_err(|e| (502, e))?;
+                check_agent_ok(&r2).map_err(|e| (502, e))?;
+            }
+            let out = json!({ "ok": true, "pasted": paste }).to_string();
+            write_http_response(stream, 200, "application/json", out.as_bytes())
+                .map_err(|e| (500, e))
+        }
+
+        ("POST", "/api/file/upload") => {
+            let v: Value = serde_json::from_str(body_str)
+                .map_err(|e| (400, format!("Invalid JSON body: {}", e)))?;
+            let raw_filename = v
+                .get("filename")
+                .or_else(|| v.get("fileName"))
+                .and_then(|s| s.as_str())
+                .unwrap_or("");
+            let mime = v
+                .get("mimeType")
+                .and_then(|s| s.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let target_dir = v
+                .get("targetDir")
+                .and_then(|s| s.as_str())
+                .unwrap_or("auto");
+            let raw_b64_full = v
+                .get("dataBase64")
+                .and_then(|s| s.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| (400, "Missing non-empty `dataBase64`".to_string()))?;
+            let (data_url_mime, raw_b64) = match raw_b64_full.split_once(";base64,") {
+                Some((prefix, rest)) if prefix.starts_with("data:") => {
+                    (prefix.strip_prefix("data:").filter(|m| !m.is_empty()), rest)
+                }
+                _ => (None, raw_b64_full),
+            };
+            let effective_mime = mime.or(data_url_mime);
+
+            // Derive the extension from the MIME type (`image/jpeg -> .jpg`, `image/webp -> .webp`)
+            let clean_name = apply_mime_extension(
+                &sanitize_upload_filename(raw_filename, now_epoch_ms()),
+                effective_mime,
             );
+            let remote_dir =
+                resolve_upload_target_dir(target_dir, &clean_name).map_err(|e| (400, e))?;
+            let raw_bytes = crate::adb_ops::base64_decode(raw_b64)
+                .map_err(|e| (400, format!("Invalid `dataBase64`: {}", e)))?;
+            if raw_bytes.is_empty() {
+                return Err((400, "Uploaded file is empty".into()));
+            }
+            if raw_bytes.len() > MAX_FILE_UPLOAD_RAW_BYTES {
+                return Err((413, "Uploaded file exceeds 25 MiB limit".into()));
+            }
+
+            // Exclusive random private temp file, held (RAII) until `adb push` finishes (`P1-28`)
+            let tmp = UploadTempFile::create(&raw_bytes).map_err(|e| (500, e))?;
+            let tmp_str = tmp
+                .path
+                .to_str()
+                .ok_or_else(|| (500, "Temp upload path is not valid UTF-8".to_string()))?
+                .to_string();
+
+            // Non-blocking RAII session lease across mkdir + temp push + atomic no-clobber rename (`P0-01` / `X-BUG-P1-07`)
+            let Some(lease) = lease_from_body(stream, hub, &v)? else {
+                return Ok(());
+            };
+            let serial = lease.serial.clone();
+            crate::adb_ops::run_adb_timeout(
+                &["-s", &serial, "shell", "mkdir", "-p", remote_dir],
+                4000,
+            )
+            .map_err(|e| (502, format!("Failed creating {}: {}", remote_dir, e)))?;
+
+            // X-BUG-P1-02: push to a unique `.droiddom_tmp_<rand>` remote path without redundant scan,
+            // then under per-(serial, remote_dir) mutex perform atomic no-clobber `[ ! -e "$dst" ] && mv`!
+            let remote_tmp_path =
+                format!("{}/.droiddom_tmp_{}", remote_dir, generate_random_hex_128());
+            let mut remote_tmp_guard =
+                RemoteTempCleanupGuard::new(serial.clone(), remote_tmp_path.clone());
+            crate::adb_ops::file_push_ex(Some(&serial), &tmp_str, Some(&remote_tmp_path), false)
+                .map_err(|e| (502, format!("Failed pushing file to device: {}", e)))?;
+            drop(tmp);
+
+            let (final_name, remote_path) = {
+                let dir_lock = upload_dir_mutex(&serial, remote_dir);
+                let _dir_guard = dir_lock.lock().unwrap();
+                let mut existing =
+                    list_remote_dir_names(&serial, remote_dir).map_err(|e| (502, e))?;
+                let mut placed: Option<(String, String)> = None;
+                for _ in 0..32 {
+                    let cand = dedupe_upload_name(&clean_name, &existing);
+                    let dst = format!("{}/{}", remote_dir, cand);
+                    let mv_cmd = format!(
+                        "if [ ! -e '{}' ]; then mv '{}' '{}' && echo DROIDDOM_MV_OK; else echo DROIDDOM_MV_EXISTS; fi",
+                        dst, remote_tmp_path, dst
+                    );
+                    let out = crate::adb_ops::run_adb_timeout(
+                        &["-s", &serial, "shell", &mv_cmd],
+                        4000,
+                    )
+                    .map_err(|e| (502, format!("Failed finalizing upload {}: {}", dst, e)))?;
+                    if out.contains("DROIDDOM_MV_OK") {
+                        remote_tmp_guard.disarm();
+                        placed = Some((cand, dst));
+                        break;
+                    } else if out.contains("DROIDDOM_MV_EXISTS") {
+                        existing.insert(cand);
+                    } else {
+                        return Err((
+                            502,
+                            format!("Failed moving upload into {}: {}", dst, out.trim()),
+                        ));
+                    }
+                }
+                placed.ok_or_else(|| {
+                    (
+                        502,
+                        format!(
+                            "Could not reserve a unique filename in {} after retries",
+                            remote_dir
+                        ),
+                    )
+                })?
+            };
+            let renamed = final_name != clean_name;
+
+            // X-BUG-P1-24: single real Android 10+ media scan via agent `scan_media` (with `content call` fallback)
+            let (media_scanned, media_scan_uri, media_scan_error) =
+                scan_uploaded_media(&serial, hub.privilege, &remote_path);
+            drop(lease);
+
+            hub.push_log(
+                "info",
+                format!(
+                    "Uploaded {} ({} bytes) -> {}{}",
+                    final_name,
+                    raw_bytes.len(),
+                    remote_path,
+                    if media_scanned {
+                        ""
+                    } else {
+                        " (media scan not confirmed)"
+                    }
+                ),
+            );
+            let out = json!({
+                "ok": true,
+                "serial": serial,
+                "remotePath": remote_path,
+                "fileName": final_name,
+                "renamed": renamed,
+                "bytes": raw_bytes.len(),
+                "mimeType": effective_mime,
+                "mediaScanned": media_scanned,
+                "mediaScanUri": media_scan_uri,
+                "mediaScanError": media_scan_error
+            })
+            .to_string();
+            write_http_response(stream, 200, "application/json", out.as_bytes())
+                .map_err(|e| (500, e))
+        }
+
+        ("POST", "/api/shutdown") => {
+            let v = serde_json::from_str::<Value>(body_str).unwrap_or_else(|_| json!({}));
+            let caller_agent = v.get("caller").and_then(|c| c.as_str()) == Some("agent");
+            let user_dismissed = !caller_agent
+                && v.get("user_dismissed")
+                    .and_then(|b| b.as_bool())
+                    .unwrap_or(false);
+            // Agents may never close a deck while a human holds control (`P0-07`)
+            if caller_agent {
+                let st = hub.control.lock().unwrap().clone();
+                if st.mode == "user" || st.mode == "handoff" {
+                    let body = json!({
+                        "ok": false,
+                        "code": "HUMAN_IN_CONTROL",
+                        "mode": st.mode,
+                        "reason": st.reason,
+                        "error": "Human takeover/handoff is active; agent shutdown refused. The user must click Resume first."
+                    })
+                    .to_string();
+                    return write_http_response(stream, 409, "application/json", body.as_bytes())
+                        .map_err(|e| (500, e));
+                }
+            }
+            // Run serialized cleanup FIRST (screen restore + rotation thaw + gate + discovery + forward removal),
+            // emit HTTP 200 AFTER cleanup finishes with TRUTHFUL `displayRestored` (`X-BUG-P1-16`), THEN trigger Tao exit!
+            let display_restored = hub.graceful_shutdown(user_dismissed);
+            let warning = if display_restored {
+                Value::Null
+            } else {
+                json!(
+                    "Physical phone screen power could not be confirmed restored; press the power button or run `droiddom screen on`."
+                )
+            };
+            let out = json!({
+                "ok": true,
+                "stopped": true,
+                "status": "stopped",
+                "port": hub.port,
+                "displayRestored": display_restored,
+                "warning": warning
+            })
+            .to_string();
+            let _ = write_http_response(stream, 200, "application/json", out.as_bytes());
             if let Ok(guard) = hub.overlay_proxy.lock()
                 && let Some(proxy) = guard.as_ref()
             {
@@ -4530,50 +8239,86 @@ fn serve_websocket_client(
     });
 
     // Enqueue initial device info + authoritative control/connection/power/prefs state before registering for stream frames
-    let init_serial = hub.active_serial();
+    let init_snap = hub.session_snapshot();
+    let init_serial = init_snap.serial.clone();
     let init_conn_state = hub.current_conn_state();
-    let init_session_epoch = hub.current_session_epoch();
+    let init_session_epoch = init_snap.epoch;
+    let mut sent_live_info = false;
     if init_conn_state == "connected"
+        && !init_serial.is_empty()
         && let Ok(mut dclient) = DaemonClient::connect_or_spawn(Some(&init_serial), hub.privilege)
         && let Ok(info_str) = dclient.request("info")
         && let Ok(mut v) = serde_json::from_str::<Value>(&info_str)
+        && session_still_current(&hub, &init_serial, init_session_epoch)
     {
+        // X-BUG-P1-11: fence WS init state updates under `(serial, sessionEpoch)` so a stale
+        // `info` from Phone A can NEVER overwrite Phone B's `screen_power_off` or viewport!
         if let Some(off) = v.get("screenPowerOff").and_then(|b| b.as_bool()) {
             hub.screen_power_off.store(off, Ordering::SeqCst);
         }
+        if let Some(interactive) = v.get("interactive").and_then(|b| b.as_bool()) {
+            hub.device_interactive.store(interactive, Ordering::SeqCst);
+        }
+        if let Some(rot_frozen) = v.get("rotationFrozen").and_then(|b| b.as_bool()) {
+            hub.rotation_frozen.store(rot_frozen, Ordering::SeqCst);
+        }
+        let cur_conflict = hub.current_conflict_json();
         if let Some(obj) = v.as_object_mut() {
             obj.insert("type".into(), json!("device_info"));
             obj.insert("serial".into(), json!(init_serial));
             obj.insert("transport".into(), json!(infer_transport(&init_serial)));
-            obj.insert("hwSerial".into(), json!(hub.active_hw_serial()));
+            obj.insert("hwSerial".into(), json!(init_snap.hw_serial));
+            obj.insert("hostOs".into(), json!(host_os_name()));
             obj.insert("connState".into(), json!(init_conn_state));
             obj.insert("sessionEpoch".into(), json!(init_session_epoch));
             obj.entry("androidVersion".to_string())
                 .or_insert_with(|| json!(hub.active_android_version()));
             obj.entry("screenPowerOff".to_string())
                 .or_insert_with(|| json!(hub.screen_power_off.load(Ordering::SeqCst)));
+            obj.insert(
+                "deviceInteractive".into(),
+                json!(hub.device_interactive.load(Ordering::SeqCst)),
+            );
+            obj.insert(
+                "rotationFrozen".into(),
+                json!(hub.rotation_frozen.load(Ordering::SeqCst)),
+            );
+            obj.insert("conflict".into(), cur_conflict);
         }
         if let (Some(w), Some(h)) = (
             v.get("screenW").and_then(|n| n.as_u64()),
             v.get("screenH").and_then(|n| n.as_u64()),
-        ) {
+        ) && session_still_current(&hub, &init_serial, init_session_epoch)
+        {
             let rot = v.get("rotation").and_then(|n| n.as_i64()).unwrap_or(0) as i32;
             hub.update_viewport_and_notify_overlay(w as u32, h as u32, rot);
         }
         client.push_control(encode_ws_frame(0x81, v.to_string().as_bytes()));
-    } else {
+        sent_live_info = true;
+    }
+
+    let cur_snap = hub.session_snapshot();
+    let cur_serial = cur_snap.serial;
+    let cur_hw_serial = cur_snap.hw_serial;
+    let cur_epoch = cur_snap.epoch;
+    let cur_conn_state = hub.current_conn_state();
+    if !sent_live_info {
         let (pw, ph, rot) = *hub.viewport.lock().unwrap();
         let fallback_info = json!({
             "type": "device_info",
-            "serial": init_serial,
+            "serial": cur_serial,
             "model": hub.active_model(),
             "rom": hub.active_rom(),
             "androidVersion": hub.active_android_version(),
-            "transport": infer_transport(&init_serial),
-            "hwSerial": hub.active_hw_serial(),
-            "connState": init_conn_state,
-            "sessionEpoch": init_session_epoch,
+            "transport": if cur_serial.is_empty() { "" } else { infer_transport(&cur_serial) },
+            "hwSerial": cur_hw_serial,
+            "hostOs": host_os_name(),
+            "connState": cur_conn_state,
+            "sessionEpoch": cur_epoch,
             "screenPowerOff": hub.screen_power_off.load(Ordering::SeqCst),
+            "deviceInteractive": hub.device_interactive.load(Ordering::SeqCst),
+            "rotationFrozen": hub.rotation_frozen.load(Ordering::SeqCst),
+            "conflict": hub.current_conflict_json(),
             "screenW": pw,
             "screenH": ph,
             "rotation": rot
@@ -4588,7 +8333,9 @@ fn serve_websocket_client(
             "type": "control_state",
             "mode": st.mode,
             "reason": st.reason,
-            "since_epoch_ms": st.since_epoch_ms
+            "since_epoch_ms": st.since_epoch_ms,
+            "serial": cur_serial,
+            "sessionEpoch": cur_epoch
         })
         .to_string();
         client.push_control(encode_ws_frame(0x81, ctrl_msg.as_bytes()));
@@ -4596,12 +8343,16 @@ fn serve_websocket_client(
     {
         let conn_msg = json!({
             "type": "connection_state",
-            "state": init_conn_state,
-            "serial": init_serial,
-            "sessionEpoch": init_session_epoch,
-            "message": if init_conn_state == "waiting_for_device" {
-                "Device disconnected — waiting to reconnect..."
-            } else if init_conn_state == "reconnecting" {
+            "state": cur_conn_state,
+            "serial": cur_serial,
+            "sessionEpoch": cur_epoch,
+            "message": if cur_conn_state == "waiting_for_device" {
+                if cur_serial.is_empty() {
+                    "No device connected — plug in USB or pair Wi-Fi ADB in Devices & Wi-Fi"
+                } else {
+                    "Device disconnected — waiting to reconnect..."
+                }
+            } else if cur_conn_state == "reconnecting" {
                 "Reconnecting stream..."
             } else {
                 ""
@@ -4613,7 +8364,11 @@ fn serve_websocket_client(
     {
         let power_msg = json!({
             "type": "display_power",
-            "off": hub.screen_power_off.load(Ordering::SeqCst)
+            "off": hub.screen_power_off.load(Ordering::SeqCst),
+            "deviceInteractive": hub.device_interactive.load(Ordering::SeqCst),
+            "rotationFrozen": hub.rotation_frozen.load(Ordering::SeqCst),
+            "serial": cur_serial,
+            "sessionEpoch": cur_epoch
         })
         .to_string();
         client.push_control(encode_ws_frame(0x81, power_msg.as_bytes()));
@@ -4705,6 +8460,39 @@ fn serve_websocket_client(
                                 hub.set_client_visibility(client.id, vis);
                             }
                         }
+                        "renderer_state" => {
+                            // Per-(viewer_id, sessionEpoch, streamGen) renderer readiness (`X-BUG-P1-18`)
+                            let rep_epoch = v
+                                .get("sessionEpoch")
+                                .and_then(|n| n.as_u64())
+                                .unwrap_or_else(|| hub.current_session_epoch());
+                            let rep_gen = v
+                                .get("streamGen")
+                                .or_else(|| v.get("gen"))
+                                .and_then(|n| n.as_u64())
+                                .and_then(|n| u16::try_from(n).ok())
+                                .unwrap_or_else(|| {
+                                    hub.stream
+                                        .lock()
+                                        .unwrap()
+                                        .latest_stream_init
+                                        .as_ref()
+                                        .map(|(g, _)| *g)
+                                        .unwrap_or(0)
+                                });
+                            let mut rmap = hub.viewer_renderers.lock().unwrap();
+                            let entry = rmap.entry(client.id).or_default();
+                            if let Some(wc) = v.get("webcodecs").and_then(|b| b.as_bool()) {
+                                entry.webcodecs_supported = Some(wc);
+                            }
+                            if let Some(painted) =
+                                v.get("firstFramePainted").and_then(|b| b.as_bool())
+                            {
+                                entry.first_frame_painted = painted;
+                                entry.session_epoch = rep_epoch;
+                                entry.stream_gen = rep_gen;
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -4722,16 +8510,19 @@ fn serve_websocket_client(
 fn spawn_shared_video_pump(hub: &Arc<LiveHub>, my_epoch: u64) {
     let pump_hub = Arc::clone(hub);
     thread::spawn(move || {
-        let (pump_serial, pump_session_epoch, err_reason) =
+        let (pump_serial, pump_session_epoch, pump_video_port, err_reason) =
             run_shared_video_pump_inner(&pump_hub, my_epoch);
 
         enum PumpExitAction {
             None,
             Restart(u64),
             BroadcastStreamError(String, String),
-            EnterWaitingForDevice(String),
+            SmartRecover(String, String),
         }
 
+        let conflict_paused = pump_hub.is_conflict_paused();
+        let connected_same_session = pump_hub.current_conn_state() == "connected"
+            && session_still_current(&pump_hub, &pump_serial, pump_session_epoch);
         let action = {
             let mut st = pump_hub.stream.lock().unwrap();
             if st.pump_epoch != my_epoch {
@@ -4754,15 +8545,15 @@ fn spawn_shared_video_pump(hub: &Arc<LiveHub>, my_epoch: u64) {
                 ) {
                     PumpExitAction::BroadcastStreamError(err_code, err_msg)
                 } else {
-                    PumpExitAction::EnterWaitingForDevice(err_msg)
+                    PumpExitAction::SmartRecover(err_code, err_msg)
                 }
-            } else if pump_hub.current_conn_state() == "connected"
-                && pump_hub.current_session_epoch() == pump_session_epoch
-            {
-                // Intentional stop overlapped with a viewer becoming visible: immediately restart pump!
-                st.pump_running = true;
-                st.pump_epoch = st.pump_epoch.wrapping_add(1);
-                PumpExitAction::Restart(st.pump_epoch)
+            } else if connected_same_session {
+                // Intentional stop overlapped with a viewer becoming visible: restart through the
+                // single admission helper so a tripped circuit breaker is respected (`P1-17`).
+                pump_hub
+                    .maybe_start_video_pump_locked(&mut st, conflict_paused)
+                    .map(PumpExitAction::Restart)
+                    .unwrap_or(PumpExitAction::None)
             } else {
                 PumpExitAction::None
             }
@@ -4774,6 +8565,9 @@ fn spawn_shared_video_pump(hub: &Arc<LiveHub>, my_epoch: u64) {
                 spawn_shared_video_pump(&pump_hub, next_epoch);
             }
             PumpExitAction::BroadcastStreamError(err_code, err_msg) => {
+                if !session_still_current(&pump_hub, &pump_serial, pump_session_epoch) {
+                    return;
+                }
                 pump_hub.push_log("error", format!("Stream error ({}): {}", err_code, err_msg));
                 let payload = json!({
                     "type": "stream_error",
@@ -4783,11 +8577,14 @@ fn spawn_shared_video_pump(hub: &Arc<LiveHub>, my_epoch: u64) {
                 .to_string();
                 pump_hub.broadcast_text(&payload);
             }
-            PumpExitAction::EnterWaitingForDevice(err_msg) => {
-                pump_hub.enter_waiting_for_device(
+            PumpExitAction::SmartRecover(err_code, err_msg) => {
+                handle_pump_drop_recovery(
+                    &pump_hub,
                     &pump_serial,
                     pump_session_epoch,
-                    "unplugged",
+                    my_epoch,
+                    pump_video_port,
+                    &err_code,
                     &err_msg,
                 );
             }
@@ -4795,7 +8592,294 @@ fn spawn_shared_video_pump(hub: &Arc<LiveHub>, my_epoch: u64) {
     });
 }
 
-fn connect_upstream_video_socket(hub: &LiveHub, serial: &str) -> Result<TcpStream, String> {
+/// `true` while `(serial, epoch)` is still the committed, non-transitioning active session.
+fn session_still_current(hub: &LiveHub, serial: &str, epoch: u64) -> bool {
+    let s = hub.session_snapshot();
+    s.epoch == epoch && s.serial == serial && !s.transitioning
+}
+
+fn pump_still_current(hub: &LiveHub, serial: &str, session_epoch: u64, pump_epoch: u64) -> bool {
+    session_still_current(hub, serial, session_epoch)
+        && hub.stream.lock().unwrap().pump_epoch == pump_epoch
+}
+
+/// Runs `commit` under the transition lock ONLY if `(serial, epoch)` is still the active session
+/// (`P1-12`): stale pumps / recovery threads can never mutate a newer session's forward, prefs,
+/// geometry or connection state. `commit` must not take `device_switch_lock` itself.
+fn commit_if_session_current<F: FnOnce()>(
+    hub: &LiveHub,
+    serial: &str,
+    epoch: u64,
+    commit: F,
+) -> bool {
+    let _transition_guard = hub.device_switch_lock.lock().unwrap();
+    if hub.shutdown_flag.load(Ordering::SeqCst) || !session_still_current(hub, serial, epoch) {
+        return false;
+    }
+    commit();
+    true
+}
+
+/// Runs `commit` under `device_switch_lock` ONLY if `(serial, session_epoch, pump_epoch)` is still
+/// current (`X-BUG-P1-13`): prevents a stale pump recovery from mutating `stream_health` or
+/// invalidating a newer session's freshly created forward/token.
+fn commit_if_pump_current<R, F: FnOnce() -> R>(
+    hub: &LiveHub,
+    serial: &str,
+    session_epoch: u64,
+    pump_epoch: u64,
+    commit: F,
+) -> Option<R> {
+    let _transition_guard = hub.device_switch_lock.lock().unwrap();
+    if hub.shutdown_flag.load(Ordering::SeqCst)
+        || !pump_still_current(hub, serial, session_epoch, pump_epoch)
+    {
+        return None;
+    }
+    Some(commit())
+}
+
+/// Smart `VIDEO_EOF` / `VIDEO_STALL` / `CONNECT_FAILED` recovery:
+/// - Checks ADB device status first so we NEVER nuke a healthy daemon/forward when a phone is still online.
+/// - Applies exponential backoff (`450ms`, `1200ms`) and trips a circuit breaker after 3 rapid drops within 10s.
+/// - Every `stream_health` update, cache invalidation, and state commit is fenced on `(serial, session_epoch, pump_epoch)` (`X-BUG-P1-13`).
+fn handle_pump_drop_recovery(
+    hub: &Arc<LiveHub>,
+    pump_serial: &str,
+    pump_session_epoch: u64,
+    my_pump_epoch: u64,
+    pump_video_port: u16,
+    err_code: &str,
+    err_msg: &str,
+) {
+    if hub.shutdown_flag.load(Ordering::SeqCst)
+        || !pump_still_current(hub, pump_serial, pump_session_epoch, my_pump_epoch)
+    {
+        return;
+    }
+
+    if let Some(owner) = hub.competing_discovery_owner(pump_serial) {
+        commit_if_pump_current(hub, pump_serial, pump_session_epoch, my_pump_epoch, || {
+            hub.pause_for_competing_owner(pump_serial, &owner);
+        });
+        return;
+    }
+
+    // Check actual ADB transport state BEFORE deciding whether device disconnected or stream merely dropped
+    let adb_devices = list_adb_devices_detailed(false);
+    let adb_state = adb_devices.as_ref().ok().and_then(|devs| {
+        devs.iter()
+            .find(|d| d.serial == pump_serial)
+            .map(|d| d.state.as_str())
+    });
+
+    // Case A: Device is actually missing / offline / unauthorized -> transition to hot-plug watcher
+    if adb_state != Some("device") {
+        let reason_code = match adb_state {
+            Some("unauthorized") => "unauthorized",
+            Some(_) => "offline",
+            None => "unplugged",
+        };
+        hub.enter_waiting_for_device(pump_serial, pump_session_epoch, reason_code, err_msg);
+        return;
+    }
+
+    // Case B: Device is STILL online ("device") in ADB — fence `stream_health.record_online_drop`
+    // under `(serial, session_epoch, pump_epoch)` (`X-BUG-P1-13`) so a stale pump never trips
+    // the new device's circuit breaker!
+    let Some(decision) =
+        commit_if_pump_current(hub, pump_serial, pump_session_epoch, my_pump_epoch, || {
+            hub.stream_health
+                .lock()
+                .unwrap()
+                .record_online_drop(Instant::now())
+        })
+    else {
+        return;
+    };
+
+    match decision {
+        RapidEofDecision::CircuitBreak => {
+            commit_if_pump_current(hub, pump_serial, pump_session_epoch, my_pump_epoch, || {
+                let message = "Video stream closed repeatedly while device stayed online (another DroidDOM/scrcpy session may be connected). Click Reconnect to retry.";
+                *hub.conflict_reason.lock().unwrap() = Some(StreamConflictInfo {
+                    kind: "rapid_eof".into(),
+                    message: message.to_string(),
+                    owner_port: None,
+                    owner_serial: None,
+                });
+                hub.push_log(
+                    "warn",
+                    format!(
+                        "Video stream closed repeatedly while {} stayed online ({}: {}) — pausing auto-reconnect.",
+                        pump_serial, err_code, err_msg
+                    ),
+                );
+                let payload = json!({
+                    "type": "stream_error",
+                    "error": "STREAM_CONFLICT",
+                    "kind": "rapid_eof",
+                    "message": message
+                })
+                .to_string();
+                hub.broadcast_text(&payload);
+            });
+        }
+        RapidEofDecision::RetryAfter(backoff) => {
+            let announced =
+                commit_if_pump_current(hub, pump_serial, pump_session_epoch, my_pump_epoch, || {
+                    hub.set_conn_state("reconnecting");
+                    hub.broadcast_text(
+                        &json!({
+                            "type": "connection_state",
+                            "state": "reconnecting",
+                            "serial": pump_serial,
+                            "sessionEpoch": pump_session_epoch,
+                            "message": format!("Reconnecting stream for {}…", pump_serial)
+                        })
+                        .to_string(),
+                    );
+                    hub.push_log(
+                        "warn",
+                        format!(
+                            "Video stream dropped while {} is online ({}: {}) — retrying in {}ms...",
+                            pump_serial,
+                            err_code,
+                            err_msg,
+                            backoff.as_millis()
+                        ),
+                    );
+                })
+                .is_some();
+            if !announced {
+                return;
+            }
+
+            let wait_ms = backoff.as_millis() as u64;
+            let mut slept = 0u64;
+            while slept < wait_ms {
+                if hub.shutdown_flag.load(Ordering::SeqCst)
+                    || !pump_still_current(hub, pump_serial, pump_session_epoch, my_pump_epoch)
+                {
+                    return;
+                }
+                let step = (wait_ms - slept).min(50);
+                thread::sleep(Duration::from_millis(step));
+                slept += step;
+            }
+
+            if hub.shutdown_flag.load(Ordering::SeqCst)
+                || !pump_still_current(hub, pump_serial, pump_session_epoch, my_pump_epoch)
+            {
+                return;
+            }
+            if let Some(owner) = hub.competing_discovery_owner(pump_serial) {
+                commit_if_pump_current(hub, pump_serial, pump_session_epoch, my_pump_epoch, || {
+                    hub.set_conn_state("connected");
+                    hub.pause_for_competing_owner(pump_serial, &owner);
+                });
+                return;
+            }
+            if !hub.has_visible_clients() {
+                commit_if_pump_current(hub, pump_serial, pump_session_epoch, my_pump_epoch, || {
+                    hub.set_conn_state("connected");
+                });
+                return;
+            }
+
+            // Do NOT invalidate caches unless daemon connect/ping actually fails!
+            let daemon_ok = DaemonClient::connect_or_spawn(Some(pump_serial), hub.privilege)
+                .and_then(|mut c| c.ping())
+                .is_ok();
+            if !daemon_ok {
+                // X-BUG-P1-13: fence `invalidate_device_caches_for_port` under `(serial, session_epoch, pump_epoch)`
+                // so a stale recovery thread NEVER deletes a newer session's forward or token!
+                let invalidated = commit_if_pump_current(
+                    hub,
+                    pump_serial,
+                    pump_session_epoch,
+                    my_pump_epoch,
+                    || {
+                        hub.push_log(
+                            "warn",
+                            format!(
+                                "Daemon ping failed for {} during stream recovery — resetting stale caches & reconnecting...",
+                                pump_serial
+                            ),
+                        );
+                        invalidate_device_caches_for_port(
+                            pump_serial,
+                            (pump_video_port > 0).then_some(pump_video_port),
+                        );
+                        *hub.caches_invalidated_serial.lock().unwrap() =
+                            Some(pump_serial.to_string());
+                    },
+                )
+                .is_some();
+                if !invalidated {
+                    return;
+                }
+                if DaemonClient::connect_or_spawn(Some(pump_serial), hub.privilege)
+                    .and_then(|mut c| c.ping())
+                    .is_err()
+                {
+                    hub.enter_waiting_for_device(
+                        pump_serial,
+                        pump_session_epoch,
+                        "offline",
+                        "Daemon unreachable after stream drop",
+                    );
+                    return;
+                }
+                commit_if_pump_current(hub, pump_serial, pump_session_epoch, my_pump_epoch, || {
+                    *hub.caches_invalidated_serial.lock().unwrap() = None;
+                });
+            }
+
+            let fwd_port = match ensure_video_forward_port(pump_serial) {
+                Ok(p) => p,
+                Err(e) => {
+                    hub.enter_waiting_for_device(pump_serial, pump_session_epoch, "offline", &e);
+                    return;
+                }
+            };
+
+            if let Some(owner) = hub.competing_discovery_owner(pump_serial) {
+                commit_if_pump_current(hub, pump_serial, pump_session_epoch, my_pump_epoch, || {
+                    hub.set_conn_state("connected");
+                    hub.pause_for_competing_owner(pump_serial, &owner);
+                });
+                return;
+            }
+
+            let committed =
+                commit_if_pump_current(hub, pump_serial, pump_session_epoch, my_pump_epoch, || {
+                    *hub.video_fwd_port.lock().unwrap() = fwd_port;
+                    hub.set_conn_state("connected");
+                    hub.broadcast_text(
+                        &json!({
+                            "type": "connection_state",
+                            "state": "connected",
+                            "serial": pump_serial,
+                            "sessionEpoch": pump_session_epoch,
+                            "message": ""
+                        })
+                        .to_string(),
+                    );
+                })
+                .is_some();
+            if committed {
+                hub.restart_video_pump_if_visible();
+            }
+        }
+    }
+}
+
+fn connect_upstream_video_socket(
+    hub: &LiveHub,
+    serial: &str,
+    session_epoch: u64,
+) -> Result<(TcpStream, u16), String> {
     let cached_port = *hub.video_fwd_port.lock().unwrap();
     if cached_port > 0
         && let Ok(sock) = TcpStream::connect_timeout(
@@ -4803,33 +8887,51 @@ fn connect_upstream_video_socket(hub: &LiveHub, serial: &str) -> Result<TcpStrea
             Duration::from_millis(2000),
         )
     {
-        return Ok(sock);
+        return Ok((sock, cached_port));
     }
     let fresh_port = ensure_video_forward_port(serial)?;
-    *hub.video_fwd_port.lock().unwrap() = fresh_port;
-    TcpStream::connect_timeout(
+    // Never publish a stale pump's forward into a newer session (`P1-12`)
+    if !commit_if_session_current(hub, serial, session_epoch, || {
+        *hub.video_fwd_port.lock().unwrap() = fresh_port;
+    }) {
+        return Err("Session changed while re-establishing video forward".into());
+    }
+    let sock = TcpStream::connect_timeout(
         &SocketAddr::from(([127, 0, 0, 1], fresh_port)),
         Duration::from_millis(2000),
     )
-    .map_err(|e| format!("Video stream connect failed on :{}: {}", fresh_port, e))
+    .map_err(|e| format!("Video stream connect failed on :{}: {}", fresh_port, e))?;
+    Ok((sock, fresh_port))
+}
+
+fn is_read_timeout(e: &std::io::Error) -> bool {
+    matches!(
+        e.kind(),
+        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+    )
 }
 
 fn run_shared_video_pump_inner(
     hub: &LiveHub,
     my_epoch: u64,
-) -> (String, u64, Option<(String, String)>) {
-    let pump_session_epoch = hub.current_session_epoch();
-    let pump_serial = hub.active_serial();
-    let mut video_sock = match connect_upstream_video_socket(hub, &pump_serial) {
-        Ok(s) => s,
-        Err(e) => {
-            return (
-                pump_serial,
-                pump_session_epoch,
-                Some(("CONNECT_FAILED".into(), e)),
-            );
-        }
-    };
+) -> (String, u64, u16, Option<(String, String)>) {
+    hub.stream_health.lock().unwrap().on_pump_started();
+    let snap = hub.session_snapshot();
+    let pump_serial = snap.serial;
+    let pump_session_epoch = snap.epoch;
+    let (mut video_sock, pump_video_port) =
+        match connect_upstream_video_socket(hub, &pump_serial, pump_session_epoch) {
+            Ok(pair) => pair,
+            Err(e) => {
+                let port_hint = *hub.video_fwd_port.lock().unwrap();
+                return (
+                    pump_serial,
+                    pump_session_epoch,
+                    port_hint,
+                    Some(("CONNECT_FAILED".into(), e)),
+                );
+            }
+        };
     video_sock.set_nodelay(true).ok();
     video_sock
         .set_read_timeout(Some(Duration::from_millis(4500)))
@@ -4838,13 +8940,26 @@ fn run_shared_video_pump_inner(
         .set_write_timeout(Some(Duration::from_millis(2000)))
         .ok();
 
-    if let Ok(writer_clone) = video_sock.try_clone() {
+    // Publish a SHUTDOWN-ONLY handle immediately (so stop/switch can interrupt auth/greeting), but
+    // NOT the control writer: no viewer IDR byte may precede the auth line (`P1-14`).
+    let Ok(writer_clone) = video_sock.try_clone() else {
+        return (
+            pump_serial,
+            pump_session_epoch,
+            pump_video_port,
+            Some((
+                "CONNECT_FAILED".into(),
+                "Failed cloning upstream video socket".into(),
+            )),
+        );
+    };
+    {
         let mut st = hub.stream.lock().unwrap();
         if st.pump_epoch != my_epoch || st.paused_for_visibility || st.visible_client_count() == 0 {
             let _ = video_sock.shutdown(Shutdown::Both);
-            return (pump_serial, pump_session_epoch, None);
+            return (pump_serial, pump_session_epoch, pump_video_port, None);
         }
-        st.upstream_writer = Some(writer_clone);
+        st.upstream_conn = video_sock.try_clone().ok();
     }
 
     // Authenticate upstream ADB video socket if daemon auth token is active (TECH-P0-02)
@@ -4856,6 +8971,7 @@ fn run_shared_video_pump_inner(
         return (
             pump_serial,
             pump_session_epoch,
+            pump_video_port,
             Some(("AUTH_WRITE_FAILED".into(), e.to_string())),
         );
     }
@@ -4867,6 +8983,7 @@ fn run_shared_video_pump_inner(
             return (
                 pump_serial,
                 pump_session_epoch,
+                pump_video_port,
                 Some((
                     "VIDEO_EOF".into(),
                     "Device closed video socket before sending stream header".into(),
@@ -4877,6 +8994,7 @@ fn run_shared_video_pump_inner(
             return (
                 pump_serial,
                 pump_session_epoch,
+                pump_video_port,
                 Some((
                     "VIDEO_HEADER_ERROR".into(),
                     format!("Failed reading video header: {}", e),
@@ -4886,13 +9004,17 @@ fn run_shared_video_pump_inner(
         Ok(_) => {}
     }
 
-    // Once header arrives, remove read timeout because ScreenStreamer emits 0fps on static screens!
-    let _ = vid_reader.get_ref().set_read_timeout(None);
+    // After the greeting keep a bounded liveness deadline: `ScreenStreamer` sends PKT_HEARTBEAT
+    // every ~4s even on static/sleeping screens, so 15s of silence means a wedged encoder (`P1-16`).
+    let _ = vid_reader
+        .get_ref()
+        .set_read_timeout(Some(UPSTREAM_LIVENESS_TIMEOUT));
 
     let Ok(mut hdr_v) = serde_json::from_str::<Value>(hdr_line.trim()) else {
         return (
             pump_serial,
             pump_session_epoch,
+            pump_video_port,
             Some((
                 "INVALID_HEADER".into(),
                 format!("Malformed stream header: {}", hdr_line.trim()),
@@ -4909,56 +9031,114 @@ fn run_shared_video_pump_inner(
         return (
             pump_serial,
             pump_session_epoch,
+            pump_video_port,
             Some((err_code.to_string(), msg)),
         );
     }
 
+    // X-BUG-P1-09: parse monotonic `streamGen` from Line-1 video greeting JSON (`[CONTRACT-X74]`)
+    let upstream_stream_gen = hdr_v
+        .get("streamGen")
+        .and_then(|n| n.as_u64())
+        .filter(|&g| g > 0);
+
     let mut cur_gen = extract_stream_gen(&hdr_v, 1);
-    apply_stream_metadata(hub, &mut hdr_v, "stream_init", cur_gen);
+    if !apply_stream_metadata(
+        hub,
+        &mut hdr_v,
+        "stream_init",
+        cur_gen,
+        &pump_serial,
+        pump_session_epoch,
+    ) {
+        return (pump_serial, pump_session_epoch, pump_video_port, None);
+    }
     let init_str = hdr_v.to_string();
-    {
+    let deferred_hide_sock: Option<TcpStream> = {
         let mut st = hub.stream.lock().unwrap();
         if st.pump_epoch != my_epoch {
-            return (pump_serial, pump_session_epoch, None);
+            return (pump_serial, pump_session_epoch, pump_video_port, None);
         }
-        st.latest_stream_init = Some((cur_gen, init_str.clone()));
-        st.latest_gop.clear();
-        st.gop_complete = false;
-        let frame = encode_ws_frame(0x81, init_str.as_bytes());
-        for c in &st.clients {
-            c.push_stream_config(cur_gen, frame.clone());
+        // X-BUG-P1-09: if viewer hid while handshake was in progress, write `'P'` + half-close
+        // right now instead of abruptly disconnecting and waking the OLED panel!
+        if st.pending_hide || st.paused_for_visibility {
+            st.pending_hide = false;
+            st.pending_idr = false;
+            let _ = st.upstream_conn.take();
+            let mut w = writer_clone;
+            let _ = w.write_all(b"P").and_then(|_| w.flush());
+            let _ = w.shutdown(Shutdown::Write);
+            Some(w)
+        } else {
+            // Auth line written AND greeting received: NOW publish the control writer and flush any
+            // IDR request queued by viewers that joined during the handshake (`P1-14`).
+            st.upstream_stream_gen = upstream_stream_gen;
+            st.upstream_writer = Some(writer_clone);
+            if st.pending_idr {
+                st.send_idr_request();
+            }
+            st.latest_stream_init = Some((cur_gen, init_str.clone()));
+            st.latest_gop.clear();
+            st.latest_gop_bytes = 0;
+            st.gop_complete = false;
+            let frame = encode_ws_frame(0x81, init_str.as_bytes());
+            for c in &st.clients {
+                c.push_stream_config(cur_gen, frame.clone());
+            }
+            None
         }
+    };
+    if let Some(sock) = deferred_hide_sock {
+        if hub.screen_power_off.load(Ordering::SeqCst)
+            && let Some(sg) = upstream_stream_gen
+            && let Ok(mut c) = DaemonClient::connect_or_spawn(Some(&pump_serial), hub.privilege)
+        {
+            let _ = c.request_with_timeout(&format!("stream_pause\t{}", sg), 500);
+        }
+        drain_socket_fin(sock, Duration::from_millis(500));
+        return (pump_serial, pump_session_epoch, pump_video_port, None);
     }
 
     let mut chunk_hdr = [0u8; 5];
     let mut payload_buf: Vec<u8> = Vec::with_capacity(128 * 1024);
 
+    let read_failure = |hub: &LiveHub, e: &std::io::Error, what: &str| {
+        let st = hub.stream.lock().unwrap();
+        if st.pump_epoch != my_epoch || st.paused_for_visibility || st.visible_client_count() == 0 {
+            return None;
+        }
+        if is_read_timeout(e) {
+            Some((
+                "VIDEO_STALL".to_string(),
+                format!(
+                    "No video data or heartbeat for {}s ({}) — recovering stalled encoder",
+                    UPSTREAM_LIVENESS_TIMEOUT.as_secs(),
+                    what
+                ),
+            ))
+        } else {
+            Some(("VIDEO_EOF".to_string(), format!("{}: {}", what, e)))
+        }
+    };
+
     loop {
         if hub.shutdown_flag.load(Ordering::SeqCst) {
-            return (pump_serial, pump_session_epoch, None);
+            return (pump_serial, pump_session_epoch, pump_video_port, None);
         }
         {
             let st = hub.stream.lock().unwrap();
-            if st.pump_epoch != my_epoch
-                || st.paused_for_visibility
-                || st.visible_client_count() == 0
-            {
-                return (pump_serial, pump_session_epoch, None);
+            if st.pump_epoch != my_epoch || st.paused_for_visibility {
+                return (pump_serial, pump_session_epoch, pump_video_port, None);
+            }
+            // Note: when clients == 0 during browser 4s reload grace (`paused_for_visibility == false`),
+            // keep the pump draining silently so `F5` reconnects without flashing OLED or restarting encoder!
+            if !st.clients.is_empty() && st.visible_client_count() == 0 {
+                return (pump_serial, pump_session_epoch, pump_video_port, None);
             }
         }
         if let Err(e) = vid_reader.read_exact(&mut chunk_hdr) {
-            let st = hub.stream.lock().unwrap();
-            if st.pump_epoch != my_epoch
-                || st.paused_for_visibility
-                || st.visible_client_count() == 0
-            {
-                return (pump_serial, pump_session_epoch, None);
-            }
-            return (
-                pump_serial,
-                pump_session_epoch,
-                Some(("VIDEO_EOF".into(), format!("Video stream closed: {}", e))),
-            );
+            let reason = read_failure(hub, &e, "Video stream closed");
+            return (pump_serial, pump_session_epoch, pump_video_port, reason);
         }
         let pkt_type = chunk_hdr[0];
         let payload_len =
@@ -4967,6 +9147,7 @@ fn run_shared_video_pump_inner(
             return (
                 pump_serial,
                 pump_session_epoch,
+                pump_video_port,
                 Some((
                     "INVALID_FRAME_LEN".into(),
                     format!("Invalid video packet length {}", payload_len),
@@ -4975,51 +9156,85 @@ fn run_shared_video_pump_inner(
         }
         payload_buf.resize(payload_len, 0);
         if let Err(e) = vid_reader.read_exact(&mut payload_buf) {
-            let st = hub.stream.lock().unwrap();
-            if st.pump_epoch != my_epoch
-                || st.paused_for_visibility
-                || st.visible_client_count() == 0
-            {
-                return (pump_serial, pump_session_epoch, None);
-            }
-            return (
-                pump_serial,
-                pump_session_epoch,
-                Some(("VIDEO_EOF".into(), format!("Video frame truncated: {}", e))),
-            );
+            let reason = read_failure(hub, &e, "Video frame truncated");
+            return (pump_serial, pump_session_epoch, pump_video_port, reason);
         }
 
         match pkt_type {
             // 0 = Delta H.264, 1 = Keyframe H.264 (Android payload = [pts_us: u64 BE, annex_b...])
             // WS binary wire format: [type: u8 (0|1), gen: u16 BE (2 bytes), pts_us: u64 BE (8 bytes), annex_b...]
             0 | 1 => {
+                hub.stream_health
+                    .lock()
+                    .unwrap()
+                    .on_frame_received(Instant::now());
                 let is_key = pkt_type == 1;
+                // X-P2-17: enforce 4 MiB single-frame cap (including keyframes) & 4 MiB GOP total budget!
+                if payload_len > MAX_VIDEO_FRAME_BYTES {
+                    let mut st = hub.stream.lock().unwrap();
+                    if st.pump_epoch != my_epoch {
+                        return (pump_serial, pump_session_epoch, pump_video_port, None);
+                    }
+                    st.latest_gop.clear();
+                    st.latest_gop_bytes = 0;
+                    st.gop_complete = false;
+                    st.send_idr_request();
+                    continue;
+                }
                 let ws_bin = Arc::new(encode_ws_video_frame(pkt_type, cur_gen, &payload_buf));
+                let frame_len = ws_bin.len();
                 let mut st = hub.stream.lock().unwrap();
                 if st.pump_epoch != my_epoch {
-                    return (pump_serial, pump_session_epoch, None);
+                    return (pump_serial, pump_session_epoch, pump_video_port, None);
                 }
                 if is_key {
                     st.latest_gop.clear();
-                    st.latest_gop.push_back((true, Arc::clone(&ws_bin)));
-                    st.gop_complete = true;
+                    st.latest_gop_bytes = 0;
+                    if frame_len <= MAX_CACHED_GOP_BYTES {
+                        st.latest_gop.push_back((true, Arc::clone(&ws_bin)));
+                        st.latest_gop_bytes = frame_len;
+                        st.gop_complete = true;
+                    } else {
+                        st.gop_complete = false;
+                    }
                 } else if st.gop_complete {
-                    if st.latest_gop.len() < MAX_CACHED_GOP_FRAMES {
+                    if st.latest_gop.len() < MAX_CACHED_GOP_FRAMES
+                        && st.latest_gop_bytes + frame_len <= MAX_CACHED_GOP_BYTES
+                    {
                         st.latest_gop.push_back((false, Arc::clone(&ws_bin)));
+                        st.latest_gop_bytes += frame_len;
                     } else {
                         st.gop_complete = false;
                         st.latest_gop.clear();
+                        st.latest_gop_bytes = 0;
                     }
                 }
+                // Any viewer queue overflow = GOP discontinuity -> request a fresh IDR (`P1-15`)
+                let mut needs_idr = false;
                 for c in &st.clients {
-                    c.push_video(cur_gen, is_key, &ws_bin);
+                    if c.push_video(cur_gen, is_key, &ws_bin) {
+                        needs_idr = true;
+                    }
+                }
+                if needs_idr {
+                    st.send_idr_request();
                 }
             }
-            // 2 = In-band stream_config JSON (orientation / display / quality change!)
+            // 2 = In-band stream_config JSON (exact codec tag after greeting, orientation, display, or quality change!)
             2 => {
                 if let Ok(mut cfg_v) = serde_json::from_slice::<Value>(&payload_buf) {
-                    cur_gen = extract_stream_gen(&cfg_v, cur_gen.wrapping_add(1).max(1));
-                    apply_stream_metadata(hub, &mut cfg_v, "stream_config", cur_gen);
+                    cur_gen = next_reconfig_gen(cur_gen, &cfg_v);
+                    if !apply_stream_metadata(
+                        hub,
+                        &mut cfg_v,
+                        "stream_config",
+                        cur_gen,
+                        &pump_serial,
+                        pump_session_epoch,
+                    ) {
+                        // Stale pump: never touch a newer session's geometry/prefs (`P1-12`)
+                        return (pump_serial, pump_session_epoch, pump_video_port, None);
+                    }
                     if let (Some(m), Some(b), Some(f)) = (
                         cfg_v
                             .get("maxEdge")
@@ -5034,11 +9249,13 @@ fn run_shared_video_pump_inner(
                             .and_then(|n| n.as_u64())
                             .and_then(|n| u32::try_from(n).ok()),
                     ) {
-                        let mut prefs = hub.prefs.lock().unwrap();
-                        prefs.max_edge = m;
-                        prefs.bitrate = b;
-                        prefs.fps = f;
-                        prefs.quality_preset = classify_quality_preset(m, b, f);
+                        commit_if_session_current(hub, &pump_serial, pump_session_epoch, || {
+                            let mut prefs = hub.prefs.lock().unwrap();
+                            prefs.max_edge = m;
+                            prefs.bitrate = b;
+                            prefs.fps = f;
+                            prefs.quality_preset = classify_quality_preset(m, b, f);
+                        });
                     }
                     let cfg_str = cfg_v.to_string();
                     let mut init_copy = cfg_v;
@@ -5047,10 +9264,11 @@ fn run_shared_video_pump_inner(
                     }
                     let mut st = hub.stream.lock().unwrap();
                     if st.pump_epoch != my_epoch {
-                        return (pump_serial, pump_session_epoch, None);
+                        return (pump_serial, pump_session_epoch, pump_video_port, None);
                     }
                     st.latest_stream_init = Some((cur_gen, init_copy.to_string()));
                     st.latest_gop.clear();
+                    st.latest_gop_bytes = 0;
                     st.gop_complete = false;
                     let frame = encode_ws_frame(0x81, cfg_str.as_bytes());
                     for c in &st.clients {
@@ -5078,6 +9296,9 @@ fn run_shared_video_pump_inner(
                         .get("rolledBack")
                         .and_then(|v| v.as_bool())
                         .unwrap_or(false);
+                    if !session_still_current(hub, &pump_serial, pump_session_epoch) {
+                        return (pump_serial, pump_session_epoch, pump_video_port, None);
+                    }
                     if rolled_back {
                         if let (Some(m), Some(b), Some(f)) = (
                             err_v
@@ -5101,7 +9322,14 @@ fn run_shared_video_pump_inner(
                                 "fps": f
                             });
                             if let Ok(merged) = update_and_persist_prefs(&patch) {
-                                *hub.prefs.lock().unwrap() = merged;
+                                commit_if_session_current(
+                                    hub,
+                                    &pump_serial,
+                                    pump_session_epoch,
+                                    || {
+                                        *hub.prefs.lock().unwrap() = merged;
+                                    },
+                                );
                             }
                             hub.broadcast_text(
                                 &json!({
@@ -5122,13 +9350,22 @@ fn run_shared_video_pump_inner(
                         continue;
                     }
                     hub.broadcast_text(&err_v.to_string());
-                    return (pump_serial, pump_session_epoch, Some((err_code, err_msg)));
+                    return (
+                        pump_serial,
+                        pump_session_epoch,
+                        pump_video_port,
+                        Some((err_code, err_msg)),
+                    );
                 }
             }
+            // 4 = PKT_HEARTBEAT `[uptime_ms: u64 BE]`: encoder pipeline alive while idle (`P1-16`).
+            // Receiving it already re-armed the 15s liveness read deadline; nothing to forward.
+            PKT_HEARTBEAT => {}
             other => {
                 return (
                     pump_serial,
                     pump_session_epoch,
+                    pump_video_port,
                     Some((
                         "UNKNOWN_PACKET".into(),
                         format!("Unknown video packet type {}", other),
@@ -5147,11 +9384,31 @@ fn extract_stream_gen(v: &Value, fallback: u16) -> u16 {
         .unwrap_or(fallback)
 }
 
-fn apply_stream_metadata(hub: &LiveHub, v: &mut Value, msg_type: &str, stream_gen: u16) {
+fn next_reconfig_gen(cur_gen: u16, cfg_v: &Value) -> u16 {
+    let advertised = extract_stream_gen(cfg_v, 0);
+    if advertised > 0 && advertised != cur_gen {
+        advertised
+    } else {
+        let bumped = cur_gen.wrapping_add(1);
+        if bumped == 0 { 1 } else { bumped }
+    }
+}
+
+/// Tags a pump metadata message with `(type, gen, sessionEpoch)` and applies its geometry ONLY if
+/// the pump's session is still current (fenced under the transition lock, `P1-12`). Returns
+/// `false` for a stale pump, which must then stop without touching shared state.
+fn apply_stream_metadata(
+    hub: &LiveHub,
+    v: &mut Value,
+    msg_type: &str,
+    stream_gen: u16,
+    pump_serial: &str,
+    pump_session_epoch: u64,
+) -> bool {
     if let Some(obj) = v.as_object_mut() {
         obj.insert("type".into(), json!(msg_type));
         obj.insert("gen".into(), json!(stream_gen));
-        obj.insert("sessionEpoch".into(), json!(hub.current_session_epoch()));
+        obj.insert("sessionEpoch".into(), json!(pump_session_epoch));
     }
     let phys_w = v
         .get("physW")
@@ -5164,9 +9421,11 @@ fn apply_stream_metadata(hub: &LiveHub, v: &mut Value, msg_type: &str, stream_ge
         .and_then(|n| n.as_u64())
         .unwrap_or(0) as u32;
     let rotation = v.get("rotation").and_then(|n| n.as_i64()).unwrap_or(0) as i32;
-    if phys_w > 0 && phys_h > 0 {
-        hub.update_viewport_and_notify_overlay(phys_w, phys_h, rotation);
-    }
+    commit_if_session_current(hub, pump_serial, pump_session_epoch, || {
+        if phys_w > 0 && phys_h > 0 {
+            hub.update_viewport_and_notify_overlay(phys_w, phys_h, rotation);
+        }
+    })
 }
 
 fn encode_ws_frame(first_byte: u8, payload: &[u8]) -> Vec<u8> {
@@ -5270,8 +9529,19 @@ fn write_http_response(
     content_type: &str,
     body: &[u8],
 ) -> Result<(), String> {
+    write_http_response_with_headers(stream, status, content_type, body, &[])
+}
+
+fn write_http_response_with_headers(
+    stream: &mut TcpStream,
+    status: u16,
+    content_type: &str,
+    body: &[u8],
+    extra_headers: &[(&str, &str)],
+) -> Result<(), String> {
     let reason = match status {
         200 => "OK",
+        303 => "See Other",
         400 => "Bad Request",
         401 => "Unauthorized",
         403 => "Forbidden",
@@ -5284,12 +9554,24 @@ fn write_http_response(
         503 => "Service Unavailable",
         _ => "Internal Server Error",
     };
+    let mut extra = String::new();
+    for (k, v) in extra_headers {
+        // Header injection guard: never emit CR/LF from caller-supplied values
+        if k.contains(['\r', '\n']) || v.contains(['\r', '\n']) {
+            continue;
+        }
+        extra.push_str(k);
+        extra.push_str(": ");
+        extra.push_str(v);
+        extra.push_str("\r\n");
+    }
     let hdr = format!(
-        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\n{}Connection: close\r\n\r\n",
         status,
         reason,
         content_type,
-        body.len()
+        body.len(),
+        extra
     );
     stream
         .write_all(hdr.as_bytes())
@@ -5632,16 +9914,19 @@ mod tests {
     }
 
     #[test]
-    fn control_gate_reconciliation_expires_dead_user_pid_and_preserves_handoff() {
+    fn control_gate_reconciliation_preserves_user_takeover_across_dead_pid_and_handoff() {
         let user_dead = ControlState {
             mode: "user".into(),
             reason: "Human touch".into(),
             since_epoch_ms: 1000,
             owner_pid: 999999,
         };
-        let (res1, expired1) = reconcile_gate_state_with(user_dead, |_| false);
-        assert!(expired1);
-        assert_eq!(res1.mode, "agent");
+        // Agent/crash close must NOT silently release a human takeover (`P0-07`)
+        let (res1, changed1) = reconcile_gate_state_with(user_dead, |_| false);
+        assert!(changed1);
+        assert_eq!(res1.mode, "user");
+        assert_eq!(res1.owner_pid, 0);
+        assert_eq!(res1.since_epoch_ms, 1000);
 
         let user_alive = ControlState {
             mode: "user".into(),
@@ -5767,25 +10052,46 @@ mod tests {
         assert_eq!(ring.back().unwrap()["idx"], json!(MAX_HUB_LOGS + 34));
     }
 
-    #[test]
-    fn device_switch_state_and_hotplug_wifi_recovery_target() {
-        let hub = LiveHub {
-            serial: RwLock::new("USB12345".into()),
-            active_hw_serial: RwLock::new("HW-999".into()),
+    fn test_hub(serial: &str, hw_serial: &str) -> LiveHub {
+        LiveHub {
+            session: (
+                Mutex::new(SessionState {
+                    ident: ActiveSessionIdentity {
+                        serial: serial.into(),
+                        hw_serial: hw_serial.into(),
+                        epoch: 1,
+                        transitioning: false,
+                    },
+                    in_flight: 0,
+                }),
+                Condvar::new(),
+            ),
             active_model: RwLock::new("Pixel_9".into()),
             active_rom: RwLock::new("AOSP".into()),
             active_android_version: RwLock::new("15".into()),
             conn_state: RwLock::new("connected".into()),
-            session_epoch: AtomicU64::new(1),
             screen_power_off: AtomicBool::new(false),
+            device_interactive: AtomicBool::new(true),
+            rotation_frozen: AtomicBool::new(false),
+            conflict_reason: Mutex::new(None),
+            active_touch_pointer: Mutex::new(None),
             logs: Mutex::new(VecDeque::new()),
             prefs: Mutex::new(UserPrefs::default()),
             device_switch_lock: Mutex::new(()),
             cleanup_state: (Mutex::new(CleanupPhase::Running), Condvar::new()),
+            display_restored_on_shutdown: AtomicBool::new(true),
+            deck_lock: Mutex::new(None),
+            stream_health: Mutex::new(RapidEofTracker::new()),
+            caches_invalidated_serial: Mutex::new(None),
             privilege: PrivilegeMode::Auto,
             port: 27980,
+            auto_open_window: true,
+            had_viewer: AtomicBool::new(false),
+            viewer_grace_gen: AtomicU64::new(0),
             instance_id: "inst-test".into(),
             token: "tok-test".into(),
+            boot_nonces: Mutex::new(HashMap::new()),
+            deck_sessions: Mutex::new(VecDeque::new()),
             owner_parent_pid: None,
             video_fwd_port: Mutex::new(50000),
             control: Mutex::new(ControlState::default_agent()),
@@ -5797,8 +10103,14 @@ mod tests {
             next_client_id: AtomicU64::new(1),
             active_conns: AtomicUsize::new(0),
             shutdown_flag: AtomicBool::new(false),
+            viewer_renderers: Mutex::new(HashMap::new()),
             overlay_proxy: Arc::new(Mutex::new(None)),
-        };
+        }
+    }
+
+    #[test]
+    fn device_switch_state_and_hotplug_wifi_recovery_target() {
+        let hub = test_hub("USB12345", "HW-999");
 
         assert!(hub.set_conn_state("waiting_for_device"));
         assert!(!hub.set_conn_state("waiting_for_device"));
@@ -5830,7 +10142,8 @@ mod tests {
         assert_eq!(recovered.serial, "192.168.1.50:5555");
         assert_eq!(recovered.transport, "wifi");
 
-        let prev = hub.apply_device_identity(
+        let epoch_before = hub.current_session_epoch();
+        let (prev, new_epoch) = hub.commit_device_identity(
             &recovered.serial,
             &recovered.hw_serial,
             &recovered.model,
@@ -5838,8 +10151,10 @@ mod tests {
             &recovered.android_version,
         );
         assert_eq!(prev, "USB12345");
+        assert!(new_epoch > epoch_before);
         assert_eq!(hub.active_serial(), "192.168.1.50:5555");
         assert_eq!(hub.active_hw_serial(), "HW-999");
+        assert_eq!(hub.current_session_epoch(), new_epoch);
 
         assert_eq!(
             extract_wifi_target_from_message(
@@ -5887,6 +10202,8 @@ mod tests {
         let usb_ser = format!("TEST_USB_{}", ts);
         let wifi_ser = format!("10.0.0.9:{}", (ts % 40000) + 10000);
         let other_ser = format!("TEST_OTHER_{}", ts);
+        let hw_same = format!("HW_SAME_{}", ts);
+        let hw_diff = format!("HW_DIFF_{}", ts);
 
         let handoff = ControlState {
             mode: "handoff".into(),
@@ -5894,21 +10211,32 @@ mod tests {
             since_epoch_ms: ts,
             owner_pid: 0,
         };
-        persist_control_gate_state(&usb_ser, &handoff);
+        persist_control_gate_state(&usb_ser, "", &handoff).unwrap();
         assert!(control_gate_file(&usb_ser).exists());
 
-        // Same physical hw_serial (USB -> Wi-Fi): handoff migrates atomically to Wi-Fi serial
+        // Same physical hw_serial (USB -> Wi-Fi): handoff is keyed by physical `hw_serial` (`X-P0-04`)
+        // so BOTH USB and Wi-Fi aliases see the active handoff lock!
         let migrated = migrate_or_reset_control_gate(
             &usb_ser,
-            "HW-SAME-1",
+            &hw_same,
             &wifi_ser,
-            "HW-SAME-1",
+            &hw_same,
             &handoff,
             std::process::id(),
-        );
+        )
+        .unwrap();
         assert_eq!(migrated.mode, "handoff");
         assert!(!control_gate_file(&usb_ser).exists());
-        assert!(control_gate_file(&wifi_ser).exists());
+        assert!(control_gate_hw_file(&hw_same).exists());
+        // Cross-transport lookup on the OLD USB alias resolves the same physical `hw_serial` gate!
+        assert_eq!(
+            load_and_reconcile_persisted_gate_for(&usb_ser, &hw_same).mode,
+            "handoff"
+        );
+        assert_eq!(
+            load_and_reconcile_persisted_gate_for(&wifi_ser, &hw_same).mode,
+            "handoff"
+        );
 
         // Different physical hw_serial: user mode on old device is cleared to agent
         let user_ctrl = ControlState {
@@ -5917,19 +10245,816 @@ mod tests {
             since_epoch_ms: ts,
             owner_pid: std::process::id(),
         };
-        persist_control_gate_state(&wifi_ser, &user_ctrl);
+        persist_control_gate_state(&wifi_ser, &hw_same, &user_ctrl).unwrap();
         let switched = migrate_or_reset_control_gate(
             &wifi_ser,
-            "HW-SAME-1",
+            &hw_same,
             &other_ser,
-            "HW-DIFF-2",
+            &hw_diff,
             &user_ctrl,
             std::process::id(),
-        );
+        )
+        .unwrap();
         assert_eq!(switched.mode, "agent");
+        assert!(!control_gate_hw_file(&hw_same).exists());
         assert!(!control_gate_file(&wifi_ser).exists());
         let _ = fs::remove_file(control_gate_file(&usb_ser));
         let _ = fs::remove_file(control_gate_file(&wifi_ser));
         let _ = fs::remove_file(control_gate_file(&other_ser));
+        let _ = fs::remove_file(control_gate_hw_file(&hw_same));
+        let _ = fs::remove_file(control_gate_hw_file(&hw_diff));
+    }
+
+    #[test]
+    fn deck_lock_guard_is_kernel_exclusive_per_physical_phone_across_transports() {
+        let ts = now_epoch_ms();
+        let usb = format!("TESTUSB{}", ts);
+        let wifi = format!("10.9.8.7:{}", (ts % 40000) + 10000);
+        let hw = format!("HWLOCK{}", ts);
+
+        // 1. USB deck acquires the physical-identity lease (hw key + serial key)
+        let guard_a = DeckLockGuard::acquire_for_device(&usb, &hw, "instA")
+            .expect("first acquire must succeed");
+        assert!(guard_a.covers_key(&format!("hw_{}", hw)));
+        assert!(guard_a.covers_key(&format!("serial_{}", usb)));
+
+        // 2. Concurrent Wi-Fi launch for the SAME phone is refused by the shared hw key (`P1-11`)
+        let err = DeckLockGuard::acquire_for_device(&wifi, &hw, "instB")
+            .expect_err("same phone over Wi-Fi must be blocked while USB deck holds the lease");
+        assert!(matches!(err, DeckLockAcquireError::Contended { .. }));
+
+        // 3. Same serial without hw identity is also refused (serial key)
+        assert!(DeckLockGuard::acquire_for_device(&usb, "", "instC").is_err());
+
+        // 4. Owner migrates USB -> Wi-Fi: extending keeps the hw lock and adds the Wi-Fi key
+        let mut guard_a = guard_a;
+        guard_a
+            .extend_for_device(&wifi, &hw, "instA")
+            .expect("owner may extend its own lease");
+        assert!(guard_a.covers_key(&format!("serial_{}", wifi)));
+
+        // 5. Releasing (or a crash closing the handles) frees every key — no unlink-reclaim race
+        drop(guard_a);
+        let guard_b = DeckLockGuard::acquire_for_device(&wifi, &hw, "instB")
+            .expect("lease must be acquirable after the owner released it");
+        drop(guard_b);
+        for key in deck_lock_keys(&usb, &hw)
+            .into_iter()
+            .chain(deck_lock_keys(&wifi, &hw))
+        {
+            let _ = fs::remove_file(deck_lock_file(&key));
+        }
+        assert_eq!(deck_lock_contended_owner_pid("4242:inst"), Some(4242));
+        assert_eq!(deck_lock_contended_owner_pid("garbage"), None);
+    }
+
+    #[test]
+    fn sanitize_upload_filename_and_target_dir_resolution() {
+        let ts = 1_733_550_000_000u64;
+
+        // Path traversal & Windows paths stripped strictly to safe basename
+        assert_eq!(sanitize_upload_filename("../../etc/passwd", ts), "passwd");
+        assert_eq!(
+            sanitize_upload_filename(r"C:\Users\Alice\My Photo (1).PNG", ts),
+            "My_Photo_1.PNG"
+        );
+        assert_eq!(sanitize_upload_filename("-evil.jpg", ts), "evil.jpg");
+        assert_eq!(
+            sanitize_upload_filename("bad'name$cmd;x.pdf", ts),
+            "bad_name_cmd_x.pdf"
+        );
+        assert_eq!(sanitize_upload_filename("foo..bar.txt", ts), "foo_bar.txt");
+
+        // Non-ASCII stem preserves safe image extension
+        assert_eq!(
+            sanitize_upload_filename("截图.png", ts),
+            format!("paste_{}.png", ts)
+        );
+        // Empty / dots-only fallback to paste_<ts>.bin
+        assert_eq!(
+            sanitize_upload_filename("", ts),
+            format!("paste_{}.bin", ts)
+        );
+        assert_eq!(
+            sanitize_upload_filename("...", ts),
+            format!("paste_{}.bin", ts)
+        );
+        assert_eq!(
+            sanitize_upload_filename("///", ts),
+            format!("paste_{}.bin", ts)
+        );
+
+        // Long filename capped while preserving extension
+        let long_name = format!("{}.webp", "a".repeat(200));
+        let clean_long = sanitize_upload_filename(&long_name, ts);
+        assert!(clean_long.ends_with(".webp"));
+        assert!(clean_long.len() <= 105);
+
+        // Target dir routing for auto / pictures / download
+        assert_eq!(
+            resolve_upload_target_dir("auto", "shot.PNG").unwrap(),
+            "/sdcard/Pictures/DroidDOM"
+        );
+        assert_eq!(
+            resolve_upload_target_dir("auto", "pic.jpeg").unwrap(),
+            "/sdcard/Pictures/DroidDOM"
+        );
+        assert_eq!(
+            resolve_upload_target_dir("auto", "img.bmp").unwrap(),
+            "/sdcard/Pictures/DroidDOM"
+        );
+        assert_eq!(
+            resolve_upload_target_dir("auto", "report.pdf").unwrap(),
+            "/sdcard/Download/DroidDOM"
+        );
+        assert_eq!(
+            resolve_upload_target_dir("pictures", "notes.txt").unwrap(),
+            "/sdcard/Pictures/DroidDOM"
+        );
+        assert_eq!(
+            resolve_upload_target_dir("download", "shot.png").unwrap(),
+            "/sdcard/Download/DroidDOM"
+        );
+        assert!(resolve_upload_target_dir("../system", "x.bin").is_err());
+    }
+
+    #[test]
+    fn rapid_eof_tracker_backoff_healthy_reset_and_circuit_breaker() {
+        let mut tracker = RapidEofTracker::new();
+        let t0 = Instant::now();
+
+        // 1st and 2nd rapid drops while device stays online -> 450ms, then 1200ms backoff
+        assert_eq!(
+            tracker.record_online_drop(t0),
+            RapidEofDecision::RetryAfter(Duration::from_millis(450))
+        );
+        assert_eq!(
+            tracker.record_online_drop(t0 + Duration::from_secs(1)),
+            RapidEofDecision::RetryAfter(Duration::from_millis(1200))
+        );
+        assert!(!tracker.is_conflict_paused());
+
+        // 3rd rapid drop within 10s -> trips circuit breaker cleanly!
+        assert_eq!(
+            tracker.record_online_drop(t0 + Duration::from_secs(3)),
+            RapidEofDecision::CircuitBreak
+        );
+        assert!(tracker.is_conflict_paused());
+
+        // Manual Reconnect resets conflict latch & drop counter
+        tracker.reset_for_manual_retry();
+        assert!(!tracker.is_conflict_paused());
+        assert_eq!(
+            tracker.record_online_drop(t0 + Duration::from_secs(4)),
+            RapidEofDecision::RetryAfter(Duration::from_millis(450))
+        );
+        assert_eq!(
+            tracker.record_online_drop(t0 + Duration::from_secs(5)),
+            RapidEofDecision::RetryAfter(Duration::from_millis(1200))
+        );
+
+        // Stream connects, receives frames, and stays healthy >= 5s -> resets rapid_eof_count = 0!
+        tracker.on_pump_started();
+        tracker.on_frame_received(t0 + Duration::from_secs(6));
+        tracker.on_frame_received(t0 + Duration::from_secs(11));
+        assert_eq!(tracker.rapid_eof_count, 0);
+        assert!(tracker.last_stream_healthy_at.is_some());
+        assert_eq!(
+            tracker.record_online_drop(t0 + Duration::from_secs(12)),
+            RapidEofDecision::RetryAfter(Duration::from_millis(450))
+        );
+
+        // Drops separated by >10s also reset the rapid-drop window
+        assert_eq!(
+            tracker.record_online_drop(t0 + Duration::from_secs(25)),
+            RapidEofDecision::RetryAfter(Duration::from_millis(450))
+        );
+
+        // Static screen staying connected >=5s after 1 keyframe resets rapid_eof_count on later drop
+        tracker.on_pump_started();
+        tracker.on_frame_received(t0 + Duration::from_secs(26));
+        assert_eq!(
+            tracker.record_online_drop(t0 + Duration::from_secs(32)),
+            RapidEofDecision::RetryAfter(Duration::from_millis(450))
+        );
+    }
+
+    #[test]
+    fn windows_app_browser_candidates_include_edge_and_chrome_paths() {
+        let local = std::ffi::OsStr::new(r"C:\Users\Alice\AppData\Local");
+        let with_local = windows_app_browser_candidates(Some(local));
+        assert_eq!(with_local.len(), 5);
+        assert_eq!(
+            with_local[0],
+            PathBuf::from(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe")
+        );
+        assert_eq!(
+            with_local[1],
+            PathBuf::from(r"C:\Program Files\Microsoft\Edge\Application\msedge.exe")
+        );
+        assert_eq!(
+            with_local[2],
+            PathBuf::from(r"C:\Program Files\Google\Chrome\Application\chrome.exe")
+        );
+        assert_eq!(
+            with_local[3],
+            PathBuf::from(r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe")
+        );
+        assert_eq!(
+            with_local[4],
+            PathBuf::from(local)
+                .join("Google")
+                .join("Chrome")
+                .join("Application")
+                .join("chrome.exe")
+        );
+
+        let without_local = windows_app_browser_candidates(None);
+        assert_eq!(without_local.len(), 4);
+    }
+
+    #[test]
+    fn followup_type2_reconfig_advances_gen_and_supersedes_greeting() {
+        // Explicit bumped gen from ScreenStreamer is preserved
+        assert_eq!(
+            next_reconfig_gen(1, &json!({ "gen": 2, "codec": "avc1.64001f" })),
+            2
+        );
+        // Same-gen follow-up codec update or missing gen still strictly advances generation
+        assert_eq!(
+            next_reconfig_gen(1, &json!({ "gen": 1, "codec": "avc1.64001f" })),
+            2
+        );
+        assert_eq!(next_reconfig_gen(1, &json!({ "codec": "avc1.42e01e" })), 2);
+        // Wraparound never produces gen=0
+        assert_eq!(next_reconfig_gen(u16::MAX, &json!({ "gen": u16::MAX })), 1);
+
+        // Queued placeholder greeting is superseded cleanly while control messages stay intact
+        let mut q = ClientQueue::new();
+        let ctrl = encode_ws_frame(0x81, br#"{"type":"device_info"}"#);
+        let greeting = encode_ws_frame(
+            0x81,
+            br#"{"type":"stream_init","gen":1,"codec":"avc1.640028"}"#,
+        );
+        let real_cfg = encode_ws_frame(
+            0x81,
+            br#"{"type":"stream_config","gen":2,"codec":"avc1.64001f"}"#,
+        );
+        let stale_gen1 = Arc::new(encode_ws_video_frame(1, 1, &[0x11]));
+        let fresh_gen2 = Arc::new(encode_ws_video_frame(1, 2, &[0x22]));
+
+        q.push_control(ctrl.clone());
+        q.push_stream_config(1, greeting);
+        q.push_stream_config(2, real_cfg.clone());
+        // Stale gen-1 video arriving after gen-2 barrier is dropped; gen-2 keyframe passes through
+        q.push_video(1, true, &stale_gen1);
+        assert_eq!(q.video_count, 0);
+        q.push_video(2, true, &fresh_gen2);
+        assert_eq!(q.video_count, 1);
+
+        assert_eq!(q.pop_next().unwrap(), ctrl);
+        assert_eq!(q.pop_next().unwrap(), real_cfg);
+        assert_eq!(q.pop_next().unwrap(), *fresh_gen2);
+        assert!(q.pop_next().is_none());
+    }
+
+    #[test]
+    fn session_epoch_enforcement_rejects_missing_malformed_stale_and_transitioning() {
+        let ident = ActiveSessionIdentity {
+            serial: "PHONE_A".into(),
+            hw_serial: "HW-A".into(),
+            epoch: 7,
+            transitioning: false,
+        };
+        // Missing / null epochs are rejected with 400 (never silently accepted)
+        assert_eq!(
+            validate_session_request(&ident, None, None),
+            Err(SessionLeaseError::Missing)
+        );
+        assert_eq!(
+            validate_session_request(&ident, Some(&Value::Null), None),
+            Err(SessionLeaseError::Missing)
+        );
+        // Non-integer epochs are malformed (400)
+        for bad in [json!("7"), json!(7.5), json!(-1), json!(true), json!([7])] {
+            assert_eq!(
+                validate_session_request(&ident, Some(&bad), None),
+                Err(SessionLeaseError::Malformed),
+                "{:?} must be malformed",
+                bad
+            );
+        }
+        assert_eq!(SessionLeaseError::Missing.status_and_body().0, 400);
+        assert_eq!(
+            SessionLeaseError::Malformed.status_and_body().1["code"],
+            json!("MISSING_SESSION_EPOCH")
+        );
+        // Mismatched epoch -> 409 STALE_SESSION carrying the authoritative epoch + serial
+        let stale = validate_session_request(&ident, Some(&json!(6)), None).unwrap_err();
+        let (status, body) = stale.status_and_body();
+        assert_eq!(status, 409);
+        assert_eq!(body["code"], json!("STALE_SESSION"));
+        assert_eq!(body["sessionEpoch"], json!(7));
+        assert_eq!(body["activeSerial"], json!("PHONE_A"));
+        // Right epoch but captured for another phone -> stale too
+        assert!(matches!(
+            validate_session_request(&ident, Some(&json!(7)), Some("PHONE_B")),
+            Err(SessionLeaseError::Stale { .. })
+        ));
+        assert_eq!(
+            validate_session_request(&ident, Some(&json!(7)), Some("PHONE_A")),
+            Ok(())
+        );
+        assert_eq!(
+            validate_session_request(&ident, Some(&json!(7)), Some("")),
+            Ok(())
+        );
+        // Mid-switch: every device-scoped request is refused with 409
+        let mut switching = ident.clone();
+        switching.transitioning = true;
+        let err = validate_session_request(&switching, Some(&json!(7)), None).unwrap_err();
+        assert!(matches!(err, SessionLeaseError::Transitioning { .. }));
+        assert_eq!(err.status_and_body().0, 409);
+
+        // Query-string epochs
+        assert_eq!(
+            query_session_epoch_value("/api/clipboard?sessionEpoch=12&expectedSerial=X"),
+            Some(json!(12))
+        );
+        assert_eq!(
+            query_session_epoch_value("/api/clipboard?sessionEpoch=abc"),
+            Some(json!("abc"))
+        );
+        assert_eq!(query_session_epoch_value("/api/clipboard"), None);
+    }
+
+    #[test]
+    fn session_lease_blocks_switch_commit_and_identity_publishes_atomically() {
+        let hub = Arc::new(test_hub("PHONE_A", "HW-A"));
+        let lease = hub
+            .acquire_session_lease(Some(&json!(1)), Some("PHONE_A"))
+            .expect("current epoch must lease");
+        assert_eq!(lease.serial, "PHONE_A");
+
+        // A switch committing Phone B must wait for the in-flight lease to drain
+        let committed = Arc::new(AtomicBool::new(false));
+        let (h2, c2) = (Arc::clone(&hub), Arc::clone(&committed));
+        let switcher = thread::spawn(move || {
+            h2.begin_session_transition();
+            c2.store(true, Ordering::SeqCst);
+            h2.commit_device_identity("PHONE_B", "HW-B", "Pixel", "AOSP", "16")
+        });
+        thread::sleep(Duration::from_millis(120));
+        assert!(
+            !committed.load(Ordering::SeqCst),
+            "switch must not begin while a device lease is held"
+        );
+        drop(lease);
+        let (old, new_epoch) = switcher.join().unwrap();
+        assert!(committed.load(Ordering::SeqCst));
+        assert_eq!(old, "PHONE_A");
+        assert_eq!(new_epoch, 3);
+
+        // Old epoch / old serial requests are now stale; the new snapshot is coherent
+        assert!(matches!(
+            hub.acquire_session_lease(Some(&json!(1)), None),
+            Err(SessionLeaseError::Stale { .. })
+        ));
+        let lease_b = hub
+            .acquire_session_lease(Some(&json!(new_epoch)), Some("PHONE_B"))
+            .unwrap();
+        assert_eq!(
+            (lease_b.serial.as_str(), lease_b.hw_serial.as_str()),
+            ("PHONE_B", "HW-B")
+        );
+        drop(lease_b);
+
+        // Aborted transition keeps the device but fences everything issued during it
+        let mid = hub.begin_session_transition();
+        assert!(matches!(
+            hub.acquire_session_lease(Some(&json!(mid)), None),
+            Err(SessionLeaseError::Transitioning { .. })
+        ));
+        let reverted = hub.abort_session_transition();
+        assert!(reverted > mid);
+        assert_eq!(hub.active_serial(), "PHONE_B");
+        assert!(
+            hub.acquire_session_lease(Some(&json!(reverted)), None)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn bootstrap_nonce_is_single_use_expiring_and_exchanged_for_session_cookie() {
+        let now = Instant::now();
+        let mut nonces: HashMap<String, Instant> = HashMap::new();
+        let mut sessions: VecDeque<String> = VecDeque::new();
+        let good = generate_random_hex_128();
+        let expired = generate_random_hex_128();
+        nonces.insert(good.clone(), now + Duration::from_secs(60));
+        nonces.insert(expired.clone(), now - Duration::from_millis(1));
+
+        // Malformed / unknown nonces never mint a session
+        assert!(redeem_boot_nonce_in(&mut nonces, &mut sessions, "not-hex", None, now).is_none());
+        assert!(
+            redeem_boot_nonce_in(
+                &mut nonces,
+                &mut sessions,
+                &generate_random_hex_128(),
+                None,
+                now
+            )
+            .is_none()
+        );
+        // Expired nonce is consumed without a session
+        assert!(redeem_boot_nonce_in(&mut nonces, &mut sessions, &expired, None, now).is_none());
+        assert!(!nonces.contains_key(&expired));
+        // Valid nonce -> fresh 128-bit session id, exactly once
+        let sid = redeem_boot_nonce_in(&mut nonces, &mut sessions, &good, None, now).unwrap();
+        assert!(is_hex_token_128(&sid));
+        assert_ne!(sid, good);
+        assert!(sessions.iter().any(|s| s == &sid));
+        assert!(redeem_boot_nonce_in(&mut nonces, &mut sessions, &good, None, now).is_none());
+
+        // Re-bootstrap with an already-valid cookie reuses the session and bumps it to MRU (`X-P2-18`)
+        let reuse_nonce = generate_random_hex_128();
+        nonces.insert(reuse_nonce.clone(), now + Duration::from_secs(60));
+        let reused =
+            redeem_boot_nonce_in(&mut nonces, &mut sessions, &reuse_nonce, Some(&sid), now)
+                .unwrap();
+        assert_eq!(reused, sid);
+
+        // Session cap evicts LRU (oldest) sessions instead of random HashSet victim (`X-P2-18`)
+        for _ in 0..(MAX_DECK_SESSIONS + 5) {
+            let n = generate_random_hex_128();
+            nonces.insert(n.clone(), now + Duration::from_secs(60));
+            assert!(redeem_boot_nonce_in(&mut nonces, &mut sessions, &n, None, now).is_some());
+        }
+        assert!(sessions.len() <= MAX_DECK_SESSIONS);
+
+        // Port-scoped cookie isolation (`X-BUG-P1-06`): two decks on different ports never collide
+        let cname_a = session_cookie_name(27980);
+        let cname_b = session_cookie_name(27981);
+        assert_eq!(cname_a, "droiddom_sid_27980");
+        assert_eq!(cname_b, "droiddom_sid_27981");
+        assert_ne!(cname_a, cname_b);
+        let sid_b = generate_random_hex_128();
+        let hdr = format!(
+            "theme=dark; {}={}; {}={}; other=1",
+            cname_a, sid, cname_b, sid_b
+        );
+        assert_eq!(extract_cookie(Some(&hdr), &cname_a), Some(sid.clone()));
+        assert_eq!(extract_cookie(Some(&hdr), &cname_b), Some(sid_b));
+        assert_eq!(extract_cookie(Some("theme=dark"), &cname_a), None);
+        assert_eq!(extract_cookie(None, &cname_a), None);
+
+        // Hub-level mint -> redeem -> cookie validation; the bootstrap URL never carries the token
+        let hub = test_hub("PHONE_A", "");
+        let url = hub.mint_boot_url();
+        assert!(url.starts_with("http://127.0.0.1:27980/?boot="));
+        assert!(!url.contains(&hub.token));
+        let nonce = extract_query_param(&url["http://127.0.0.1:27980".len()..], "boot").unwrap();
+        let sid = hub
+            .redeem_boot_nonce(&nonce, None)
+            .expect("fresh nonce redeems");
+        assert!(hub.is_valid_deck_session(&sid));
+        assert!(
+            hub.redeem_boot_nonce(&nonce, None).is_none(),
+            "nonce is single-use"
+        );
+        assert!(!hub.is_valid_deck_session(&generate_random_hex_128()));
+        // Forbidden page must not leak the bootstrap token
+        let forbidden = String::from_utf8_lossy(DECK_FORBIDDEN_HTML);
+        assert!(!forbidden.contains("__DROIDDOM_TOKEN"));
+        assert!(forbidden.contains("403"));
+    }
+
+    #[test]
+    fn upload_naming_derives_extension_from_mime_and_dedupes_collisions() {
+        assert_eq!(extension_for_mime("image/jpeg"), Some("jpg"));
+        assert_eq!(extension_for_mime("image/webp"), Some("webp"));
+        assert_eq!(extension_for_mime("IMAGE/PNG; charset=binary"), Some("png"));
+        assert_eq!(extension_for_mime("application/x-unknown"), None);
+
+        // Missing extension / `.bin` placeholder takes the MIME extension
+        assert_eq!(
+            apply_mime_extension("paste_1", Some("image/jpeg")),
+            "paste_1.jpg"
+        );
+        assert_eq!(
+            apply_mime_extension("paste_1.bin", Some("image/webp")),
+            "paste_1.webp"
+        );
+        // Equivalent extension is kept; contradicting image extension is corrected
+        assert_eq!(
+            apply_mime_extension("photo.jpeg", Some("image/jpeg")),
+            "photo.jpeg"
+        );
+        assert_eq!(
+            apply_mime_extension("photo.png", Some("image/jpeg")),
+            "photo.jpg"
+        );
+        assert_eq!(
+            apply_mime_extension("notes.txt", Some("image/png")),
+            "notes.png"
+        );
+        // Unknown MIME or no MIME leaves the sanitized name untouched
+        assert_eq!(apply_mime_extension("report.pdf", None), "report.pdf");
+        assert_eq!(
+            apply_mime_extension("data.csv", Some("application/x-foo")),
+            "data.csv"
+        );
+        // MIME-derived image names route to Pictures
+        assert_eq!(
+            resolve_upload_target_dir("auto", &apply_mime_extension("clip", Some("image/webp")))
+                .unwrap(),
+            "/sdcard/Pictures/DroidDOM"
+        );
+
+        let mut existing: HashSet<String> = HashSet::new();
+        assert_eq!(dedupe_upload_name("name.png", &existing), "name.png");
+        existing.insert("name.png".into());
+        assert_eq!(dedupe_upload_name("name.png", &existing), "name_1.png");
+        existing.insert("name_1.png".into());
+        assert_eq!(dedupe_upload_name("name.png", &existing), "name_2.png");
+        existing.insert("README".into());
+        assert_eq!(dedupe_upload_name("README", &existing), "README_1");
+    }
+
+    #[test]
+    fn client_queue_byte_budget_marks_gop_discontinuous_and_requests_idr_once() {
+        let mut q = ClientQueue::new();
+        let key = Arc::new(vec![1u8; 1024]);
+        let big_delta = Arc::new(vec![0u8; CLIENT_VIDEO_QUEUE_MAX_BYTES / 2]);
+        assert!(!q.push_video(1, true, &key));
+        assert!(!q.push_video(1, false, &big_delta));
+        // Second big delta would exceed 4 MiB: discontinuity -> IDR requested exactly once
+        assert!(q.push_video(1, false, &big_delta));
+        assert!(q.awaiting_keyframe);
+        assert!(q.video_bytes <= CLIENT_VIDEO_QUEUE_MAX_BYTES);
+        // Further deltas are discarded silently until an intact keyframe arrives
+        assert!(!q.push_video(1, false, &Arc::new(vec![0u8; 16])));
+        assert!(!q.push_video(1, true, &key));
+        assert!(!q.awaiting_keyframe);
+        let queued_bytes: usize = q
+            .items
+            .iter()
+            .map(|it| match it {
+                ClientQueueItem::Video { frame, .. } => frame.len(),
+                _ => 0,
+            })
+            .sum();
+        assert_eq!(queued_bytes, q.video_bytes);
+
+        // Frame-count overflow behaves the same way
+        let mut q2 = ClientQueue::new();
+        let small = Arc::new(vec![0u8; 8]);
+        assert!(!q2.push_video(1, true, &small));
+        let mut idr_requests = 0;
+        for _ in 0..(CLIENT_VIDEO_QUEUE_CAP * 2) {
+            if q2.push_video(1, false, &small) {
+                idr_requests += 1;
+            }
+        }
+        assert_eq!(idr_requests, 1);
+    }
+
+    #[test]
+    fn idr_requests_queue_until_authenticated_writer_and_pump_admission_respects_breaker() {
+        let mut st = StreamCoordinator::new();
+        // No authenticated writer yet: request is queued, never written ahead of `auth`
+        st.send_idr_request();
+        assert!(st.pending_idr);
+        st.stop_upstream_socket();
+        assert!(!st.pending_idr);
+
+        let hub = test_hub("PHONE_A", "");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client_sock = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (_server_sock, _) = listener.accept().unwrap();
+        let viewer = Arc::new(WsClientHandle {
+            id: 1,
+            queue: Mutex::new(ClientQueue::new()),
+            cv: Condvar::new(),
+            stream_shutdown: client_sock,
+        });
+
+        let mut guard = hub.stream.lock().unwrap();
+        // No visible viewers -> no pump
+        assert_eq!(hub.maybe_start_video_pump_locked(&mut guard, false), None);
+        guard.clients.push(Arc::clone(&viewer));
+        // Tripped rapid-EOF / competing-owner breaker blocks EVERY pump start (`P1-17`)
+        assert_eq!(hub.maybe_start_video_pump_locked(&mut guard, true), None);
+        assert!(!guard.pump_running);
+        // Healthy: exactly one pump is admitted
+        let epoch = hub.maybe_start_video_pump_locked(&mut guard, false);
+        assert!(epoch.is_some());
+        assert!(guard.pump_running);
+        assert_eq!(hub.maybe_start_video_pump_locked(&mut guard, false), None);
+        // Shutdown refuses new pumps
+        guard.pump_running = false;
+        hub.shutdown_flag.store(true, Ordering::SeqCst);
+        assert_eq!(hub.maybe_start_video_pump_locked(&mut guard, false), None);
+        drop(guard);
+        viewer.close();
+    }
+
+    #[test]
+    fn control_request_fencing_enforces_ui_epoch_and_cli_serial_isolation() {
+        let ident = ActiveSessionIdentity {
+            serial: "PHONE_B".into(),
+            hw_serial: "HW-B".into(),
+            epoch: 5,
+            transitioning: false,
+        };
+        // UI caller missing sessionEpoch -> 400 MISSING_SESSION_EPOCH even with expectedSerial
+        assert_eq!(
+            validate_control_request(&ident, None, Some("PHONE_B"), None, true),
+            Err(SessionLeaseError::Missing)
+        );
+        // UI caller with stale epoch (e.g. Resume captured on Phone A before switch) -> 409 STALE_SESSION
+        let stale = validate_control_request(&ident, Some(&json!(4)), Some("PHONE_A"), None, true)
+            .unwrap_err();
+        let (status, body) = stale.status_and_body();
+        assert_eq!(status, 409);
+        assert_eq!(body["code"], json!("STALE_SESSION"));
+        assert_eq!(body["sessionEpoch"], json!(5));
+        assert_eq!(body["activeSerial"], json!("PHONE_B"));
+        // UI caller with matching epoch + serial -> Ok
+        assert_eq!(
+            validate_control_request(&ident, Some(&json!(5)), Some("PHONE_B"), None, true),
+            Ok(())
+        );
+        // CLI/MCP caller without sessionEpoch MUST send expectedSerial
+        assert_eq!(
+            validate_control_request(&ident, None, None, None, false),
+            Err(SessionLeaseError::Missing)
+        );
+        // CLI/MCP targeting Phone A after hub switched to Phone B -> 409 STALE_SESSION (never mutates B!)
+        assert!(matches!(
+            validate_control_request(&ident, None, Some("PHONE_A"), Some("HW-A"), false),
+            Err(SessionLeaseError::Stale {
+                current_epoch: 5,
+                ..
+            })
+        ));
+        // CLI/MCP targeting Phone B by exact serial -> Ok
+        assert_eq!(
+            validate_control_request(&ident, None, Some("PHONE_B"), None, false),
+            Ok(())
+        );
+        // CLI/MCP targeting Phone B via its USB/Wi-Fi sibling alias sharing verified hw_serial -> Ok
+        assert_eq!(
+            validate_control_request(&ident, None, Some("192.168.1.50:5555"), Some("HW-B"), false),
+            Ok(())
+        );
+        // Transitioning hub refuses CLI/MCP control mutation cleanly with 409
+        let mut switching = ident.clone();
+        switching.transitioning = true;
+        assert!(matches!(
+            validate_control_request(&switching, None, Some("PHONE_B"), None, false),
+            Err(SessionLeaseError::Transitioning { .. })
+        ));
+    }
+
+    #[test]
+    fn mutex_in_flight_lease_never_blocks_health_or_control_behind_upload_and_switch() {
+        let hub = Arc::new(test_hub("PHONE_A", "HW-A"));
+        // Simulate a 60s upload holding an in-flight RAII session lease
+        let upload_lease = hub
+            .acquire_session_lease(Some(&json!(1)), Some("PHONE_A"))
+            .expect("upload lease acquired");
+
+        // Start a device switch waiting for the upload lease to drain via Condvar
+        let sw_hub = Arc::clone(&hub);
+        let sw_done = Arc::new(AtomicBool::new(false));
+        let sw_done_c = Arc::clone(&sw_done);
+        let switcher = thread::spawn(move || {
+            let ep = sw_hub.begin_session_transition();
+            sw_done_c.store(true, Ordering::SeqCst);
+            ep
+        });
+        thread::sleep(Duration::from_millis(60));
+        assert!(
+            !sw_done.load(Ordering::SeqCst),
+            "switch must still wait for upload lease to finish"
+        );
+
+        // Under the new nanosecond Mutex + Condvar design, `/api/health`, `/api/control-gate`,
+        // `session_snapshot`, and `active_serial` NEVER block behind upload + waiting switch!
+        let t0 = Instant::now();
+        let snap = hub.session_snapshot();
+        assert_eq!(snap.serial, "PHONE_A");
+        assert!(snap.transitioning);
+        assert!(
+            t0.elapsed() < Duration::from_millis(200),
+            "session_snapshot blocked behind upload+switch!"
+        );
+        // New device-scoped requests fail fast (409 transitioning) instead of hanging behind upload
+        assert!(matches!(
+            hub.acquire_session_lease(Some(&json!(snap.epoch)), Some("PHONE_A")),
+            Err(SessionLeaseError::Transitioning { .. })
+        ));
+
+        drop(upload_lease);
+        let switch_epoch = switcher.join().unwrap();
+        assert!(sw_done.load(Ordering::SeqCst));
+        assert_eq!(switch_epoch, 2);
+    }
+
+    #[test]
+    fn browser_reload_grace_and_idle_shutdown_decision_matrix() {
+        // Reconnect bumped viewer_grace_gen -> cancelled immediately (zero F5 flicker / release)
+        assert_eq!(
+            evaluate_reload_grace_expiry(false, false, 0, true, true, false),
+            ReloadGraceAction::Cancelled
+        );
+        // Viewer already reconnected -> cancelled
+        assert_eq!(
+            evaluate_reload_grace_expiry(true, false, 1, true, true, false),
+            ReloadGraceAction::Cancelled
+        );
+        // Native overlay owns window lifecycle -> cancelled
+        assert_eq!(
+            evaluate_reload_grace_expiry(true, false, 0, true, true, true),
+            ReloadGraceAction::Cancelled
+        );
+        // Already shutting down -> cancelled
+        assert_eq!(
+            evaluate_reload_grace_expiry(true, true, 0, true, true, false),
+            ReloadGraceAction::Cancelled
+        );
+        // Browser fallback (`auto_open_window && had_viewer && overlay_proxy.is_none()`) ->
+        // cleanup display/user gate + schedule secondary 12s idle shutdown
+        assert_eq!(
+            evaluate_reload_grace_expiry(true, false, 0, true, true, false),
+            ReloadGraceAction::CleanupAndScheduleIdleShutdown
+        );
+        // `--no-open` (`auto_open_window == false`) -> cleanup display/user gate ONLY, NEVER shutdown!
+        assert_eq!(
+            evaluate_reload_grace_expiry(true, false, 0, false, true, false),
+            ReloadGraceAction::CleanupOnly
+        );
+        // Never had a viewer yet -> never idle-shutdown
+        assert_eq!(
+            evaluate_reload_grace_expiry(true, false, 0, true, false, false),
+            ReloadGraceAction::CleanupOnly
+        );
+    }
+
+    #[test]
+    fn unix_pid_overflow_guard_rejects_zero_and_above_i32_max() {
+        assert!(!is_valid_unix_pid(0));
+        assert!(is_valid_unix_pid(1));
+        assert!(is_valid_unix_pid(i32::MAX as u32));
+        assert!(!is_valid_unix_pid((i32::MAX as u32) + 1));
+        assert!(!is_valid_unix_pid(u32::MAX));
+    }
+
+    #[test]
+    fn oversized_keyframe_above_4mib_is_rejected_and_requests_idr() {
+        let mut q = ClientQueue::new();
+        let huge_key = Arc::new(vec![0xAAu8; CLIENT_VIDEO_QUEUE_MAX_BYTES + 1]);
+        assert!(
+            q.push_video(1, true, &huge_key),
+            "oversized keyframe must trigger IDR/resync request"
+        );
+        assert_eq!(q.video_count, 0);
+        assert_eq!(q.video_bytes, 0);
+        assert!(q.awaiting_keyframe);
+    }
+
+    #[test]
+    fn extract_content_uri_parses_mediastore_scan_file_output() {
+        assert_eq!(
+            extract_content_uri("Result: Bundle[{uri=content://media/external/images/media/42}]")
+                .as_deref(),
+            Some("content://media/external/images/media/42")
+        );
+        assert_eq!(extract_content_uri("Result: Bundle[{uri=null}]"), None);
+        assert_eq!(extract_content_uri("Broadcast completed: result=0"), None);
+
+        // Concrete URI confirms scan with URI
+        assert_eq!(
+            parse_content_call_scan_output(
+                "Result: Bundle[{uri=content://media/external/images/media/42}]"
+            ),
+            Some(Some("content://media/external/images/media/42".into()))
+        );
+        // Android 13-17 lazy Parcelable confirms scan even without unpacked URI
+        assert_eq!(
+            parse_content_call_scan_output(
+                "Result: Bundle[{android.intent.extra.STREAM=Supplier{VAL_PARCELABLE@64+136}}]"
+            ),
+            Some(None)
+        );
+        assert_eq!(
+            parse_content_call_scan_output("Result: Bundle[{uri=null}]"),
+            None
+        );
+        assert_eq!(
+            parse_content_call_scan_output("Broadcast completed: result=0"),
+            None
+        );
     }
 }

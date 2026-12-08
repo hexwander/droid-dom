@@ -8,6 +8,9 @@ use std::time::Duration;
 
 const MAX_WS_FRAME_BYTES: usize = 8 * 1024 * 1024;
 const MAX_HTTP_BODY_BYTES: usize = 8 * 1024 * 1024;
+const MAX_HTTP_HEADER_BYTES: usize = 64 * 1024;
+const MAX_CHUNK_LINE_BYTES: usize = 4096;
+const MAX_HTTP_TRAILER_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WebViewSocketEndpoint {
@@ -44,6 +47,8 @@ pub struct CdpDomItem {
     pub value: String,
     #[serde(default)]
     pub placeholder: String,
+    #[serde(default)]
+    pub sensitive: bool,
     pub selector: String,
     pub rect: [i32; 4], // [left, top, right, bottom] in device CSS*DPR pixels
 }
@@ -151,25 +156,9 @@ fn http_get_json_targets(port: u16) -> Result<Vec<CdpPageTarget>, String> {
         .flush()
         .map_err(|e| format!("CDP HTTP flush failed: {}", e))?;
 
-    let raw = read_http_response(&mut stream)?;
+    let body = read_http_json_body(&mut stream)?;
 
-    let body = raw
-        .split_once("\r\n\r\n")
-        .map(|(_, b)| b.trim())
-        .ok_or_else(|| "Invalid HTTP response from WebView DevTools socket".to_string())?;
-
-    // Handle chunked transfer encoding if present, otherwise parse JSON array directly
-    let json_slice = if let Some(start) = body.find('[') {
-        if let Some(end) = body.rfind(']') {
-            &body[start..=end]
-        } else {
-            body
-        }
-    } else {
-        body
-    };
-
-    let targets: Vec<CdpPageTarget> = serde_json::from_str(json_slice)
+    let targets: Vec<CdpPageTarget> = serde_json::from_str(body.trim())
         .map_err(|e| format!("CDP /json/list parse error: {}", e))?;
     Ok(targets
         .into_iter()
@@ -253,6 +242,113 @@ pub fn evaluate_in_webview(
     evaluate_in_target(serial, socket_name, None, page_index, js_expression)
 }
 
+fn dom_walker_js_source() -> &'static str {
+    r#"(() => {
+      const dpr = window.devicePixelRatio || 1;
+      const vv = window.visualViewport;
+      const vvScale = vv ? (vv.scale || 1) : 1;
+      const vvOffX = vv ? (vv.offsetLeft || 0) : 0;
+      const vvOffY = vv ? (vv.offsetTop || 0) : 0;
+      const vw = vv ? vv.width : window.innerWidth;
+      const vh = vv ? vv.height : window.innerHeight;
+      const sel = 'a[href],button,input,textarea,select,[role="button"],[role="link"],[role="tab"],[role="menuitem"],[onclick],h1,h2,h3';
+      const nodes = Array.from(document.querySelectorAll(sel));
+      const out = [];
+      const sensitiveAutocomplete = new Set([
+        'current-password',
+        'new-password',
+        'cc-number',
+        'cc-csc',
+        'one-time-code'
+      ]);
+      const isSensitiveInput = (el) => {
+        const tag = el.tagName.toLowerCase();
+        if (tag === 'input') {
+          const t = (el.getAttribute('type') || el.type || '').toLowerCase();
+          if (t === 'password') return true;
+        }
+        const ac = (el.getAttribute('autocomplete') || '').toLowerCase().split(/\s+/).filter(Boolean);
+        return ac.some(tok => sensitiveAutocomplete.has(tok));
+      };
+      const isUnique = (candidate) => {
+        try { return document.querySelectorAll(candidate).length === 1; } catch (_) { return false; }
+      };
+      const nthSeg = (el) => {
+        const tag = el.tagName.toLowerCase();
+        const parent = el.parentElement;
+        if (!parent) return tag;
+        const siblings = Array.from(parent.children).filter(c => c.tagName === el.tagName);
+        if (siblings.length <= 1) return tag;
+        const idx = siblings.indexOf(el) + 1;
+        return `${tag}:nth-of-type(${idx})`;
+      };
+      const cssPath = (el) => {
+        if (el.id) {
+          const byId = '#' + CSS.escape(el.id);
+          if (isUnique(byId)) return byId;
+        }
+        const tag = el.tagName.toLowerCase();
+        if (el.name) {
+          const byName = `${tag}[name="${CSS.escape(el.name)}"]`;
+          if (isUnique(byName)) return byName;
+        }
+        const parts = [];
+        let cur = el;
+        while (cur && cur.nodeType === 1) {
+          if (cur.id) {
+            const idPart = '#' + CSS.escape(cur.id);
+            const candidate = parts.length ? `${idPart} > ${parts.join(' > ')}` : idPart;
+            if (isUnique(candidate)) return candidate;
+          }
+          parts.unshift(nthSeg(cur));
+          const candidate = parts.join(' > ');
+          if (isUnique(candidate)) return candidate;
+          cur = cur.parentElement;
+        }
+        return parts.join(' > ');
+      };
+      for (const el of nodes) {
+        if (out.length >= 80) break;
+        const r = el.getBoundingClientRect();
+        const vx1 = (r.left - vvOffX) * vvScale;
+        const vy1 = (r.top - vvOffY) * vvScale;
+        const vx2 = (r.right - vvOffX) * vvScale;
+        const vy2 = (r.bottom - vvOffY) * vvScale;
+        if (r.width < 4 || r.height < 4 || vy2 <= 0 || vx2 <= 0 || vy1 >= vh * vvScale || vx1 >= vw * vvScale) continue;
+        const style = window.getComputedStyle(el);
+        if (style.visibility === 'hidden' || style.display === 'none' || parseFloat(style.opacity) === 0) continue;
+        const sensitive = isSensitiveInput(el);
+        const text = (el.innerText || el.getAttribute('aria-label') || el.getAttribute('title') || '').replace(/\s+/g, ' ').trim().slice(0, 90);
+        const value = sensitive ? '' : (typeof el.value === 'string' ? el.value.slice(0, 60) : '');
+        out.push({
+          tag: el.tagName.toLowerCase(),
+          role: el.getAttribute('role') || '',
+          text,
+          href: el.href || '',
+          value,
+          placeholder: el.getAttribute('placeholder') || '',
+          sensitive,
+          selector: cssPath(el),
+          rect: [
+            Math.round(vx1 * dpr),
+            Math.round(vy1 * dpr),
+            Math.round(vx2 * dpr),
+            Math.round(vy2 * dpr)
+          ]
+        });
+      }
+      return out;
+    })()"#
+}
+
+fn sanitize_cdp_items(items: &mut [CdpDomItem]) {
+    for item in items {
+        if item.sensitive {
+            item.value.clear();
+        }
+    }
+}
+
 pub fn extract_interactive_dom(
     serial: &str,
     socket_name: &str,
@@ -265,61 +361,11 @@ pub fn extract_interactive_dom(
     let ws_path = extract_ws_path(&target.ws_url, &target.id)?;
     let mut ws = MiniWebSocket::connect(fwd.port, &ws_path)?;
 
-    let dom_walker_js = r#"(() => {
-      const dpr = window.devicePixelRatio || 1;
-      const vv = window.visualViewport;
-      const vvScale = vv ? (vv.scale || 1) : 1;
-      const vvOffX = vv ? (vv.offsetLeft || 0) : 0;
-      const vvOffY = vv ? (vv.offsetTop || 0) : 0;
-      const vw = vv ? vv.width : window.innerWidth;
-      const vh = vv ? vv.height : window.innerHeight;
-      const sel = 'a[href],button,input,textarea,select,[role="button"],[role="link"],[role="tab"],[role="menuitem"],[onclick],h1,h2,h3';
-      const nodes = Array.from(document.querySelectorAll(sel));
-      const out = [];
-      const cssPath = (el) => {
-        if (el.id) return '#' + CSS.escape(el.id);
-        const tag = el.tagName.toLowerCase();
-        if (el.name) return `${tag}[name="${CSS.escape(el.name)}"]`;
-        const parent = el.parentElement;
-        if (!parent) return tag;
-        const idx = Array.from(parent.children).filter(c => c.tagName === el.tagName).indexOf(el) + 1;
-        return `${cssPath(parent)} > ${tag}:nth-of-type(${idx})`;
-      };
-      for (const el of nodes) {
-        if (out.length >= 80) break;
-        const r = el.getBoundingClientRect();
-        const vx1 = (r.left - vvOffX) * vvScale;
-        const vy1 = (r.top - vvOffY) * vvScale;
-        const vx2 = (r.right - vvOffX) * vvScale;
-        const vy2 = (r.bottom - vvOffY) * vvScale;
-        if (r.width < 4 || r.height < 4 || vy2 <= 0 || vx2 <= 0 || vy1 >= vh * vvScale || vx1 >= vw * vvScale) continue;
-        const style = window.getComputedStyle(el);
-        if (style.visibility === 'hidden' || style.display === 'none' || parseFloat(style.opacity) === 0) continue;
-        const text = (el.innerText || el.getAttribute('aria-label') || el.getAttribute('title') || '').replace(/\s+/g, ' ').trim().slice(0, 90);
-        out.push({
-          tag: el.tagName.toLowerCase(),
-          role: el.getAttribute('role') || '',
-          text,
-          href: el.href || '',
-          value: typeof el.value === 'string' ? el.value.slice(0, 60) : '',
-          placeholder: el.getAttribute('placeholder') || '',
-          selector: cssPath(el),
-          rect: [
-            Math.round(vx1 * dpr),
-            Math.round(vy1 * dpr),
-            Math.round(vx2 * dpr),
-            Math.round(vy2 * dpr)
-          ]
-        });
-      }
-      return out;
-    })()"#;
-
     let cmd = json!({
         "id": 7,
         "method": "Runtime.evaluate",
         "params": {
-            "expression": dom_walker_js,
+            "expression": dom_walker_js_source(),
             "returnByValue": true
         }
     });
@@ -333,8 +379,9 @@ pub fn extract_interactive_dom(
                 .pointer("/result/result/value")
                 .cloned()
                 .unwrap_or_else(|| json!([]));
-            let items: Vec<CdpDomItem> =
+            let mut items: Vec<CdpDomItem> =
                 serde_json::from_value(arr_val).map_err(|e| format!("DOM parse error: {}", e))?;
+            sanitize_cdp_items(&mut items);
             return Ok((target, items));
         }
     }
@@ -345,11 +392,15 @@ fn build_click_selector_js(selector: &str) -> Result<String, String> {
     let escaped = serde_json::to_string(selector).map_err(|e| e.to_string())?;
     Ok(format!(
         r#"(() => {{
-            const el = document.querySelector({});
-            if (!el) return {{ ok: false, error: "Selector not found" }};
+            const matches = document.querySelectorAll({});
+            if (matches.length === 0) return {{ ok: false, error: "Selector not found" }};
+            if (matches.length > 1) return {{ ok: false, error: "Ambiguous selector matched " + matches.length + " elements; take a fresh CDP snapshot" }};
+            const el = matches[0];
             el.scrollIntoView({{ block: "center", inline: "center" }});
             el.click();
-            return {{ ok: true, tag: el.tagName.toLowerCase(), text: (el.innerText || '').trim().slice(0, 40) }};
+            const tag = el.tagName.toLowerCase();
+            const sensitive = (tag === 'input' && (el.getAttribute('type') || el.type || '').toLowerCase() === 'password');
+            return {{ ok: true, tag, text: sensitive ? '' : (el.innerText || '').trim().slice(0, 40) }};
         }})()"#,
         escaped
     ))
@@ -358,11 +409,13 @@ fn build_click_selector_js(selector: &str) -> Result<String, String> {
 fn build_fill_selector_js(selector: &str, value: &str) -> Result<String, String> {
     let sel_json = serde_json::to_string(selector).map_err(|e| e.to_string())?;
     let val_json = serde_json::to_string(value).map_err(|e| e.to_string())?;
-    // React / Vue / Angular compatible native value setter + InputEvent dispatch
+    // React / Vue / Angular compatible native value setter + InputEvent dispatch (never echoes filled value)
     Ok(format!(
         r#"(() => {{
-            const el = document.querySelector({});
-            if (!el) return {{ ok: false, error: "Selector not found" }};
+            const matches = document.querySelectorAll({});
+            if (matches.length === 0) return {{ ok: false, error: "Selector not found" }};
+            if (matches.length > 1) return {{ ok: false, error: "Ambiguous selector matched " + matches.length + " elements; take a fresh CDP snapshot" }};
+            const el = matches[0];
             el.focus();
             const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
             const desc = Object.getOwnPropertyDescriptor(proto, 'value');
@@ -373,10 +426,25 @@ fn build_fill_selector_js(selector: &str, value: &str) -> Result<String, String>
             }}
             el.dispatchEvent(new Event('input', {{ bubbles: true }}));
             el.dispatchEvent(new Event('change', {{ bubbles: true }}));
-            return {{ ok: true, value: el.value }};
+            return {{ ok: true }};
         }})()"#,
         sel_json, val_json, val_json
     ))
+}
+
+fn check_cdp_eval_result(val: &Value, default_err: &str) -> Result<(), String> {
+    match val.get("ok").and_then(|v| v.as_bool()) {
+        Some(true) => Ok(()),
+        Some(false) => {
+            let msg = val
+                .get("error")
+                .or_else(|| val.get("err"))
+                .and_then(|v| v.as_str())
+                .unwrap_or(default_err);
+            Err(msg.to_string())
+        }
+        None => Err(format!("{}: unexpected CDP payload {}", default_err, val)),
+    }
 }
 
 pub fn click_css_selector_in_target(
@@ -387,6 +455,7 @@ pub fn click_css_selector_in_target(
 ) -> Result<String, String> {
     let js = build_click_selector_js(selector)?;
     let val = evaluate_in_target(serial, socket_name, target_id, 0, &js)?;
+    check_cdp_eval_result(&val, "CDP click failed")?;
     Ok(val.to_string())
 }
 
@@ -399,7 +468,8 @@ pub fn fill_css_selector_in_target(
 ) -> Result<String, String> {
     let js = build_fill_selector_js(selector, value)?;
     let val = evaluate_in_target(serial, socket_name, target_id, 0, &js)?;
-    Ok(val.to_string())
+    check_cdp_eval_result(&val, "CDP fill failed")?;
+    Ok("ok".to_string())
 }
 
 #[allow(dead_code)]
@@ -409,13 +479,10 @@ pub fn click_css_selector(
     page_index: usize,
     selector: &str,
 ) -> Result<Value, String> {
-    if page_index == 0 {
-        let json_str = click_css_selector_in_target(serial, socket_name, None, selector)?;
-        serde_json::from_str(&json_str).map_err(|e| e.to_string())
-    } else {
-        let js = build_click_selector_js(selector)?;
-        evaluate_in_target(serial, socket_name, None, page_index, &js)
-    }
+    let js = build_click_selector_js(selector)?;
+    let val = evaluate_in_target(serial, socket_name, None, page_index, &js)?;
+    check_cdp_eval_result(&val, "CDP click failed")?;
+    Ok(val)
 }
 
 #[allow(dead_code)]
@@ -426,13 +493,10 @@ pub fn fill_css_selector(
     selector: &str,
     value: &str,
 ) -> Result<Value, String> {
-    if page_index == 0 {
-        let json_str = fill_css_selector_in_target(serial, socket_name, None, selector, value)?;
-        serde_json::from_str(&json_str).map_err(|e| e.to_string())
-    } else {
-        let js = build_fill_selector_js(selector, value)?;
-        evaluate_in_target(serial, socket_name, None, page_index, &js)
-    }
+    let js = build_fill_selector_js(selector, value)?;
+    let val = evaluate_in_target(serial, socket_name, None, page_index, &js)?;
+    check_cdp_eval_result(&val, "CDP fill failed")?;
+    Ok(json!({ "ok": true }))
 }
 
 fn extract_ws_path(ws_url: &str, fallback_id: &str) -> Result<String, String> {
@@ -449,61 +513,432 @@ fn extract_ws_path(ws_url: &str, fallback_id: &str) -> Result<String, String> {
     Ok(candidate)
 }
 
-/// Reads an HTTP response using Content-Length when present so keep-alive Chromium DevTools
-/// servers never block waiting for socket EOF, bounded at 8 MiB to prevent OOM.
-fn read_http_response(stream: &mut TcpStream) -> Result<String, String> {
-    let mut buf = Vec::with_capacity(4096);
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChunkedState {
+    SizeLine,
+    Data { remaining: usize },
+    DataCrlf,
+    Trailers,
+    Done,
+}
+
+/// O(N) incremental RFC 9112 HTTP chunked transfer-coding state machine that fails fast
+/// on invalid chunk size hex, bare LF, missing CRLF terminators, or oversized payloads (`X-P2-24`).
+struct ChunkedDecoder {
+    state: ChunkedState,
+    pending: Vec<u8>,
+    cursor: usize,
+    decoded: Vec<u8>,
+    max_body_bytes: usize,
+    trailer_bytes: usize,
+}
+
+impl ChunkedDecoder {
+    fn new(max_body_bytes: usize) -> Self {
+        Self {
+            state: ChunkedState::SizeLine,
+            pending: Vec::new(),
+            cursor: 0,
+            decoded: Vec::new(),
+            max_body_bytes,
+            trailer_bytes: 0,
+        }
+    }
+
+    fn feed(&mut self, incoming: &[u8]) -> Result<bool, String> {
+        if self.state == ChunkedState::Done {
+            return Ok(true);
+        }
+        if !incoming.is_empty() {
+            self.pending.extend_from_slice(incoming);
+        }
+
+        loop {
+            match self.state {
+                ChunkedState::Done => break,
+                ChunkedState::SizeLine => {
+                    let avail = &self.pending[self.cursor..];
+                    if avail.is_empty() {
+                        break;
+                    }
+                    if let Some(lf) = avail.iter().position(|&b| b == b'\n')
+                        && (lf == 0 || avail[lf - 1] != b'\r')
+                    {
+                        return Err(
+                            "Malformed chunked HTTP body: bare LF in chunk size line".into()
+                        );
+                    }
+                    if let Some(rel_crlf) = avail.windows(2).position(|w| w == b"\r\n") {
+                        if rel_crlf > MAX_CHUNK_LINE_BYTES {
+                            return Err(
+                                "Malformed chunked HTTP body: oversized chunk size line".into()
+                            );
+                        }
+                        let size_line = std::str::from_utf8(&avail[..rel_crlf])
+                            .map_err(|e| format!("Invalid UTF-8 in HTTP chunk size line: {}", e))?;
+                        let size_hex = size_line.split(';').next().unwrap_or("").trim();
+                        if size_hex.is_empty() {
+                            return Err("Malformed chunked HTTP body: empty chunk size".into());
+                        }
+                        if !size_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                            return Err(format!("Malformed chunked HTTP size '{}'", size_hex));
+                        }
+                        let chunk_size = usize::from_str_radix(size_hex, 16)
+                            .map_err(|_| format!("Malformed chunked HTTP size '{}'", size_hex))?;
+                        self.cursor += rel_crlf + 2;
+                        if chunk_size == 0 {
+                            self.state = ChunkedState::Trailers;
+                        } else {
+                            if self.decoded.len().saturating_add(chunk_size) > self.max_body_bytes {
+                                return Err(format!(
+                                    "Oversized chunked CDP HTTP body (> {} bytes)",
+                                    self.max_body_bytes
+                                ));
+                            }
+                            self.state = ChunkedState::Data {
+                                remaining: chunk_size,
+                            };
+                        }
+                    } else {
+                        if let Some(cr) = avail.iter().position(|&b| b == b'\r')
+                            && cr + 1 < avail.len()
+                            && avail[cr + 1] != b'\n'
+                        {
+                            return Err(
+                                "Malformed chunked HTTP body: stray CR in chunk size line".into()
+                            );
+                        }
+                        // Fail fast on clearly invalid non-hex bytes before `\r\n` even arrives.
+                        let prefix = match avail.iter().position(|&b| b == b';' || b == b'\r') {
+                            Some(pos) => &avail[..pos],
+                            None => avail,
+                        };
+                        let mut saw_hex = false;
+                        let mut saw_trailing_ws = false;
+                        for &b in prefix {
+                            if b == b' ' || b == b'\t' {
+                                if saw_hex {
+                                    saw_trailing_ws = true;
+                                }
+                            } else if b.is_ascii_hexdigit() && !saw_trailing_ws {
+                                saw_hex = true;
+                            } else {
+                                return Err(format!(
+                                    "Malformed chunked HTTP size '{}'",
+                                    String::from_utf8_lossy(prefix).trim()
+                                ));
+                            }
+                        }
+                        if avail.len() > MAX_CHUNK_LINE_BYTES {
+                            return Err(
+                                "Malformed chunked HTTP body: oversized chunk size line".into()
+                            );
+                        }
+                        break;
+                    }
+                }
+                ChunkedState::Data { remaining } => {
+                    let avail = &self.pending[self.cursor..];
+                    if avail.is_empty() {
+                        break;
+                    }
+                    let take = remaining.min(avail.len());
+                    self.decoded.extend_from_slice(&avail[..take]);
+                    self.cursor += take;
+                    if take == remaining {
+                        self.state = ChunkedState::DataCrlf;
+                    } else {
+                        self.state = ChunkedState::Data {
+                            remaining: remaining - take,
+                        };
+                        break;
+                    }
+                }
+                ChunkedState::DataCrlf => {
+                    let avail = &self.pending[self.cursor..];
+                    if avail.is_empty() {
+                        break;
+                    }
+                    if avail[0] != b'\r' {
+                        return Err(
+                            "Malformed chunked HTTP body: missing chunk trailing CRLF".into()
+                        );
+                    }
+                    if avail.len() < 2 {
+                        break;
+                    }
+                    if avail[1] != b'\n' {
+                        return Err(
+                            "Malformed chunked HTTP body: missing chunk trailing CRLF".into()
+                        );
+                    }
+                    self.cursor += 2;
+                    self.state = ChunkedState::SizeLine;
+                }
+                ChunkedState::Trailers => {
+                    let avail = &self.pending[self.cursor..];
+                    if avail.is_empty() {
+                        break;
+                    }
+                    if let Some(lf) = avail.iter().position(|&b| b == b'\n')
+                        && (lf == 0 || avail[lf - 1] != b'\r')
+                    {
+                        return Err("Malformed chunked HTTP body: bare LF in chunk trailers".into());
+                    }
+                    if let Some(rel_crlf) = avail.windows(2).position(|w| w == b"\r\n") {
+                        self.cursor += rel_crlf + 2;
+                        if rel_crlf == 0 {
+                            self.state = ChunkedState::Done;
+                            break;
+                        }
+                        self.trailer_bytes = self.trailer_bytes.saturating_add(rel_crlf + 2);
+                        if self.trailer_bytes > MAX_HTTP_TRAILER_BYTES {
+                            return Err("Oversized chunked CDP HTTP trailers".into());
+                        }
+                    } else {
+                        if self.trailer_bytes.saturating_add(avail.len()) > MAX_HTTP_TRAILER_BYTES {
+                            return Err("Oversized chunked CDP HTTP trailers".into());
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+
+        if self.cursor > 0 && (self.cursor == self.pending.len() || self.cursor >= 4096) {
+            self.pending.drain(..self.cursor);
+            self.cursor = 0;
+        }
+
+        Ok(self.state == ChunkedState::Done)
+    }
+
+    fn into_bytes(self) -> Vec<u8> {
+        self.decoded
+    }
+}
+
+#[cfg(test)]
+fn decode_chunked_body(raw: &[u8]) -> Result<Vec<u8>, String> {
+    let mut decoder = ChunkedDecoder::new(MAX_HTTP_BODY_BYTES);
+    if decoder.feed(raw)? {
+        Ok(decoder.into_bytes())
+    } else {
+        Err("Incomplete chunked HTTP body".into())
+    }
+}
+
+fn header_has_chunked_encoding(hdr_str: &str) -> bool {
+    for line in hdr_str.lines().skip(1) {
+        if let Some((k, v)) = line.split_once(':')
+            && k.trim().eq_ignore_ascii_case("transfer-encoding")
+            && v.split(',')
+                .any(|tok| tok.trim().eq_ignore_ascii_case("chunked"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn header_content_length(hdr_str: &str) -> Result<Option<usize>, String> {
+    for line in hdr_str.lines().skip(1) {
+        if let Some((k, v)) = line.split_once(':')
+            && k.trim().eq_ignore_ascii_case("content-length")
+        {
+            let parsed = v
+                .trim()
+                .parse::<usize>()
+                .map_err(|_| format!("Invalid CDP HTTP Content-Length header '{}'", v.trim()))?;
+            if parsed > MAX_HTTP_BODY_BYTES {
+                return Err(format!(
+                    "CDP HTTP Content-Length {} exceeds 8 MiB cap",
+                    parsed
+                ));
+            }
+            return Ok(Some(parsed));
+        }
+    }
+    Ok(None)
+}
+
+fn parse_http_headers(hdr_bytes: &[u8]) -> Result<(bool, Option<usize>), String> {
+    let hdr_str = std::str::from_utf8(hdr_bytes)
+        .map_err(|e| format!("Invalid UTF-8 in CDP HTTP headers: {}", e))?;
+    let status_line = hdr_str
+        .lines()
+        .next()
+        .ok_or_else(|| "Empty HTTP status line from WebView DevTools socket".to_string())?;
+    let mut status_parts = status_line.split_whitespace();
+    let proto = status_parts.next().unwrap_or("");
+    let code_str = status_parts.next().unwrap_or("");
+    let status_code = code_str.parse::<u16>().map_err(|_| {
+        format!(
+            "Malformed HTTP status line from WebView DevTools socket: '{}'",
+            status_line
+        )
+    })?;
+    if !proto.starts_with("HTTP/") {
+        return Err(format!(
+            "Invalid HTTP response protocol from WebView DevTools socket: '{}'",
+            status_line
+        ));
+    }
+    if !(200..300).contains(&status_code) {
+        return Err(format!(
+            "WebView DevTools HTTP endpoint returned status {}",
+            status_line
+        ));
+    }
+
+    let is_chunked = header_has_chunked_encoding(hdr_str);
+    let content_len = if is_chunked {
+        None
+    } else {
+        header_content_length(hdr_str)?
+    };
+    Ok((is_chunked, content_len))
+}
+
+#[cfg(test)]
+fn parse_http_json_body(raw: &[u8]) -> Result<String, String> {
+    let Some(hdr_pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return Err(
+            "Invalid HTTP response from WebView DevTools socket (missing header terminator)".into(),
+        );
+    };
+    let (is_chunked, content_len) = parse_http_headers(&raw[..hdr_pos])?;
+    let body_bytes = &raw[hdr_pos + 4..];
+
+    let decoded: Vec<u8> = if is_chunked {
+        decode_chunked_body(body_bytes)?
+    } else if let Some(c_len) = content_len {
+        if body_bytes.len() < c_len {
+            return Err(format!(
+                "Truncated CDP HTTP body: expected {} bytes, got {}",
+                c_len,
+                body_bytes.len()
+            ));
+        }
+        body_bytes[..c_len].to_vec()
+    } else {
+        body_bytes.to_vec()
+    };
+
+    String::from_utf8(decoded).map_err(|e| format!("Invalid UTF-8 in CDP HTTP body: {}", e))
+}
+
+/// Reads and decodes an HTTP response using Content-Length or an O(N) incremental
+/// `Transfer-Encoding: chunked` state machine so keep-alive Chromium DevTools servers never
+/// block waiting for socket EOF and malformed chunk syntax fails fast (`X-P2-24`).
+fn read_http_json_body(stream: &mut TcpStream) -> Result<String, String> {
+    let mut header_buf = Vec::with_capacity(4096);
+    let mut body_buf = Vec::new();
     let mut chunk = [0u8; 2048];
-    let mut header_end: Option<usize> = None;
+    let mut headers_parsed = false;
     let mut content_len: Option<usize> = None;
+    let mut chunked_decoder: Option<ChunkedDecoder> = None;
 
     loop {
         match stream.read(&mut chunk) {
             Ok(0) => break,
             Ok(n) => {
-                if buf.len().saturating_add(n) > MAX_HTTP_BODY_BYTES {
-                    return Err(format!(
-                        "Oversized CDP HTTP response (> {} bytes)",
-                        MAX_HTTP_BODY_BYTES
-                    ));
-                }
-                buf.extend_from_slice(&chunk[..n]);
-                if header_end.is_none()
-                    && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
-                {
-                    let end = pos + 4;
-                    header_end = Some(end);
-                    let hdr_str = String::from_utf8_lossy(&buf[..end]);
-                    for line in hdr_str.lines() {
-                        if let Some((k, v)) = line.split_once(':')
-                            && k.trim().eq_ignore_ascii_case("content-length")
-                            && let Ok(parsed) = v.trim().parse::<usize>()
-                        {
-                            if parsed > MAX_HTTP_BODY_BYTES {
+                let data = &chunk[..n];
+                if !headers_parsed {
+                    header_buf.extend_from_slice(data);
+                    if let Some(pos) = header_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let (is_chunked, c_len) = parse_http_headers(&header_buf[..pos])?;
+                        headers_parsed = true;
+                        content_len = c_len;
+                        let remainder = &header_buf[pos + 4..];
+                        if is_chunked {
+                            let mut dec = ChunkedDecoder::new(MAX_HTTP_BODY_BYTES);
+                            let done = dec.feed(remainder)?;
+                            chunked_decoder = Some(dec);
+                            if done {
+                                break;
+                            }
+                        } else {
+                            if remainder.len() > MAX_HTTP_BODY_BYTES {
                                 return Err(format!(
-                                    "CDP HTTP Content-Length {} exceeds 8 MiB cap",
-                                    parsed
+                                    "Oversized CDP HTTP response (> {} bytes)",
+                                    MAX_HTTP_BODY_BYTES
                                 ));
                             }
-                            content_len = Some(parsed);
+                            body_buf.extend_from_slice(remainder);
+                            if let Some(expected) = content_len
+                                && body_buf.len() >= expected
+                            {
+                                break;
+                            }
                         }
+                    } else if header_buf.len() > MAX_HTTP_HEADER_BYTES {
+                        return Err(format!(
+                            "Oversized CDP HTTP headers (> {} bytes)",
+                            MAX_HTTP_HEADER_BYTES
+                        ));
                     }
-                }
-                if let (Some(h_end), Some(c_len)) = (header_end, content_len)
-                    && buf.len() >= h_end + c_len
-                {
-                    break;
+                } else if let Some(dec) = chunked_decoder.as_mut() {
+                    if dec.feed(data)? {
+                        break;
+                    }
+                } else {
+                    if body_buf.len().saturating_add(n) > MAX_HTTP_BODY_BYTES {
+                        return Err(format!(
+                            "Oversized CDP HTTP response (> {} bytes)",
+                            MAX_HTTP_BODY_BYTES
+                        ));
+                    }
+                    body_buf.extend_from_slice(data);
+                    if let Some(expected) = content_len
+                        && body_buf.len() >= expected
+                    {
+                        break;
+                    }
                 }
             }
             Err(e) => {
-                if !buf.is_empty() && header_end.is_some() && content_len.is_none() {
+                if headers_parsed
+                    && content_len.is_none()
+                    && chunked_decoder.is_none()
+                    && matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    )
+                {
                     break;
                 }
                 return Err(format!("CDP socket read error: {}", e));
             }
         }
     }
-    Ok(String::from_utf8_lossy(&buf).into_owned())
+
+    if !headers_parsed {
+        return Err(
+            "Invalid HTTP response from WebView DevTools socket (missing header terminator)".into(),
+        );
+    }
+
+    let decoded = if let Some(dec) = chunked_decoder {
+        if dec.state != ChunkedState::Done {
+            return Err("Incomplete chunked HTTP body: unexpected EOF".into());
+        }
+        dec.into_bytes()
+    } else if let Some(c_len) = content_len {
+        if body_buf.len() < c_len {
+            return Err(format!(
+                "Truncated CDP HTTP body: expected {} bytes, got {}",
+                c_len,
+                body_buf.len()
+            ));
+        }
+        body_buf.truncate(c_len);
+        body_buf
+    } else {
+        body_buf
+    };
+
+    String::from_utf8(decoded).map_err(|e| format!("Invalid UTF-8 in CDP HTTP body: {}", e))
 }
 
 /// Minimal RFC 6455 WebSocket client over local TcpStream for zero-dependency CDP transport.
@@ -627,23 +1062,35 @@ impl MiniWebSocket {
                 len_u64 = u64::from_be_bytes(ext);
             }
 
-            // Cap incoming frame size at 8 MiB BEFORE allocating (`TECH-P2-02`)
-            if len_u64 > MAX_WS_FRAME_BYTES as u64 {
-                self.close_with_code(1009);
-                return Err(format!(
-                    "CDP WebSocket frame size {} exceeds 8 MiB limit; closed connection",
-                    len_u64
-                ));
+            let is_control = (opcode & 0x08) != 0;
+            if is_control {
+                // RFC 6455 §5.5: control frames (Close/Ping/Pong) are NOT subject to the 8 MiB
+                // data-message budget and must be unfragmented with payload <= 125 bytes (`X-P2-24`).
+                if !fin || len_u64 > 125 {
+                    self.close_with_code(1002);
+                    return Err(format!(
+                        "Invalid CDP WebSocket control frame (opcode=0x{:x}, fin={}, len={})",
+                        opcode, fin, len_u64
+                    ));
+                }
+            } else {
+                // Cap incoming data frame and assembled message size at 8 MiB BEFORE allocating (`TECH-P2-02`)
+                if len_u64 > MAX_WS_FRAME_BYTES as u64 {
+                    self.close_with_code(1009);
+                    return Err(format!(
+                        "CDP WebSocket frame size {} exceeds 8 MiB limit; closed connection",
+                        len_u64
+                    ));
+                }
+                if assembled.len().saturating_add(len_u64 as usize) > MAX_WS_FRAME_BYTES {
+                    self.close_with_code(1009);
+                    return Err(format!(
+                        "CDP WebSocket assembled message exceeds 8 MiB limit ({} bytes); closed connection",
+                        assembled.len().saturating_add(len_u64 as usize)
+                    ));
+                }
             }
             let len = len_u64 as usize;
-
-            if assembled.len().saturating_add(len) > MAX_WS_FRAME_BYTES {
-                self.close_with_code(1009);
-                return Err(format!(
-                    "CDP WebSocket assembled message exceeds 8 MiB limit ({} bytes); closed connection",
-                    assembled.len().saturating_add(len)
-                ));
-            }
 
             let mut mask = [0u8; 4];
             if masked {
@@ -667,11 +1114,17 @@ impl MiniWebSocket {
                 0x8 => return Err("CDP WebSocket closed by remote".into()),
                 0x9 => {
                     // Ping -> echo payload (max 125 bytes per RFC 6455) in masked Pong
-                    let pong_payload = &payload[..payload.len().min(125)];
-                    let _ = self.send_masked_frame(0x8A, pong_payload);
+                    let _ = self.send_masked_frame(0x8A, &payload);
                     continue;
                 }
                 0xA => continue, // Pong
+                c if (c & 0x08) != 0 => {
+                    self.close_with_code(1002);
+                    return Err(format!(
+                        "Unsupported CDP WebSocket control opcode 0x{:x}",
+                        c
+                    ));
+                }
                 _ => {
                     assembled.extend_from_slice(&payload);
                     if fin {
@@ -779,5 +1232,262 @@ mod tests {
         let err = ws.read_text().unwrap_err();
         assert!(err.contains("exceeds 8 MiB limit"), "err={}", err);
         let _ = server.join();
+    }
+
+    #[test]
+    fn test_cdp_chunked_http_decoding_and_inverted_brackets_safety() {
+        // Multi-chunk Transfer-Encoding: chunked JSON response (with chunk extension & trailer)
+        let part1 = b"[{\"id\":\"P1\",\"title\":\"Login\",";
+        let part2 = b"\"url\":\"https://example.com\",\"type\":\"page\",\"webSocketDebuggerUrl\":\"ws://127.0.0.1/devtools/page/P1\"}]";
+        let mut raw = Vec::new();
+        raw.extend_from_slice(
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n",
+        );
+        raw.extend_from_slice(format!("{:x};ext=1\r\n", part1.len()).as_bytes());
+        raw.extend_from_slice(part1);
+        raw.extend_from_slice(b"\r\n");
+        raw.extend_from_slice(format!("{:x}\r\n", part2.len()).as_bytes());
+        raw.extend_from_slice(part2);
+        raw.extend_from_slice(b"\r\n0\r\nX-Trailer: ok\r\n\r\n");
+
+        let body = parse_http_json_body(&raw).unwrap();
+        let targets: Vec<CdpPageTarget> = serde_json::from_str(body.trim()).unwrap();
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].id, "P1");
+
+        // Inverted brackets `][` must NEVER panic (P2-06)
+        let inverted = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n][}{";
+        let inv_body = parse_http_json_body(inverted).unwrap();
+        assert_eq!(inv_body, "][}{");
+        assert!(serde_json::from_str::<Vec<CdpPageTarget>>(&inv_body).is_err());
+
+        // Non-2xx status rejected cleanly even with inverted brackets
+        let err_resp = b"HTTP/1.1 404 Not Found\r\nContent-Length: 2\r\n\r\n][";
+        assert!(parse_http_json_body(err_resp).is_err());
+
+        // Live loopback chunked HTTP server test via http_get_json_targets
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let resp_bytes = raw.clone();
+        let srv = thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut req_buf = [0u8; 512];
+            let _ = sock.read(&mut req_buf);
+            let _ = sock.write_all(&resp_bytes);
+            let _ = sock.flush();
+        });
+        let live_targets = http_get_json_targets(port).unwrap();
+        assert_eq!(live_targets.len(), 1);
+        assert_eq!(live_targets[0].id, "P1");
+        let _ = srv.join();
+    }
+
+    #[test]
+    fn test_cdp_password_redaction_and_unique_selector_scripts() {
+        let walker = dom_walker_js_source();
+        for token in [
+            "password",
+            "current-password",
+            "new-password",
+            "cc-number",
+            "cc-csc",
+            "one-time-code",
+            "sensitive",
+            "querySelectorAll(candidate).length === 1",
+            ":nth-of-type(",
+        ] {
+            assert!(
+                walker.contains(token),
+                "dom_walker_js missing expected guard '{}'",
+                token
+            );
+        }
+
+        // Defense-in-depth Rust sanitizer clears any value on sensitive items
+        let mut items = vec![
+            CdpDomItem {
+                tag: "input".into(),
+                role: String::new(),
+                text: String::new(),
+                href: String::new(),
+                value: "leak-me-not".into(),
+                placeholder: "Password".into(),
+                sensitive: true,
+                selector: "#pwd".into(),
+                rect: [0, 0, 100, 40],
+            },
+            CdpDomItem {
+                tag: "input".into(),
+                role: String::new(),
+                text: String::new(),
+                href: String::new(),
+                value: "alice@example.com".into(),
+                placeholder: "Email".into(),
+                sensitive: false,
+                selector: "#email".into(),
+                rect: [0, 50, 100, 90],
+            },
+        ];
+        sanitize_cdp_items(&mut items);
+        assert!(items[0].value.is_empty());
+        assert_eq!(items[1].value, "alice@example.com");
+
+        // Fill script must reject ambiguous multi-match selectors and NEVER echo filled value
+        let fill_js = build_fill_selector_js("input[name=\"pwd\"]", "s3cr3t").unwrap();
+        assert!(fill_js.contains("document.querySelectorAll"));
+        assert!(fill_js.contains("matches.length > 1"));
+        assert!(fill_js.contains("return { ok: true };"));
+        assert!(!fill_js.contains("value: el.value"));
+
+        // Click script must reject ambiguous multi-match selectors
+        let click_js = build_click_selector_js("input[name=\"choice\"]").unwrap();
+        assert!(click_js.contains("document.querySelectorAll"));
+        assert!(click_js.contains("matches.length > 1"));
+
+        // Eval result checker rejects ok:false cleanly
+        assert!(check_cdp_eval_result(&json!({ "ok": true }), "fail").is_ok());
+        let ambig_err = check_cdp_eval_result(
+            &json!({ "ok": false, "error": "Ambiguous selector matched 3 elements" }),
+            "fail",
+        )
+        .unwrap_err();
+        assert!(ambig_err.contains("Ambiguous selector"));
+    }
+
+    #[test]
+    fn test_x_p2_24_incremental_chunked_decoder_and_fail_fast() {
+        // 1. Byte-by-byte streaming decode with chunk extension and multi-line trailers
+        let stream_bytes = b"5;ext=abc\r\nhello\r\n6\r\n world\r\n0\r\nX-A: 1\r\nX-B: 2\r\n\r\n";
+        let mut dec = ChunkedDecoder::new(MAX_HTTP_BODY_BYTES);
+        for (i, &b) in stream_bytes.iter().enumerate() {
+            let done = dec.feed(&[b]).unwrap();
+            if i + 1 < stream_bytes.len() {
+                assert!(!done, "finished prematurely at byte {}", i);
+            } else {
+                assert!(done, "expected done on final byte");
+            }
+        }
+        assert_eq!(dec.into_bytes(), b"hello world");
+
+        // 2. Syntax errors fail fast immediately
+        assert!(
+            ChunkedDecoder::new(MAX_HTTP_BODY_BYTES)
+                .feed(b"ZZZ\r\n")
+                .is_err()
+        );
+        assert!(
+            ChunkedDecoder::new(MAX_HTTP_BODY_BYTES)
+                .feed(b"3\r\nabcXX")
+                .is_err()
+        );
+        assert!(
+            ChunkedDecoder::new(MAX_HTTP_BODY_BYTES)
+                .feed(b"3\nabc\r\n")
+                .is_err()
+        );
+        assert!(
+            ChunkedDecoder::new(4)
+                .feed(b"5\r\n12345\r\n0\r\n\r\n")
+                .is_err()
+        );
+
+        // 3. Live socket fails fast on invalid chunk hex instead of waiting for 1500ms socket timeout
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut req_buf = [0u8; 512];
+            let _ = sock.read(&mut req_buf);
+            let _ =
+                sock.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nNOTHEX\r\n");
+            let _ = sock.flush();
+            // Keep socket open to prove client fails fast rather than waiting for EOF/timeout
+            thread::sleep(Duration::from_millis(600));
+        });
+        let t0 = std::time::Instant::now();
+        let err = http_get_json_targets(port).unwrap_err();
+        assert!(err.contains("Malformed chunked"), "err={}", err);
+        assert!(
+            t0.elapsed() < Duration::from_millis(500),
+            "bad chunk syntax did not fail fast: {:?}",
+            t0.elapsed()
+        );
+        let _ = srv.join();
+    }
+
+    #[test]
+    fn test_x_p2_24_ws_interleaved_ping_pong_outside_8mib_limit() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let server = thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let _ = sock.set_read_timeout(Some(Duration::from_secs(5)));
+            let _ = sock.set_write_timeout(Some(Duration::from_secs(5)));
+            let mut buf = [0u8; 1024];
+            let _ = sock.read(&mut buf);
+            sock.write_all(
+                b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n",
+            )
+            .unwrap();
+
+            let first_len = MAX_WS_FRAME_BYTES - 16;
+            // Fragment 1: FIN=0, opcode=0x1 (text), 64-bit length = 8 MiB - 16
+            let mut f1_hdr = [0u8; 10];
+            f1_hdr[0] = 0x01;
+            f1_hdr[1] = 127;
+            f1_hdr[2..10].copy_from_slice(&(first_len as u64).to_be_bytes());
+            sock.write_all(&f1_hdr).unwrap();
+            let chunk = vec![b'a'; 64 * 1024];
+            let mut rem = first_len;
+            while rem > 0 {
+                let n = rem.min(chunk.len());
+                sock.write_all(&chunk[..n]).unwrap();
+                rem -= n;
+            }
+
+            // Interleaved Ping control frame (32 bytes — would exceed 8 MiB if counted toward data!)
+            let ping_payload = b"0123456789abcdef0123456789abcdef";
+            let mut ping_frame = Vec::with_capacity(2 + ping_payload.len());
+            ping_frame.push(0x89); // FIN + Ping
+            ping_frame.push(ping_payload.len() as u8);
+            ping_frame.extend_from_slice(ping_payload);
+            sock.write_all(&ping_frame).unwrap();
+
+            // Interleaved Pong control frame (32 bytes)
+            let mut pong_frame = Vec::with_capacity(2 + ping_payload.len());
+            pong_frame.push(0x8A); // FIN + Pong
+            pong_frame.push(ping_payload.len() as u8);
+            pong_frame.extend_from_slice(ping_payload);
+            sock.write_all(&pong_frame).unwrap();
+
+            // Final continuation fragment: FIN=1, opcode=0x0, length=16 -> total exactly 8 MiB
+            let mut f2 = Vec::with_capacity(18);
+            f2.push(0x80);
+            f2.push(16);
+            f2.extend_from_slice(&[b'b'; 16]);
+            sock.write_all(&f2).unwrap();
+            sock.flush().unwrap();
+
+            // Verify client sent masked Pong echoing ping_payload (NOT Close 1009!)
+            let mut hdr = [0u8; 2];
+            sock.read_exact(&mut hdr).unwrap();
+            assert_eq!(hdr[0], 0x8A, "expected Pong opcode 0x8A");
+            assert_eq!(hdr[1], 0x80 | (ping_payload.len() as u8));
+            let mut mask = [0u8; 4];
+            sock.read_exact(&mut mask).unwrap();
+            let mut echoed = vec![0u8; ping_payload.len()];
+            sock.read_exact(&mut echoed).unwrap();
+            for (i, b) in echoed.iter_mut().enumerate() {
+                *b ^= mask[i & 3];
+            }
+            assert_eq!(echoed.as_slice(), ping_payload);
+        });
+
+        let mut ws = MiniWebSocket::connect(port, "/devtools/page/PING_8M").unwrap();
+        let msg = ws.read_text().unwrap();
+        assert_eq!(msg.len(), MAX_WS_FRAME_BYTES);
+        assert!(msg.ends_with("bbbbbbbbbbbbbbbb"));
+        server.join().unwrap();
     }
 }

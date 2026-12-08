@@ -10,10 +10,11 @@ mod overlay_win;
 mod skill_doc;
 
 use adb::{
-    DaemonClient, PrivilegeMode, apply_oem_fleet_tuning, atomic_write_file, probe_root_flavor,
-    resolve_serial, state_cache_path_for_scope, stop_daemon, validate_serial,
+    DaemonClient, PrivilegeMode, ResolveSerialError, apply_oem_fleet_tuning, atomic_write_file,
+    probe_root_flavor, resolve_serial, resolve_serial_detailed, state_cache_path_for_scope,
+    stop_daemon, validate_serial,
 };
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand};
 use compiler::{
     CdpAttachment, PersistedSessionState, RawSnapshot, compile_semantic_dom, compute_diff,
 };
@@ -51,7 +52,7 @@ struct Cli {
     headless: bool,
 
     #[command(subcommand)]
-    command: Commands,
+    command: Option<Commands>,
 }
 
 #[derive(Subcommand)]
@@ -84,7 +85,7 @@ enum Commands {
     /// Print the embedded SKILL.md guide for coding agents
     Skill,
 
-    /// Configure DroidDOM (SKILL.md + MCP) for installed coding agents
+    /// Configure DroidDOM (`SKILL.md` + managed MCP configs; prints manual `claude mcp add` command for Claude Code)
     Connect {
         /// Target agent (`status`, `snippet`, `claude-code`, `codex`, `kimi-code`, `grok`, `opencode`, `cc-switch`, `cursor`, `windsurf`, `claude-desktop`, `antigravity`, `openclaw`, `all`)
         #[arg(default_value = "status")]
@@ -135,11 +136,42 @@ enum Commands {
         port: Option<u16>,
     },
 
-    /// Inspect Android 10-17 framework capabilities, ROM security flags, multi-display IDs, and optionally apply fleet tuning
+    /// Download and install official Google Platform-Tools (`adb`) into DroidDOM's managed directory
+    SetupAdb {
+        /// Custom Platform-Tools HTTPS ZIP URL or local `.zip` path (or set DROIDDOM_ADB_URL for mirrors)
+        #[arg(long)]
+        url: Option<String>,
+
+        /// Expected SHA-256 hex digest for the Platform-Tools archive (recommended for custom mirrors)
+        #[arg(long)]
+        sha256: Option<String>,
+
+        /// Allow plaintext `http://` download URLs (INSECURE; HTTPS is enforced by default)
+        #[arg(long)]
+        allow_insecure_http: bool,
+
+        /// Re-download and overwrite any existing managed ADB binary
+        #[arg(long)]
+        force: bool,
+    },
+
+    /// Inspect ADB resolution, Android 10-17 framework capabilities, ROM security flags, multi-display IDs, and optionally auto-install ADB or apply fleet tuning
     Doctor {
         /// Apply non-destructive OEM & Android 12-17 PhantomProcessKiller tuning (requires Root)
         #[arg(long)]
         fix_oem: bool,
+
+        /// Automatically download and install managed ADB if no ADB binary is found
+        #[arg(long, alias = "install-adb")]
+        fix: bool,
+
+        /// Verify host ADB resolution only (exits 0 when ADB is healthy even with no phone attached)
+        #[arg(long)]
+        host_only: bool,
+
+        /// Emit machine-readable JSON diagnostics
+        #[arg(long)]
+        json: bool,
     },
 
     /// Capture instant Z-order-culled semantic @ref DOM (Native + Compose + Flutter + WebView AXTree + optional CDP)
@@ -313,7 +345,7 @@ enum Commands {
         action: FileCmd,
     },
 
-    /// 1-click Wireless ADB manager (`enable` USB->Wi-Fi, `pair`, `connect`, `disconnect`, `ip`)
+    /// 1-click Wireless ADB manager (`enable` USB->Wi-Fi, `pair`, `connect`, `disconnect`, `disable`, `ip`)
     Wifi {
         #[command(subcommand)]
         action: WifiCmd,
@@ -410,6 +442,8 @@ enum WifiCmd {
         #[arg(long, conflicts_with = "host_port")]
         all: bool,
     },
+    /// Disable device-side TCP/IP ADB listener (`adb usb`) so LAN port 5555 is closed
+    Disable,
     /// Print the phone's current Wi-Fi IPv4 address
     Ip,
 }
@@ -542,10 +576,11 @@ fn prepare_ui_gate(
     Ok(())
 }
 
-fn dispatch_telemetry(serial: &str, ui_mode: UiMode, event: Value) {
-    if ui_mode != UiMode::Headless {
-        live::emit_live_telemetry(serial, event);
-    }
+fn dispatch_telemetry(serial: &str, _ui_mode: UiMode, event: Value) {
+    // Always attempt fast (<0.05ms when no discovery file exists) telemetry delivery so a user
+    // who manually opened `droiddom live` sees live cursor + Action Trace even under `--headless`
+    // (`X-UX-P1-12`), without ever auto-launching a window.
+    live::emit_live_telemetry(serial, event);
 }
 
 fn parse_ref_id(s: &str) -> Result<usize, String> {
@@ -597,12 +632,400 @@ fn has_human_delivery_channel(resp_json: &str) -> bool {
     let Ok(val) = serde_json::from_str::<Value>(resp_json) else {
         return false;
     };
+    if val.get("ok").and_then(|v| v.as_bool()) == Some(false) {
+        return false;
+    }
     let Some(arr) = val.get("delivered_via").and_then(|v| v.as_array()) else {
         return false;
     };
-    arr.iter()
-        .filter_map(|v| v.as_str())
-        .any(|ch| !ch.trim().is_empty() && !ch.eq_ignore_ascii_case("none"))
+    arr.iter().filter_map(|v| v.as_str()).any(|ch| {
+        let t = ch.trim();
+        !t.is_empty() && !t.eq_ignore_ascii_case("none") && !t.eq_ignore_ascii_case("gate_file")
+    })
+}
+
+fn compact_adb_version(raw: &str) -> String {
+    let joined: Vec<&str> = raw
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    if joined.is_empty() {
+        "unknown".to_string()
+    } else {
+        joined.join(" | ")
+    }
+}
+
+fn invalid_adb_override_remediation() -> &'static str {
+    if cfg!(target_os = "windows") {
+        "Unset or fix `DROIDDOM_ADB` first — PowerShell: `$env:DROIDDOM_ADB = $null` (persistent User env: `[Environment]::SetEnvironmentVariable('DROIDDOM_ADB', $null, 'User')`) | CMD: `set DROIDDOM_ADB=`"
+    } else {
+        "Unset or fix `DROIDDOM_ADB` first — shell: `unset DROIDDOM_ADB` (or `export DROIDDOM_ADB=/path/to/adb`)"
+    }
+}
+
+fn format_doctor_invalid_override_error(resolve_err: &str) -> String {
+    let remediation = invalid_adb_override_remediation();
+    if resolve_err.contains("$env:DROIDDOM_ADB") || resolve_err.contains("unset DROIDDOM_ADB") {
+        format!(
+            "Invalid explicit `DROIDDOM_ADB` override (refusing to auto-download managed ADB): {}",
+            resolve_err
+        )
+    } else {
+        format!(
+            "Invalid explicit `DROIDDOM_ADB` override (refusing to auto-download managed ADB): {}. {}",
+            resolve_err, remediation
+        )
+    }
+}
+
+fn rewrite_adb_hints_with_resolved_path(msg: &str, adb_path: &std::path::Path) -> String {
+    let quoted = format!("\"{}\"", adb_path.display());
+    msg.replace("`adb devices`", &format!("`{} devices`", quoted))
+        .replace(
+            "`adb kill-server && adb start-server`",
+            &format!("`{} kill-server && {} start-server`", quoted, quoted),
+        )
+}
+
+fn format_doctor_missing_adb_error(resolve_err: &str) -> String {
+    if resolve_err.contains("setup-adb")
+        && resolve_err.contains("doctor --fix")
+        && resolve_err.contains("DROIDDOM_ADB")
+    {
+        format!("ADB binary not found.\n{}", resolve_err)
+    } else {
+        format!(
+            "ADB binary not found ({}). Run `droiddom setup-adb` or `droiddom doctor --fix` to download official Platform-Tools automatically, or set `DROIDDOM_ADB=/path/to/adb`.",
+            resolve_err
+        )
+    }
+}
+
+#[derive(Debug, Clone)]
+struct DoctorAdbSummary {
+    path: PathBuf,
+    source: String,
+    version: String,
+    diagnostics: Vec<String>,
+}
+
+impl DoctorAdbSummary {
+    fn to_json(&self) -> Value {
+        json!({
+            "path": self.path.to_string_lossy(),
+            "source": self.source,
+            "version": self.version,
+            "diagnostics": self.diagnostics,
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+struct DoctorError {
+    code: &'static str,
+    message: String,
+    remediation: Option<String>,
+    host_only: bool,
+    adb: Option<DoctorAdbSummary>,
+    serial: Option<String>,
+    candidates: Vec<String>,
+}
+
+fn is_device_resolution_error_code(code: &str) -> bool {
+    matches!(
+        code,
+        "NO_ONLINE_DEVICE"
+            | "MULTIPLE_DEVICES"
+            | "DEVICE_UNAUTHORIZED"
+            | "DEVICE_OFFLINE"
+            | "INVALID_SERIAL"
+            | "DEVICE_NOT_FOUND"
+    )
+}
+
+fn format_doctor_error_json(err: &DoctorError) -> Value {
+    let mut map = serde_json::Map::new();
+    map.insert("ok".into(), json!(false));
+    map.insert("version".into(), json!(env!("CARGO_PKG_VERSION")));
+    map.insert("hostOnly".into(), json!(err.host_only));
+    if let Some(ref adb) = err.adb {
+        map.insert("adb".into(), adb.to_json());
+    }
+    if let Some(ref ser) = err.serial {
+        map.insert("serial".into(), json!(ser));
+    }
+    map.insert("errorCode".into(), json!(err.code));
+    map.insert("error".into(), json!(err.message));
+    if is_device_resolution_error_code(err.code) || !err.candidates.is_empty() {
+        map.insert("candidates".into(), json!(err.candidates));
+    }
+    if let Some(ref rem) = err.remediation {
+        map.insert("remediation".into(), json!(rem));
+    }
+    Value::Object(map)
+}
+
+fn verify_explicit_serial_in_adb_list(
+    target_serial: &str,
+    devices: &[adb::AdbDeviceInfo],
+) -> Result<(), ResolveSerialError> {
+    if let Some(found) = devices.iter().find(|d| d.serial == target_serial) {
+        return match found.state.as_str() {
+            "device" => Ok(()),
+            "unauthorized" => Err(ResolveSerialError {
+                code: "DEVICE_UNAUTHORIZED",
+                message: format!(
+                    "Device '{}' is unauthorized: unlock the phone and accept the 'Allow USB debugging' RSA prompt.",
+                    target_serial
+                ),
+                candidates: vec![target_serial.to_string()],
+            }),
+            "offline" => Err(ResolveSerialError {
+                code: "DEVICE_OFFLINE",
+                message: format!(
+                    "Device '{}' is offline: replug the USB cable or run `adb kill-server && adb start-server`.",
+                    target_serial
+                ),
+                candidates: vec![target_serial.to_string()],
+            }),
+            other => Err(ResolveSerialError {
+                code: "NO_ONLINE_DEVICE",
+                message: format!(
+                    "Device '{}' is not online (state: {}).",
+                    target_serial, other
+                ),
+                candidates: vec![target_serial.to_string()],
+            }),
+        };
+    }
+
+    let online_candidates: Vec<String> = devices
+        .iter()
+        .filter(|d| d.state == "device")
+        .map(|d| d.serial.clone())
+        .collect();
+    let message = if online_candidates.is_empty() {
+        format!(
+            "Requested device '{}' not found in `adb devices` (no online devices attached).",
+            target_serial
+        )
+    } else {
+        format!(
+            "Requested device '{}' not found in `adb devices` (online candidates: [{}]).",
+            target_serial,
+            online_candidates.join(", ")
+        )
+    };
+    Err(ResolveSerialError {
+        code: "DEVICE_NOT_FOUND",
+        message,
+        candidates: online_candidates,
+    })
+}
+
+fn format_doctor_device_resolution_error(
+    dev_err: ResolveSerialError,
+    adb_summary: &DoctorAdbSummary,
+) -> DoctorError {
+    let rewritten = rewrite_adb_hints_with_resolved_path(&dev_err.message, &adb_summary.path);
+    let full_err = if dev_err.code == "INVALID_SERIAL" {
+        rewritten
+    } else {
+        format!(
+            "{} (Resolved ADB is healthy at `{}` [{}]; pass `droiddom doctor --host-only` to verify host ADB without an attached phone.)",
+            rewritten,
+            adb_summary.path.display(),
+            adb_summary.source
+        )
+    };
+    DoctorError {
+        code: dev_err.code,
+        message: full_err,
+        remediation: None,
+        host_only: false,
+        adb: Some(adb_summary.clone()),
+        serial: None,
+        candidates: dev_err.candidates,
+    }
+}
+
+const BARE_CLI_LAUNCH_TIP: &str =
+    "Tip: run 'droiddom live' or double-click droiddom.exe to launch the 60fps desktop overlay.";
+
+/// Pure classifier for standalone Windows GUI / Explorer double-click launch vs CLI invocation.
+///
+/// - Any redirected stdout (`FILE_TYPE_PIPE = 0x0003`, `FILE_TYPE_DISK = 0x0001`) is ALWAYS
+///   treated as CLI so `droiddom | Out-String`, `droiddom > help.txt`, or headless piped runners
+///   never pop up a GUI window or block on `MessageBoxW`.
+/// - When stdout is unredirected (`FILE_TYPE_CHAR = 0x0002` or `FILE_TYPE_UNKNOWN = 0x0000`),
+///   `console_proc_count == 0` (no attached console / `GetConsoleWindow()` null detached launch)
+///   or `console_proc_count == 1` (sole owner of a fresh Explorer-allocated console) indicates
+///   a standalone GUI launch, whereas `console_proc_count >= 2` means `droiddom` was invoked
+///   from an interactive parent shell (CMD, PowerShell, Windows Terminal, SSH, CI).
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn should_treat_as_windows_gui_launch(console_proc_count: u32, stdout_file_type: u32) -> bool {
+    const WIN32_FILE_TYPE_UNKNOWN: u32 = 0x0000;
+    const WIN32_FILE_TYPE_CHAR: u32 = 0x0002;
+    let stdout_unredirected =
+        stdout_file_type == WIN32_FILE_TYPE_CHAR || stdout_file_type == WIN32_FILE_TYPE_UNKNOWN;
+    stdout_unredirected && console_proc_count <= 1
+}
+
+#[cfg(target_os = "windows")]
+mod win32_gui_launch {
+    use std::ffi::c_void;
+    use std::ptr::null_mut;
+
+    const STD_INPUT_HANDLE: u32 = (-10i32) as u32;
+    const STD_OUTPUT_HANDLE: u32 = (-11i32) as u32;
+    const STD_ERROR_HANDLE: u32 = (-12i32) as u32;
+    const FILE_TYPE_UNKNOWN: u32 = 0x0000;
+    const SW_HIDE: i32 = 0;
+
+    const MB_OK: u32 = 0x0000_0000;
+    const MB_YESNO: u32 = 0x0000_0004;
+    const MB_ICONERROR: u32 = 0x0000_0010;
+    const MB_ICONQUESTION: u32 = 0x0000_0020;
+    const MB_SETFOREGROUND: u32 = 0x0001_0000;
+    const IDYES: i32 = 6;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetConsoleWindow() -> *mut c_void;
+        fn GetConsoleProcessList(process_list: *mut u32, process_count: u32) -> u32;
+        fn FreeConsole() -> i32;
+        fn GetStdHandle(std_handle: u32) -> *mut c_void;
+        fn SetStdHandle(std_handle: u32, handle: *mut c_void) -> i32;
+        fn GetFileType(file: *mut c_void) -> u32;
+    }
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn ShowWindow(hwnd: *mut c_void, cmd_show: i32) -> i32;
+        fn MessageBoxW(hwnd: *mut c_void, text: *const u16, caption: *const u16, utype: u32)
+        -> i32;
+    }
+
+    fn encode_wide_nul(s: &str) -> Vec<u16> {
+        s.encode_utf16()
+            .filter(|&u| u != 0)
+            .chain(std::iter::once(0))
+            .collect()
+    }
+
+    pub(super) fn is_standalone_windows_gui_launch() -> bool {
+        // SAFETY: read-only Win32 console/handle inspection using valid stack storage.
+        unsafe {
+            let h_out = GetStdHandle(STD_OUTPUT_HANDLE);
+            let stdout_ft = if h_out.is_null() || (h_out as isize) == -1 {
+                FILE_TYPE_UNKNOWN
+            } else {
+                GetFileType(h_out)
+            };
+            let mut pids = [0u32; 4];
+            let proc_count = GetConsoleProcessList(pids.as_mut_ptr(), pids.len() as u32);
+            let _console_hwnd = GetConsoleWindow();
+            super::should_treat_as_windows_gui_launch(proc_count, stdout_ft)
+        }
+    }
+
+    pub(super) fn detach_standalone_console() {
+        // SAFETY: hides and detaches the sole Explorer-allocated console window, then clears std
+        // handles to NULL so closed console handle integers cannot collide with future sockets/files.
+        unsafe {
+            let hwnd = GetConsoleWindow();
+            if !hwnd.is_null() {
+                let _ = ShowWindow(hwnd, SW_HIDE);
+            }
+            let _ = FreeConsole();
+            let _ = SetStdHandle(STD_INPUT_HANDLE, null_mut());
+            let _ = SetStdHandle(STD_OUTPUT_HANDLE, null_mut());
+            let _ = SetStdHandle(STD_ERROR_HANDLE, null_mut());
+        }
+    }
+
+    pub(super) fn confirm_yes_no(caption: &str, text: &str) -> bool {
+        let cap_w = encode_wide_nul(caption);
+        let txt_w = encode_wide_nul(text);
+        // SAFETY: `cap_w` and `txt_w` are NUL-terminated UTF-16 buffers outliving the modal call.
+        let res = unsafe {
+            MessageBoxW(
+                null_mut(),
+                txt_w.as_ptr(),
+                cap_w.as_ptr(),
+                MB_YESNO | MB_ICONQUESTION | MB_SETFOREGROUND,
+            )
+        };
+        res == IDYES
+    }
+
+    pub(super) fn show_error(caption: &str, text: &str) {
+        let cap_w = encode_wide_nul(caption);
+        let txt_w = encode_wide_nul(text);
+        // SAFETY: `cap_w` and `txt_w` are NUL-terminated UTF-16 buffers outliving the modal call.
+        let _ = unsafe {
+            MessageBoxW(
+                null_mut(),
+                txt_w.as_ptr(),
+                cap_w.as_ptr(),
+                MB_OK | MB_ICONERROR | MB_SETFOREGROUND,
+            )
+        };
+    }
+}
+
+fn is_standalone_windows_gui_launch() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        win32_gui_launch::is_standalone_windows_gui_launch()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn run_standalone_windows_gui_launch(
+    serial: Option<&str>,
+    privilege: PrivilegeMode,
+) -> Result<(), String> {
+    win32_gui_launch::detach_standalone_console();
+
+    if let Err(err) = adb_ops::resolve_adb_binary() {
+        if adb_ops::is_invalid_adb_override_err(&err) {
+            let msg = format_doctor_invalid_override_error(&err);
+            win32_gui_launch::show_error("DroidDOM - Invalid DROIDDOM_ADB Override", &msg);
+            std::process::exit(1);
+        }
+
+        let prompt = concat!(
+            "Android Platform-Tools (adb.exe) was not found on this PC.\n\n",
+            "Download and install official Google Platform-Tools (~7 MB over HTTPS) ",
+            "into your managed DroidDOM folder right now?"
+        );
+        if win32_gui_launch::confirm_yes_no("DroidDOM - Install Android Platform-Tools?", prompt) {
+            if let Err(dl_err) = adb_ops::install_managed_adb(None, None, false, false) {
+                let fail_msg = format!(
+                    "Failed to download official Google Platform-Tools:\n\n{}\n\nYou can also run `droiddom setup-adb` in a terminal or set `DROIDDOM_ADB` to an existing adb.exe.",
+                    dl_err
+                );
+                win32_gui_launch::show_error("DroidDOM - ADB Download Failed", &fail_msg);
+                std::process::exit(1);
+            }
+        } else {
+            std::process::exit(0);
+        }
+    }
+
+    if let Err(err) = live::run_live_server_with_parent(serial, privilege, 0, true, true, None) {
+        win32_gui_launch::show_error("DroidDOM - Overlay Launch Error", &err);
+        std::process::exit(1);
+    }
+
+    Ok(())
 }
 
 fn main() {
@@ -616,18 +1039,81 @@ fn run() -> Result<(), String> {
     let cli = Cli::parse();
     let ui_mode = resolve_ui_mode(&cli)?;
 
-    match cli.command {
+    let Some(command) = cli.command else {
+        if is_standalone_windows_gui_launch() {
+            #[cfg(target_os = "windows")]
+            {
+                return run_standalone_windows_gui_launch(cli.serial.as_deref(), cli.privilege);
+            }
+        }
+        let mut cmd = <Cli as CommandFactory>::command();
+        let _ = cmd.print_help();
+        println!("\n{}", BARE_CLI_LAUNCH_TIP);
+        return Ok(());
+    };
+
+    match command {
         Commands::Mode { action } => match action {
             ModeCmd::Headless => {
                 let serial = resolve_serial(cli.serial.as_deref())?;
-                let stopped_port = live::stop_background_visual_deck(Some(&serial))?;
+                let stop_val = live::stop_background_visual_deck_for_agent(Some(&serial), None)?;
+                let status = stop_val
+                    .get("status")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("absent");
+                if status != "stopped" && status != "absent" {
+                    return Err(format!(
+                        "Failed to confirm Visual Mirror shutdown on {} (status={})",
+                        serial, status
+                    ));
+                }
+                let stopped_port = stop_val
+                    .get("port")
+                    .and_then(|v| v.as_u64())
+                    .and_then(|p| u16::try_from(p).ok());
+                let mut display_restored =
+                    stop_val.get("displayRestored").and_then(|v| v.as_bool());
+                let mut fallback_restored = false;
+                if display_restored == Some(false) {
+                    match fleet::try_direct_display_restore(&serial, cli.privilege) {
+                        Ok(()) => {
+                            eprintln!(
+                                "[DroidDOM Mode] ! Visual Mirror on {} reported displayRestored=false; recovered physical display directly via daemon.",
+                                serial
+                            );
+                            display_restored = Some(true);
+                            fallback_restored = true;
+                        }
+                        Err(restore_err) => {
+                            let msg = format!(
+                                "Visual Mirror on {} closed, but physical display power could NOT be restored (displayRestored=false; direct fallback failed: {}). On-device 120s black-screen watchdog remains active; run `droiddom -s {} screen-power on` or press the hardware Power button.",
+                                serial, restore_err, serial
+                            );
+                            eprintln!("[DroidDOM WARNING] {}", msg);
+                            return Err(msg);
+                        }
+                    }
+                }
                 // Keep the sub-10ms DOM daemon warm on device
                 let _ = DaemonClient::connect_or_spawn(Some(&serial), cli.privilege)?;
-                if let Some(p) = stopped_port {
-                    println!(
-                        "[DroidDOM Mode] Switched {} -> HEADLESS (closed Visual Mirror on :{}, 0% video overhead, <15ms DOM bridge active)",
-                        serial, p
-                    );
+                if status == "stopped" {
+                    let restore_note = if fallback_restored {
+                        ", display restored via fallback"
+                    } else if display_restored == Some(true) {
+                        ", display restored"
+                    } else {
+                        ""
+                    };
+                    match stopped_port {
+                        Some(p) => println!(
+                            "[DroidDOM Mode] Switched {} -> HEADLESS (closed Visual Mirror on :{}{}, 0% video overhead, <15ms DOM bridge active)",
+                            serial, p, restore_note
+                        ),
+                        None => println!(
+                            "[DroidDOM Mode] Switched {} -> HEADLESS (closed Visual Mirror{}, 0% video overhead, <15ms DOM bridge active)",
+                            serial, restore_note
+                        ),
+                    }
                 } else {
                     println!(
                         "[DroidDOM Mode] {} is running in HEADLESS mode (0% video overhead, <15ms DOM bridge active)",
@@ -772,7 +1258,7 @@ fn run() -> Result<(), String> {
             let resp = live::set_live_control_state(Some(&serial), port, "handoff", &reason)?;
             if !has_human_delivery_channel(&resp) {
                 return Err(format!(
-                    "Handoff gate set on {}, but no human notification channel (Visual Deck overlay or Android notification) could be reached. Open the overlay (`droiddom -s {} mode visual`) or notify the user directly to run `droiddom -s {} resume`. Raw status: {}",
+                    "[DROID_HANDOFF_UNDELIVERED] Handoff gate set on {}, but no human notification channel (Visual Deck overlay, active browser viewer, or Android notification) could be reached (delivered_via=[\"none\"]). Open the overlay (`droiddom -s {} mode visual`) or notify the user directly to run `droiddom -s {} resume`. Raw status: {}",
                     serial, serial, serial, resp
                 ));
             }
@@ -801,12 +1287,99 @@ fn run() -> Result<(), String> {
 
         Commands::Stop => {
             let serial = resolve_serial(cli.serial.as_deref())?;
-            let _ = live::stop_background_visual_deck(Some(&serial));
-            let s = stop_daemon(Some(&serial))?;
-            println!(
-                "[DroidDOM] Stopped resident daemon and visual mirror on {}",
-                s
-            );
+            let mut errs = Vec::new();
+            let mut deck_note = String::new();
+            let mut display_restored: Option<bool> = None;
+            let mut stopped_port: Option<u64> = None;
+            match live::stop_background_visual_deck_for_agent(Some(&serial), None) {
+                Ok(val) => {
+                    let status = val
+                        .get("status")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("absent");
+                    stopped_port = val.get("port").and_then(|v| v.as_u64());
+                    display_restored = val.get("displayRestored").and_then(|v| v.as_bool());
+                    if status == "stopped" {
+                        deck_note = match (stopped_port, display_restored) {
+                            (Some(p), Some(true)) => {
+                                format!(" and visual mirror (:{} , display restored)", p)
+                            }
+                            (Some(p), _) => format!(" and visual mirror (:{})", p),
+                            (None, Some(true)) => " and visual mirror (display restored)".into(),
+                            (None, _) => " and visual mirror".into(),
+                        };
+                    } else if status != "absent" {
+                        errs.push(format!("visual mirror did not stop cleanly ({})", status));
+                    }
+                }
+                Err(e) if e.contains("DROID_USER_IN_CONTROL") || e.contains("HUMAN_IN_CONTROL") => {
+                    match live::stop_background_visual_deck(Some(&serial)) {
+                        Ok(Some(p)) => {
+                            stopped_port = Some(p as u64);
+                            deck_note = format!(" and visual mirror (:{})", p);
+                        }
+                        Ok(None) => {}
+                        Err(e2) => {
+                            if e2.contains("displayRestored=false")
+                                || (e2.to_ascii_lowercase().contains("display")
+                                    && e2.to_ascii_lowercase().contains("restor"))
+                            {
+                                display_restored = Some(false);
+                            }
+                            errs.push(format!("visual mirror: {}", e2));
+                        }
+                    }
+                }
+                Err(e) => errs.push(format!("visual mirror: {}", e)),
+            }
+
+            let mut should_stop_daemon = true;
+            if display_restored == Some(false) {
+                match fleet::try_direct_display_restore(&serial, cli.privilege) {
+                    Ok(()) => {
+                        eprintln!(
+                            "[DroidDOM Warning] Visual mirror on {} reported displayRestored=false; recovered physical display via direct `screen_power on` before daemon stop.",
+                            serial
+                        );
+                        deck_note = match stopped_port {
+                            Some(p) => format!(
+                                " and visual mirror (:{} , display restored via fallback)",
+                                p
+                            ),
+                            None => " and visual mirror (display restored via fallback)".into(),
+                        };
+                    }
+                    Err(restore_err) => {
+                        should_stop_daemon = false;
+                        let warn_msg = format!(
+                            "physical display power was NOT restored (displayRestored=false; direct fallback failed: {}); preserved on-device micro-agent (did NOT pkill) so its 120s watchdog can auto-restore the screen. Recovery: run `droiddom -s {} screen-power on` or press the hardware Power button",
+                            restore_err, serial
+                        );
+                        eprintln!("[DroidDOM WARNING] {}: {}", serial, warn_msg);
+                        errs.push(warn_msg);
+                    }
+                }
+            }
+
+            let s = if should_stop_daemon {
+                match stop_daemon(Some(&serial)) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        errs.push(format!("daemon: {}", e));
+                        serial
+                    }
+                }
+            } else {
+                serial
+            };
+            if !errs.is_empty() {
+                return Err(format!(
+                    "Stop on {} reported errors: {}",
+                    s,
+                    errs.join("; ")
+                ));
+            }
+            println!("[DroidDOM] Stopped resident daemon{} on {}", deck_note, s);
         }
 
         Commands::Mcp { port } => match port {
@@ -1005,6 +1578,11 @@ fn run() -> Result<(), String> {
                     }
                 }
             }
+            WifiCmd::Disable => {
+                let serial = resolve_serial(cli.serial.as_deref())?;
+                prepare_ui_gate(&serial, cli.privilege, ui_mode, true)?;
+                println!("{}", adb_ops::wifi_disable_device_tcpip(&serial)?);
+            }
             WifiCmd::Ip => {
                 let serial = resolve_serial(cli.serial.as_deref())?;
                 prepare_ui_gate(&serial, cli.privilege, ui_mode, true)?;
@@ -1049,48 +1627,372 @@ fn run() -> Result<(), String> {
             }
         }
 
-        Commands::Doctor { fix_oem } => {
-            let serial = resolve_serial(cli.serial.as_deref())?;
-            let flavor = probe_root_flavor(&serial);
-            if fix_oem {
-                let applied = apply_oem_fleet_tuning(&serial, flavor)?;
-                for item in applied {
-                    println!("[OEM Fleet Tuner] ✓ {}", item);
+        Commands::SetupAdb {
+            url,
+            sha256,
+            allow_insecure_http,
+            force,
+        } => {
+            let res = adb_ops::install_managed_adb(
+                url.as_deref(),
+                sha256.as_deref(),
+                allow_insecure_http,
+                force,
+            )?;
+            let ver = match adb_ops::adb_version_string(&res.path) {
+                Ok(v) => compact_adb_version(&v),
+                Err(e) => format!("unavailable ({})", e),
+            };
+            println!(
+                "[DroidDOM Setup-ADB] Installed managed ADB -> {} (source: {})",
+                res.path.display(),
+                res.source
+            );
+            println!("ADB Version : {}", ver);
+            println!("Managed Dir : {}", adb_ops::managed_adb_dir().display());
+            println!(
+                "Note        : System ADB (`PATH` / Android SDK) still takes priority when present to prevent adb server version conflicts. Set `DROIDDOM_ADB=/path/to/adb` to override explicitly, or pass `--url <HTTPS_OR_LOCAL_ZIP> --sha256 <HEX>` for verified mirrors/offline installs."
+            );
+        }
+
+        Commands::Doctor {
+            fix_oem,
+            fix,
+            host_only,
+            json: as_json,
+        } => {
+            let emit_doctor_err = |doc_err: DoctorError| -> Result<(), String> {
+                if as_json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&format_doctor_error_json(&doc_err))
+                            .unwrap_or_default()
+                    );
+                }
+                Err(doc_err.message)
+            };
+
+            let (adb_res, adb_diags) = match adb_ops::resolve_adb_binary_with_diagnostics() {
+                Ok(pair) => pair,
+                Err(err) => {
+                    if adb_ops::is_invalid_adb_override_err(&err) {
+                        let msg = format_doctor_invalid_override_error(&err);
+                        return emit_doctor_err(DoctorError {
+                            code: "INVALID_ADB_OVERRIDE",
+                            message: msg,
+                            remediation: Some(invalid_adb_override_remediation().to_string()),
+                            host_only,
+                            adb: None,
+                            serial: None,
+                            candidates: Vec::new(),
+                        });
+                    }
+                    if fix {
+                        if !as_json {
+                            println!(
+                                "[DroidDOM Doctor] ADB not found ({}); installing managed ADB (`--fix`)...",
+                                err
+                            );
+                        }
+                        if let Err(install_err) =
+                            adb_ops::install_managed_adb(None, None, false, false)
+                        {
+                            return emit_doctor_err(DoctorError {
+                                code: "ADB_INSTALL_FAILED",
+                                message: format!(
+                                    "Failed installing managed ADB (`--fix`): {}",
+                                    install_err
+                                ),
+                                remediation: None,
+                                host_only,
+                                adb: None,
+                                serial: None,
+                                candidates: Vec::new(),
+                            });
+                        }
+                        match adb_ops::resolve_adb_binary_with_diagnostics() {
+                            Ok(pair) => pair,
+                            Err(re_err) => {
+                                return emit_doctor_err(DoctorError {
+                                    code: "ADB_INSTALL_FAILED",
+                                    message: format!(
+                                        "Managed ADB was installed, but resolution still failed: {}",
+                                        re_err
+                                    ),
+                                    remediation: None,
+                                    host_only,
+                                    adb: None,
+                                    serial: None,
+                                    candidates: Vec::new(),
+                                });
+                            }
+                        }
+                    } else {
+                        let msg = format_doctor_missing_adb_error(&err);
+                        return emit_doctor_err(DoctorError {
+                            code: "ADB_NOT_FOUND",
+                            message: msg,
+                            remediation: None,
+                            host_only,
+                            adb: None,
+                            serial: None,
+                            candidates: Vec::new(),
+                        });
+                    }
+                }
+            };
+
+            let adb_ver_res = adb_ops::adb_version_string(&adb_res.path);
+            let adb_ver = match &adb_ver_res {
+                Ok(v) => compact_adb_version(v),
+                Err(e) => format!("unavailable ({})", e),
+            };
+            let adb_summary = DoctorAdbSummary {
+                path: adb_res.path.clone(),
+                source: adb_res.source.clone(),
+                version: adb_ver.clone(),
+                diagnostics: adb_diags.clone(),
+            };
+            if let Err(ver_err) = &adb_ver_res {
+                let msg = format!(
+                    "Resolved ADB at {} (source: {}) failed version probe: {}",
+                    adb_res.path.display(),
+                    adb_res.source,
+                    ver_err
+                );
+                return emit_doctor_err(DoctorError {
+                    code: "ADB_PROBE_FAILED",
+                    message: msg,
+                    remediation: None,
+                    host_only,
+                    adb: Some(adb_summary),
+                    serial: None,
+                    candidates: Vec::new(),
+                });
+            }
+
+            if host_only {
+                if as_json {
+                    let payload = json!({
+                        "ok": true,
+                        "version": env!("CARGO_PKG_VERSION"),
+                        "hostOnly": true,
+                        "adb": adb_summary.to_json(),
+                    });
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?
+                    );
+                } else {
+                    println!(concat!(
+                        "=== DroidDOM v",
+                        env!("CARGO_PKG_VERSION"),
+                        " Host ADB Doctor (--host-only) ==="
+                    ));
+                    println!(
+                        "ADB Binary      : {} (source: {})",
+                        adb_res.path.display(),
+                        adb_res.source
+                    );
+                    println!("ADB Version     : {}", adb_ver);
+                    for diag in &adb_diags {
+                        println!("ADB Diagnostic  : {}", diag);
+                    }
+                    println!(
+                        "Device Check    : skipped (--host-only; run `\"{}\" devices` to inspect attached phones)",
+                        adb_res.path.display()
+                    );
+                }
+                return Ok(());
+            }
+
+            if !as_json {
+                println!(concat!(
+                    "=== DroidDOM v",
+                    env!("CARGO_PKG_VERSION"),
+                    " Android 10-17 & Multi-ROM Doctor ==="
+                ));
+                println!(
+                    "ADB Binary      : {} (source: {})",
+                    adb_res.path.display(),
+                    adb_res.source
+                );
+                println!("ADB Version     : {}", adb_ver);
+                for diag in &adb_diags {
+                    println!("ADB Diagnostic  : {}", diag);
                 }
             }
+
+            let explicit_serial_requested =
+                cli.serial.as_deref().is_some_and(|s| !s.trim().is_empty())
+                    || std::env::var("DROIDDOM_SERIAL")
+                        .ok()
+                        .is_some_and(|s| !s.trim().is_empty());
+
+            let serial = match resolve_serial_detailed(cli.serial.as_deref()) {
+                Ok(s) => {
+                    if explicit_serial_requested {
+                        match adb::list_adb_devices_detailed(false) {
+                            Ok(devs) => {
+                                if let Err(dev_err) = verify_explicit_serial_in_adb_list(&s, &devs)
+                                {
+                                    return emit_doctor_err(format_doctor_device_resolution_error(
+                                        dev_err,
+                                        &adb_summary,
+                                    ));
+                                }
+                            }
+                            Err(list_err) => {
+                                return emit_doctor_err(DoctorError {
+                                    code: "ADB_PROBE_FAILED",
+                                    message: list_err,
+                                    remediation: None,
+                                    host_only: false,
+                                    adb: Some(adb_summary),
+                                    serial: Some(s),
+                                    candidates: Vec::new(),
+                                });
+                            }
+                        }
+                    }
+                    s
+                }
+                Err(dev_err) => {
+                    return emit_doctor_err(format_doctor_device_resolution_error(
+                        dev_err,
+                        &adb_summary,
+                    ));
+                }
+            };
+
+            let flavor = probe_root_flavor(&serial);
+            let mut oem_applied = Vec::new();
+            if fix_oem {
+                match apply_oem_fleet_tuning(&serial, flavor) {
+                    Ok(applied) => {
+                        if !as_json {
+                            for item in &applied {
+                                println!("[OEM Fleet Tuner] ✓ {}", item);
+                            }
+                        }
+                        oem_applied = applied;
+                    }
+                    Err(oem_err) => {
+                        return emit_doctor_err(DoctorError {
+                            code: "OEM_TUNING_FAILED",
+                            message: oem_err,
+                            remediation: None,
+                            host_only: false,
+                            adb: Some(adb_summary),
+                            serial: Some(serial),
+                            candidates: Vec::new(),
+                        });
+                    }
+                }
+            }
+
             let t0 = Instant::now();
-            let mut client = DaemonClient::connect_or_spawn(Some(&serial), cli.privilege)?;
-            let info_json = client.request("info")?;
-            mcp::check_daemon_action_ok(&info_json, "cli")?;
+            let mut client = match DaemonClient::connect_or_spawn(Some(&serial), cli.privilege) {
+                Ok(c) => c,
+                Err(conn_err) => {
+                    return emit_doctor_err(DoctorError {
+                        code: "DAEMON_CONNECT_FAILED",
+                        message: conn_err,
+                        remediation: None,
+                        host_only: false,
+                        adb: Some(adb_summary),
+                        serial: Some(serial),
+                        candidates: Vec::new(),
+                    });
+                }
+            };
+            let info_json = match client.request("info") {
+                Ok(raw) => raw,
+                Err(info_err) => {
+                    return emit_doctor_err(DoctorError {
+                        code: "DAEMON_INFO_FAILED",
+                        message: info_err,
+                        remediation: None,
+                        host_only: false,
+                        adb: Some(adb_summary),
+                        serial: Some(serial),
+                        candidates: Vec::new(),
+                    });
+                }
+            };
+            let info_val = match mcp::check_daemon_action_ok(&info_json, "cli") {
+                Ok(val) => val,
+                Err(info_err) => {
+                    return emit_doctor_err(DoctorError {
+                        code: "DAEMON_INFO_FAILED",
+                        message: info_err,
+                        remediation: None,
+                        host_only: false,
+                        adb: Some(adb_summary),
+                        serial: Some(serial),
+                        candidates: Vec::new(),
+                    });
+                }
+            };
             let connect_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
             let t_warm = Instant::now();
-            client.ping()?;
+            if let Err(ping_err) = client.ping() {
+                return emit_doctor_err(DoctorError {
+                    code: "DAEMON_PING_FAILED",
+                    message: ping_err,
+                    remediation: None,
+                    host_only: false,
+                    adb: Some(adb_summary),
+                    serial: Some(serial),
+                    candidates: Vec::new(),
+                });
+            }
             let warm_ping_ms = t_warm.elapsed().as_secs_f64() * 1000.0;
-            let active_mode = if live::query_visual_deck_url(&serial).is_some() {
+            // Read-only active probe (ZERO boot-nonce consumption!) (`X-BUG-P1-18`)
+            let active_mode = if live::is_visual_deck_active(Some(&serial)).is_some() {
                 "VISUAL (60fps Live Mirror Active)"
             } else {
                 "HEADLESS (Zero-UI Sub-10ms Bridge)"
             };
             let ctrl = live::get_live_control_state(&serial);
 
-            println!(concat!(
-                "=== DroidDOM v",
-                env!("CARGO_PKG_VERSION"),
-                " Android 10-17 & Multi-ROM Doctor ==="
-            ));
-            println!("Device Serial   : {}", serial);
-            println!("Session Mode    : {} | Control: {}", active_mode, ctrl.mode);
-            println!("Privilege Flavor: {}", client.flavor.label());
-            println!(
-                "Forwarded Port  : 127.0.0.1:{} -> device 127.0.0.1:27918 (+27919 H.264)",
-                client.port
-            );
-            println!(
-                "Boot/Connect RTT: {:.2} ms (Warm Socket Ping: {:.2} ms)",
-                connect_ms, warm_ping_ms
-            );
-            println!("Daemon Telemetry: {}", info_json);
+            if as_json {
+                let payload = json!({
+                    "ok": true,
+                    "version": env!("CARGO_PKG_VERSION"),
+                    "hostOnly": false,
+                    "adb": adb_summary.to_json(),
+                    "device": {
+                        "serial": serial,
+                        "sessionMode": active_mode,
+                        "controlMode": ctrl.mode,
+                        "privilegeFlavor": client.flavor.label(),
+                        "forwardedPort": client.port,
+                        "connectRttMs": connect_ms,
+                        "warmPingMs": warm_ping_ms,
+                        "oemTuned": oem_applied,
+                        "telemetry": info_val,
+                    }
+                });
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?
+                );
+            } else {
+                println!("Device Serial   : {}", serial);
+                println!("Session Mode    : {} | Control: {}", active_mode, ctrl.mode);
+                println!("Privilege Flavor: {}", client.flavor.label());
+                println!(
+                    "Forwarded Port  : 127.0.0.1:{} -> device 127.0.0.1:27918 (+27919 H.264)",
+                    client.port
+                );
+                println!(
+                    "Boot/Connect RTT: {:.2} ms (Warm Socket Ping: {:.2} ms)",
+                    connect_ms, warm_ping_ms
+                );
+                println!("Daemon Telemetry: {}", info_json);
+            }
         }
 
         Commands::Devices { json: as_json } => {
@@ -1425,12 +2327,20 @@ fn run() -> Result<(), String> {
                 let mut failures = Vec::new();
                 for o in &outcomes {
                     if o.ok {
+                        let restore_note = if o.display_restored == Some(true) {
+                            ", display restored"
+                        } else {
+                            ""
+                        };
                         match o.stopped_visual_port {
                             Some(p) => println!(
-                                "[DroidDOM Fleet] ✓ Stopped daemon & visual mirror (:{}) on {}",
-                                p, o.serial
+                                "[DroidDOM Fleet] ✓ Stopped daemon & visual mirror (:{}{}) on {}",
+                                p, restore_note, o.serial
                             ),
-                            None => println!("[DroidDOM Fleet] ✓ Stopped daemon on {}", o.serial),
+                            None => println!(
+                                "[DroidDOM Fleet] ✓ Stopped daemon{} on {}",
+                                restore_note, o.serial
+                            ),
                         }
                     } else {
                         let msg = o.error.as_deref().unwrap_or("unknown error");
@@ -1546,6 +2456,7 @@ fn run() -> Result<(), String> {
                         "",
                     )?;
                     check_cdp_response_ok(&clr)?;
+                    live::enforce_live_control_gate(&client.serial)?;
                 }
                 let raw = cdp::fill_css_selector_in_target(
                     &client.serial,
@@ -1564,6 +2475,7 @@ fn run() -> Result<(), String> {
                     };
                     let clr_raw = client.request(&clr_cmd)?;
                     mcp::check_daemon_action_ok(&clr_raw, "cli")?;
+                    live::enforce_live_control_gate(&client.serial)?;
                 }
                 let b64 = adb_ops::base64_encode(text.as_bytes());
                 let cmd = if state.snapshot_epoch > 0 {
@@ -1577,6 +2489,8 @@ fn run() -> Result<(), String> {
             };
 
             if submit {
+                // Re-verify human takeover gate immediately before Enter submit (`X-BUG-P1-05`)
+                live::enforce_live_control_gate(&client.serial)?;
                 let sub_raw = client.request("key\t66")?;
                 mcp::check_daemon_action_ok(&sub_raw, "cli")?;
             }
@@ -1732,7 +2646,8 @@ fn run() -> Result<(), String> {
         Commands::Bench { iterations, force } => {
             let serial = resolve_serial(cli.serial.as_deref())?;
             let iterations = iterations.max(1);
-            let deck_active = live::query_visual_deck_url(&serial).is_some();
+            // Read-only active probe (ZERO boot-nonce consumption!) (`X-BUG-P1-18`)
+            let deck_active = live::is_visual_deck_active(Some(&serial)).is_some();
             let ctrl = live::get_live_control_state(&serial);
             if !force && (deck_active || ctrl.mode != "agent") {
                 return Err(format!(
@@ -1843,7 +2758,49 @@ fn run() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use clap::CommandFactory;
+
+    #[test]
+    fn test_cli_bare_launch_and_live_parsing() {
+        <Cli as CommandFactory>::command().debug_assert();
+
+        let bare = Cli::try_parse_from(["droiddom"]).expect("parse bare droiddom");
+        assert!(bare.command.is_none());
+        assert!(bare.serial.is_none());
+
+        let bare_with_serial = Cli::try_parse_from(["droiddom", "-s", "7582f0ad"])
+            .expect("parse bare droiddom with --serial");
+        assert!(bare_with_serial.command.is_none());
+        assert_eq!(bare_with_serial.serial.as_deref(), Some("7582f0ad"));
+
+        let live_cmd = Cli::try_parse_from(["droiddom", "live"]).expect("parse droiddom live");
+        match live_cmd.command {
+            Some(Commands::Live {
+                port,
+                no_open,
+                no_wake,
+                parent_pid,
+            }) => {
+                assert_eq!(port, 0);
+                assert!(!no_open);
+                assert!(!no_wake);
+                assert!(parent_pid.is_none());
+            }
+            _ => panic!("expected Some(Commands::Live)"),
+        }
+
+        // Detached GUI (0 console procs, unknown handle) & Explorer double-click (1 proc, char tty)
+        assert!(should_treat_as_windows_gui_launch(0, 0x0000));
+        assert!(should_treat_as_windows_gui_launch(1, 0x0002));
+
+        // Piped or file-redirected stdout must NEVER trigger GUI launch even with 0 or 1 console proc
+        assert!(!should_treat_as_windows_gui_launch(0, 0x0003));
+        assert!(!should_treat_as_windows_gui_launch(1, 0x0003));
+        assert!(!should_treat_as_windows_gui_launch(1, 0x0001));
+
+        // Interactive shell (>= 2 processes sharing console) must print CLI help
+        assert!(!should_treat_as_windows_gui_launch(2, 0x0002));
+        assert!(!should_treat_as_windows_gui_launch(24, 0x0003));
+    }
 
     #[test]
     fn test_cli_debug_assert_and_screen_power_rotate_parsing() {
@@ -1853,7 +2810,7 @@ mod tests {
             .expect("parse screen-power off");
         assert_eq!(sp.serial.as_deref(), Some("7582f0ad"));
         match sp.command {
-            Commands::ScreenPower { state } => assert_eq!(state, "off"),
+            Some(Commands::ScreenPower { state }) => assert_eq!(state, "off"),
             _ => panic!("expected Commands::ScreenPower"),
         }
 
@@ -1862,7 +2819,7 @@ mod tests {
                 .expect("parse screen-power with global --mode");
         assert_eq!(sp_with_mode.mode, UiMode::Headless);
         match sp_with_mode.command {
-            Commands::ScreenPower { state } => assert_eq!(state, "on"),
+            Some(Commands::ScreenPower { state }) => assert_eq!(state, "on"),
             _ => panic!("expected Commands::ScreenPower"),
         }
 
@@ -1870,22 +2827,22 @@ mod tests {
             .expect("parse rotate auto");
         assert_eq!(rot_auto.serial.as_deref(), Some("7582f0ad"));
         match rot_auto.command {
-            Commands::Rotate { orientation } => assert_eq!(orientation, "auto"),
+            Some(Commands::Rotate { orientation }) => assert_eq!(orientation, "auto"),
             _ => panic!("expected Commands::Rotate"),
         }
 
         let rot_default = Cli::try_parse_from(["droiddom", "rotate"]).expect("parse rotate");
         match rot_default.command {
-            Commands::Rotate { orientation } => assert_eq!(orientation, "toggle"),
+            Some(Commands::Rotate { orientation }) => assert_eq!(orientation, "toggle"),
             _ => panic!("expected Commands::Rotate"),
         }
 
         let disc_hp = Cli::try_parse_from(["droiddom", "wifi", "disconnect", "192.168.1.50:5555"])
             .expect("parse wifi disconnect host_port");
         match disc_hp.command {
-            Commands::Wifi {
+            Some(Commands::Wifi {
                 action: WifiCmd::Disconnect { host_port, all },
-            } => {
+            }) => {
                 assert_eq!(host_port.as_deref(), Some("192.168.1.50:5555"));
                 assert!(!all);
             }
@@ -1895,9 +2852,9 @@ mod tests {
         let disc_all = Cli::try_parse_from(["droiddom", "wifi", "disconnect", "--all"])
             .expect("parse wifi disconnect --all");
         match disc_all.command {
-            Commands::Wifi {
+            Some(Commands::Wifi {
                 action: WifiCmd::Disconnect { host_port, all },
-            } => {
+            }) => {
                 assert!(host_port.is_none());
                 assert!(all);
             }
@@ -1914,5 +2871,286 @@ mod tests {
             ])
             .is_err()
         );
+    }
+
+    #[test]
+    fn test_cli_setup_adb_and_doctor_flags() {
+        <Cli as CommandFactory>::command().debug_assert();
+
+        let setup_default =
+            Cli::try_parse_from(["droiddom", "setup-adb"]).expect("parse setup-adb");
+        match setup_default.command {
+            Some(Commands::SetupAdb {
+                url,
+                sha256,
+                allow_insecure_http,
+                force,
+            }) => {
+                assert!(url.is_none());
+                assert!(sha256.is_none());
+                assert!(!allow_insecure_http);
+                assert!(!force);
+            }
+            _ => panic!("expected Commands::SetupAdb"),
+        }
+
+        let setup_custom = Cli::try_parse_from([
+            "droiddom",
+            "setup-adb",
+            "--url",
+            "https://mirror.example.com/platform-tools.zip",
+            "--sha256",
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "--allow-insecure-http",
+            "--force",
+        ])
+        .expect("parse setup-adb --url --sha256 --allow-insecure-http --force");
+        match setup_custom.command {
+            Some(Commands::SetupAdb {
+                url,
+                sha256,
+                allow_insecure_http,
+                force,
+            }) => {
+                assert_eq!(
+                    url.as_deref(),
+                    Some("https://mirror.example.com/platform-tools.zip")
+                );
+                assert_eq!(
+                    sha256.as_deref(),
+                    Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+                );
+                assert!(allow_insecure_http);
+                assert!(force);
+            }
+            _ => panic!("expected Commands::SetupAdb"),
+        }
+
+        let doc_default = Cli::try_parse_from(["droiddom", "doctor"]).expect("parse doctor");
+        match doc_default.command {
+            Some(Commands::Doctor {
+                fix_oem,
+                fix,
+                host_only,
+                json,
+            }) => {
+                assert!(!fix_oem);
+                assert!(!fix);
+                assert!(!host_only);
+                assert!(!json);
+            }
+            _ => panic!("expected Commands::Doctor"),
+        }
+
+        let doc_fix =
+            Cli::try_parse_from(["droiddom", "doctor", "--fix"]).expect("parse doctor --fix");
+        match doc_fix.command {
+            Some(Commands::Doctor {
+                fix_oem,
+                fix,
+                host_only,
+                json,
+            }) => {
+                assert!(!fix_oem);
+                assert!(fix);
+                assert!(!host_only);
+                assert!(!json);
+            }
+            _ => panic!("expected Commands::Doctor"),
+        }
+
+        let doc_alias = Cli::try_parse_from(["droiddom", "doctor", "--install-adb"])
+            .expect("parse doctor --install-adb");
+        match doc_alias.command {
+            Some(Commands::Doctor {
+                fix_oem,
+                fix,
+                host_only,
+                json,
+            }) => {
+                assert!(!fix_oem);
+                assert!(fix);
+                assert!(!host_only);
+                assert!(!json);
+            }
+            _ => panic!("expected Commands::Doctor"),
+        }
+
+        let doc_both = Cli::try_parse_from([
+            "droiddom",
+            "doctor",
+            "--fix",
+            "--fix-oem",
+            "--host-only",
+            "--json",
+        ])
+        .expect("parse doctor --fix --fix-oem --host-only --json");
+        match doc_both.command {
+            Some(Commands::Doctor {
+                fix_oem,
+                fix,
+                host_only,
+                json,
+            }) => {
+                assert!(fix_oem);
+                assert!(fix);
+                assert!(host_only);
+                assert!(json);
+            }
+            _ => panic!("expected Commands::Doctor"),
+        }
+
+        let wifi_disable =
+            Cli::try_parse_from(["droiddom", "wifi", "disable"]).expect("parse wifi disable");
+        assert!(matches!(
+            wifi_disable.command,
+            Some(Commands::Wifi {
+                action: WifiCmd::Disable
+            })
+        ));
+
+        let err = format_doctor_missing_adb_error("no adb binary in PATH");
+        assert!(err.contains("droiddom setup-adb"));
+        assert!(err.contains("droiddom doctor --fix"));
+        assert!(err.contains("DROIDDOM_ADB"));
+
+        let ov_err = format_doctor_invalid_override_error("[INVALID_ADB_OVERRIDE] bad path");
+        assert!(ov_err.contains("refusing to auto-download"));
+        assert!(ov_err.contains("DROIDDOM_ADB"));
+        if cfg!(target_os = "windows") {
+            assert!(ov_err.contains("$env:DROIDDOM_ADB = $null"));
+        } else {
+            assert!(ov_err.contains("unset DROIDDOM_ADB"));
+        }
+
+        let rewritten = rewrite_adb_hints_with_resolved_path(
+            "No online ADB devices found (`adb devices`); try `adb kill-server && adb start-server`.",
+            std::path::Path::new("/opt/droiddom/adb"),
+        );
+        assert!(rewritten.contains("\"/opt/droiddom/adb\" devices"));
+        assert!(rewritten.contains("\"/opt/droiddom/adb\" kill-server"));
+        assert!(!rewritten.contains("`adb devices`"));
+
+        assert_eq!(
+            compact_adb_version("Android Debug Bridge version 1.0.41\nVersion 35.0.2\n"),
+            "Android Debug Bridge version 1.0.41 | Version 35.0.2"
+        );
+    }
+
+    #[test]
+    fn test_doctor_json_structured_error_codes_and_candidates() {
+        let adb_summary = DoctorAdbSummary {
+            path: PathBuf::from("/opt/droiddom/adb"),
+            source: "managed".into(),
+            version: "Android Debug Bridge version 1.0.41".into(),
+            diagnostics: vec!["ok".into()],
+        };
+
+        let devices = vec![
+            adb::AdbDeviceInfo {
+                serial: "ONLINE_A".into(),
+                state: "device".into(),
+                transport: "usb".into(),
+                model: "Pixel_9".into(),
+                product: "pixel".into(),
+                android_version: "16".into(),
+                hw_serial: "ONLINE_A".into(),
+            },
+            adb::AdbDeviceInfo {
+                serial: "ONLINE_B".into(),
+                state: "device".into(),
+                transport: "wifi".into(),
+                model: "Xiaomi_15".into(),
+                product: "mi".into(),
+                android_version: "17".into(),
+                hw_serial: "HW_B".into(),
+            },
+            adb::AdbDeviceInfo {
+                serial: "UNAUTH_SER".into(),
+                state: "unauthorized".into(),
+                transport: "usb".into(),
+                model: String::new(),
+                product: String::new(),
+                android_version: String::new(),
+                hw_serial: String::new(),
+            },
+            adb::AdbDeviceInfo {
+                serial: "OFFLINE_SER".into(),
+                state: "offline".into(),
+                transport: "usb".into(),
+                model: String::new(),
+                product: String::new(),
+                android_version: String::new(),
+                hw_serial: String::new(),
+            },
+        ];
+
+        // 1. Explicit serial checks: online OK, unauthorized, offline, and not-found with online candidates
+        assert!(verify_explicit_serial_in_adb_list("ONLINE_A", &devices).is_ok());
+
+        let unauth_err = verify_explicit_serial_in_adb_list("UNAUTH_SER", &devices).unwrap_err();
+        assert_eq!(unauth_err.code, "DEVICE_UNAUTHORIZED");
+        assert_eq!(unauth_err.candidates, vec!["UNAUTH_SER"]);
+
+        let offline_err = verify_explicit_serial_in_adb_list("OFFLINE_SER", &devices).unwrap_err();
+        assert_eq!(offline_err.code, "DEVICE_OFFLINE");
+        assert_eq!(offline_err.candidates, vec!["OFFLINE_SER"]);
+
+        let missing_err =
+            verify_explicit_serial_in_adb_list("DOES_NOT_EXIST", &devices).unwrap_err();
+        assert_eq!(missing_err.code, "DEVICE_NOT_FOUND");
+        assert_eq!(missing_err.candidates, vec!["ONLINE_A", "ONLINE_B"]);
+
+        // 2. Invalid serial syntax via `resolve_serial_detailed` -> `INVALID_SERIAL`
+        let invalid_err = resolve_serial_detailed(Some("bad;serial")).unwrap_err();
+        assert_eq!(invalid_err.code, "INVALID_SERIAL");
+
+        // 3. Verify JSON envelope across all 6 device codes + fix/oem/daemon failure paths (`X-BUG-P1-28`)
+        for (code, cands) in [
+            ("NO_ONLINE_DEVICE", vec![]),
+            (
+                "MULTIPLE_DEVICES",
+                vec!["ONLINE_A".to_string(), "ONLINE_B".to_string()],
+            ),
+            ("DEVICE_UNAUTHORIZED", vec!["UNAUTH_SER".to_string()]),
+            ("DEVICE_OFFLINE", vec!["OFFLINE_SER".to_string()]),
+            ("INVALID_SERIAL", vec![]),
+            ("DEVICE_NOT_FOUND", vec!["ONLINE_A".to_string()]),
+        ] {
+            let doc_err = format_doctor_device_resolution_error(
+                ResolveSerialError {
+                    code,
+                    message: format!("err for {}", code),
+                    candidates: cands.clone(),
+                },
+                &adb_summary,
+            );
+            let val = format_doctor_error_json(&doc_err);
+            assert_eq!(val["ok"], false);
+            assert_eq!(val["errorCode"], code);
+            assert_eq!(val["candidates"], json!(cands));
+            assert_eq!(val["adb"]["source"], "managed");
+        }
+
+        for extra_code in [
+            "ADB_INSTALL_FAILED",
+            "OEM_TUNING_FAILED",
+            "DAEMON_CONNECT_FAILED",
+            "DAEMON_INFO_FAILED",
+            "DAEMON_PING_FAILED",
+        ] {
+            let val = format_doctor_error_json(&DoctorError {
+                code: extra_code,
+                message: "simulated failure".into(),
+                remediation: None,
+                host_only: false,
+                adb: Some(adb_summary.clone()),
+                serial: Some("ONLINE_A".into()),
+                candidates: Vec::new(),
+            });
+            assert_eq!(val["ok"], false);
+            assert_eq!(val["errorCode"], extra_code);
+            assert_eq!(val["serial"], "ONLINE_A");
+        }
     }
 }

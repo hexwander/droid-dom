@@ -1,11 +1,16 @@
-use crate::adb_ops::{apply_no_window, run_adb_raw_timeout, run_adb_timeout};
+use crate::adb_ops::{
+    apply_no_window, is_wireless_serial, resolve_adb_binary, run_adb_os_timeout,
+    run_adb_raw_timeout, run_adb_timeout,
+};
 use serde_json::Value;
 use std::collections::hash_map::RandomState;
 use std::collections::{HashMap, HashSet};
 use std::env;
-use std::fs::{self, OpenOptions};
+use std::ffi::OsStr;
+use std::fmt;
+use std::fs::{self, File, OpenOptions};
 use std::hash::{BuildHasher, Hasher};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -22,12 +27,21 @@ const DEVICE_VIDEO_TCP_TARGET: &str = "tcp:27919";
 
 const DEFAULT_SOCKET_READ_TIMEOUT_MS: u64 = 8000;
 const SPAWN_LOCK_WAIT_MS: u64 = 25_000;
-const SPAWN_LOCK_MAX_AGE_SECS: u64 = 120;
-const SPAWN_LOCK_MALFORMED_GRACE_SECS: u64 = 2;
+const WIRELESS_DEVICE_META_TTL: Duration = Duration::from_secs(15);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CachedDeviceMeta {
+    transport_id: String,
+    model: String,
+    product: String,
+    android_version: String,
+    hw_serial: String,
+    cached_at: Instant,
+}
 
 static AGENT_FINGERPRINT_CACHE: OnceLock<String> = OnceLock::new();
 static ROOT_FLAVOR_CACHE: OnceLock<Mutex<HashMap<String, RootFlavor>>> = OnceLock::new();
-static DEVICE_META_CACHE: OnceLock<Mutex<HashMap<String, (String, String)>>> = OnceLock::new();
+static DEVICE_META_CACHE: OnceLock<Mutex<HashMap<String, CachedDeviceMeta>>> = OnceLock::new();
 static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 static TOKEN_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -153,7 +167,8 @@ pub fn sanitize_serial_for_filename(serial: &str) -> String {
     }
 }
 
-fn sha256_prefix16_hex(data: &[u8]) -> String {
+/// Computes the full 256-bit (64 lowercase hex characters) SHA-256 digest of `data`.
+pub fn sha256_hex(data: &[u8]) -> String {
     const K: [u32; 64] = [
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
         0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
@@ -228,9 +243,13 @@ fn sha256_prefix16_hex(data: &[u8]) -> String {
     }
 
     format!(
-        "{:08x}{:08x}{:08x}{:08x}",
-        state[0], state[1], state[2], state[3]
+        "{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}",
+        state[0], state[1], state[2], state[3], state[4], state[5], state[6], state[7]
     )
+}
+
+fn sha256_prefix16_hex(data: &[u8]) -> String {
+    sha256_hex(data)[..32].to_string()
 }
 
 /// Returns a deterministic 128-bit hex fingerprint of `EMBEDDED_AGENT_JAR`, computed once.
@@ -238,6 +257,91 @@ pub fn agent_jar_fingerprint() -> &'static str {
     AGENT_FINGERPRINT_CACHE
         .get_or_init(|| sha256_prefix16_hex(EMBEDDED_AGENT_JAR))
         .as_str()
+}
+
+fn clean_env_var(key: &str) -> Option<String> {
+    env::var(key)
+        .ok()
+        .map(|v| {
+            let trimmed = v.trim();
+            trimmed
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .map(str::trim)
+                .unwrap_or(trimmed)
+                .to_string()
+        })
+        .filter(|v| !v.is_empty())
+}
+
+fn private_state_dir_from(
+    is_windows: bool,
+    local_app_data: Option<&str>,
+    user_profile: Option<&str>,
+    xdg_runtime_dir: Option<&str>,
+    home: Option<&str>,
+    uid_tag: u32,
+) -> PathBuf {
+    if is_windows {
+        if let Some(lad) = local_app_data {
+            return PathBuf::from(lad).join("droiddom").join("state");
+        }
+        if let Some(up) = user_profile {
+            return PathBuf::from(up)
+                .join("AppData")
+                .join("Local")
+                .join("droiddom")
+                .join("state");
+        }
+        return env::temp_dir().join(format!("droiddom-state-{}", uid_tag));
+    }
+    if let Some(xdg) = xdg_runtime_dir {
+        return PathBuf::from(xdg).join("droiddom");
+    }
+    if let Some(h) = home {
+        return PathBuf::from(h).join(".droiddom").join("state");
+    }
+    env::temp_dir().join(format!("droiddom-state-{}", uid_tag))
+}
+
+fn ensure_private_dir_perms(dir: &Path) {
+    let _ = fs::create_dir_all(dir);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+    }
+}
+
+/// Returns a per-user private directory for sensitive runtime state (daemon tokens,
+/// fast-path connection caches, lockfiles, and compiled DOM ref caches).
+/// - Windows: `%LOCALAPPDATA%\droiddom\state`
+/// - Unix/macOS: `$XDG_RUNTIME_DIR/droiddom` or `~/.droiddom/state` (`0o700` permissions).
+pub fn private_state_dir() -> PathBuf {
+    #[cfg(unix)]
+    let uid_tag = {
+        unsafe extern "C" {
+            fn geteuid() -> u32;
+        }
+        unsafe { geteuid() }
+    };
+    #[cfg(not(unix))]
+    let uid_tag = std::process::id();
+
+    let lad = clean_env_var("LOCALAPPDATA");
+    let up = clean_env_var("USERPROFILE");
+    let xdg = clean_env_var("XDG_RUNTIME_DIR");
+    let home = clean_env_var("HOME");
+    let dir = private_state_dir_from(
+        cfg!(target_os = "windows"),
+        lad.as_deref(),
+        up.as_deref(),
+        xdg.as_deref(),
+        home.as_deref(),
+        uid_tag,
+    );
+    ensure_private_dir_perms(&dir);
+    dir
 }
 
 fn generate_daemon_token() -> String {
@@ -261,27 +365,29 @@ fn generate_daemon_token() -> String {
     out
 }
 
-fn token_file_path(serial: &str) -> PathBuf {
-    env::temp_dir().join(format!(
+fn is_verified_hw_serial(hw: &str) -> bool {
+    let trimmed = hw.trim();
+    !trimmed.is_empty()
+        && !trimmed.eq_ignore_ascii_case("unknown")
+        && validate_serial(trimmed).is_ok()
+}
+
+fn token_file_path(key: &str) -> PathBuf {
+    private_state_dir().join(format!(
         "droiddom_tok_{}.txt",
-        sanitize_serial_for_filename(serial)
+        sanitize_serial_for_filename(key)
     ))
 }
 
-fn persist_daemon_auth_token(serial: &str, token: &str) -> Result<(), String> {
-    let path = token_file_path(serial);
-    atomic_write_file(&path, token.as_bytes())?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
-    }
-    Ok(())
+fn legacy_temp_token_file_path(key: &str) -> PathBuf {
+    env::temp_dir().join(format!(
+        "droiddom_tok_{}.txt",
+        sanitize_serial_for_filename(key)
+    ))
 }
 
-/// Returns the persisted per-serial daemon authentication token, if present.
-pub fn daemon_auth_token(serial: &str) -> Option<String> {
-    let raw = fs::read_to_string(token_file_path(serial)).ok()?;
+fn read_token_file(key: &str) -> Option<String> {
+    let raw = fs::read_to_string(token_file_path(key)).ok()?;
     let tok = raw.trim();
     if tok.is_empty() || !tok.bytes().all(|b| b.is_ascii_alphanumeric()) {
         return None;
@@ -289,13 +395,95 @@ pub fn daemon_auth_token(serial: &str) -> Option<String> {
     Some(tok.to_string())
 }
 
+fn daemon_identity_key<'a>(serial: &'a str, hw_serial: Option<&'a str>) -> &'a str {
+    hw_serial
+        .map(str::trim)
+        .filter(|h| is_verified_hw_serial(h))
+        .unwrap_or(serial)
+}
+
+fn persist_daemon_auth_token_for_device(
+    serial: &str,
+    hw_serial: Option<&str>,
+    token: &str,
+) -> Result<(), String> {
+    let key = daemon_identity_key(serial, hw_serial);
+    let path = token_file_path(key);
+    atomic_write_file(&path, token.as_bytes())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+    }
+    if key != serial {
+        // Remove stale per-transport token so the shared hw_serial token is the sole source of truth (`X-BUG-P1-14`).
+        let _ = fs::remove_file(token_file_path(serial));
+    }
+    Ok(())
+}
+
+fn cached_hw_serial_local_only(serial: &str) -> Option<String> {
+    let trimmed = serial.trim();
+    if validate_serial(trimmed).is_err() {
+        return None;
+    }
+    if let Some(cache) = DEVICE_META_CACHE.get()
+        && let Ok(guard) = cache.lock()
+        && let Some(entry) = guard.get(trimmed)
+        && (!is_wireless_serial(trimmed)
+            || Instant::now().saturating_duration_since(entry.cached_at)
+                <= WIRELESS_DEVICE_META_TTL)
+        && is_verified_hw_serial(&entry.hw_serial)
+    {
+        return Some(entry.hw_serial.clone());
+    }
+    if let Ok(raw) = fs::read_to_string(fastpath_cache_file(trimmed))
+        && let Ok(cached) = serde_json::from_str::<FastPathConnEntry>(&raw)
+        && cached.serial == trimmed
+        && let Some(hw) = cached.device_serialno
+        && is_verified_hw_serial(&hw)
+    {
+        return Some(hw);
+    }
+    None
+}
+
+fn daemon_auth_token_with_hint(serial: &str, hw_serial_hint: Option<&str>) -> Option<String> {
+    if let Some(hw) = hw_serial_hint
+        .map(str::trim)
+        .filter(|h| is_verified_hw_serial(h))
+        && let Some(tok) = read_token_file(hw)
+    {
+        return Some(tok);
+    }
+    if let Some(hw) = cached_hw_serial_local_only(serial)
+        && let Some(tok) = read_token_file(&hw)
+    {
+        return Some(tok);
+    }
+    read_token_file(serial)
+}
+
+/// Returns the persisted daemon authentication token for `serial`, resolving shared physical
+/// `hw_serial` tokens first when cached/known so USB & Wi-Fi aliases share one running micro-agent
+/// without mutual `pkill` (`X-BUG-P1-14`). Pure local lookup (zero ADB spawns).
+pub fn daemon_auth_token(serial: &str) -> Option<String> {
+    daemon_auth_token_with_hint(serial, None)
+}
+
 /// Writes `bytes` to a sibling temp file and atomically renames it over `path`.
+/// Files written under `private_state_dir()` are created with `0o600` permissions on Unix.
 pub fn atomic_write_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let priv_dir = private_state_dir();
+    let is_private = path.starts_with(&priv_dir);
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
         fs::create_dir_all(parent)
             .map_err(|e| format!("Failed creating directory '{}': {}", parent.display(), e))?;
+        if is_private {
+            ensure_private_dir_perms(parent);
+        }
     }
 
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
@@ -307,9 +495,14 @@ pub fn atomic_write_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let tmp_path = parent.join(format!(".{}.tmp.{}.{}", base_name, std::process::id(), seq));
 
     {
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create_new(true)
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        if is_private {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts
             .open(&tmp_path)
             .map_err(|e| format!("Failed creating temp file '{}': {}", tmp_path.display(), e))?;
         if let Err(e) = f.write_all(bytes) {
@@ -327,7 +520,14 @@ pub fn atomic_write_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let mut last_err = None;
     for attempt in 0..4 {
         match fs::rename(&tmp_path, path) {
-            Ok(()) => return Ok(()),
+            Ok(()) => {
+                #[cfg(unix)]
+                if is_private {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+                }
+                return Ok(());
+            }
             Err(e) => {
                 last_err = Some(e);
                 if attempt < 3 {
@@ -422,6 +622,8 @@ struct FastPathConnEntry {
     device_serialno: Option<String>,
     #[serde(default)]
     agent_version: Option<String>,
+    #[serde(default)]
+    daemon_uid: Option<u32>,
 }
 
 fn mode_to_tag(mode: PrivilegeMode) -> u8 {
@@ -433,6 +635,13 @@ fn mode_to_tag(mode: PrivilegeMode) -> u8 {
 }
 
 fn fastpath_cache_file(serial: &str) -> PathBuf {
+    private_state_dir().join(format!(
+        "droiddom_fastconn_{}.json",
+        sanitize_serial_for_filename(serial)
+    ))
+}
+
+fn legacy_temp_fastpath_file(serial: &str) -> PathBuf {
     env::temp_dir().join(format!(
         "droiddom_fastconn_{}.json",
         sanitize_serial_for_filename(serial)
@@ -441,6 +650,57 @@ fn fastpath_cache_file(serial: &str) -> PathBuf {
 
 fn legacy_default_fastpath_file() -> PathBuf {
     env::temp_dir().join("droiddom_fastconn_default.json")
+}
+
+fn parse_ping_uid(ping_val: &Value) -> Option<u32> {
+    ping_val
+        .get("uid")
+        .and_then(|v| v.as_u64())
+        .and_then(|u| u32::try_from(u).ok())
+}
+
+fn verify_ping_privilege(
+    ping_val: &Value,
+    mode: PrivilegeMode,
+    expected_flavor: RootFlavor,
+) -> Result<Option<u32>, String> {
+    let uid = parse_ping_uid(ping_val);
+    match mode {
+        PrivilegeMode::Root => match uid {
+            Some(0) => Ok(Some(0)),
+            Some(u) => Err(format!(
+                "Daemon privilege mismatch: requested Root (uid=0), but running daemon reported uid={}",
+                u
+            )),
+            None => Err(
+                "Daemon ping response missing 'uid' field; cannot verify Root (uid=0) privilege"
+                    .into(),
+            ),
+        },
+        PrivilegeMode::Shell => match uid {
+            Some(u) if u != 0 => Ok(Some(u)),
+            Some(0) => Err(
+                "Daemon privilege mismatch: requested Shell (uid!=0), but running daemon reported uid=0"
+                    .into(),
+            ),
+            _ => Err(
+                "Daemon ping response missing 'uid' field; cannot verify Shell (uid!=0) privilege"
+                    .into(),
+            ),
+        },
+        PrivilegeMode::Auto => {
+            if let Some(u) = uid
+                && (u == 0) != expected_flavor.is_root()
+            {
+                return Err(format!(
+                    "Daemon privilege mismatch in Auto mode: expected {}, got uid={}",
+                    expected_flavor.label(),
+                    u
+                ));
+            }
+            Ok(uid)
+        }
+    }
 }
 
 fn save_fastpath_entry(
@@ -462,6 +722,7 @@ fn save_fastpath_entry(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|s| s.to_string());
+    let daemon_uid = parse_ping_uid(ping_val);
 
     let entry = FastPathConnEntry {
         serial: serial.to_string(),
@@ -470,9 +731,16 @@ fn save_fastpath_entry(
         mode_tag: mode_to_tag(mode),
         jar_len: EMBEDDED_AGENT_JAR.len(),
         jar_fp: agent_jar_fingerprint().to_string(),
-        device_serialno,
+        device_serialno: device_serialno.clone(),
         agent_version,
+        daemon_uid,
     };
+    if let Some(hw) = device_serialno
+        .as_deref()
+        .filter(|h| is_verified_hw_serial(h))
+    {
+        record_probed_hw_serial_in_cache(serial, None, hw);
+    }
     if let Ok(json_str) = serde_json::to_string(&entry) {
         let _ = atomic_write_file(&fastpath_cache_file(serial), json_str.as_bytes());
     }
@@ -533,141 +801,275 @@ fn verify_ping_identity(
     Ok(())
 }
 
-#[cfg(target_os = "windows")]
-fn is_pid_alive(pid: u32) -> bool {
-    if pid == 0 {
-        return false;
-    }
-    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
-    const STILL_ACTIVE: u32 = 259;
-    unsafe extern "system" {
-        fn OpenProcess(
-            dw_desired_access: u32,
-            b_inherit_handle: i32,
-            dw_process_id: u32,
-        ) -> *mut std::ffi::c_void;
-        fn GetExitCodeProcess(h_process: *mut std::ffi::c_void, lp_exit_code: *mut u32) -> i32;
-        fn CloseHandle(h_object: *mut std::ffi::c_void) -> i32;
-    }
-    unsafe {
-        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-        if handle.is_null() {
-            return false;
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OsFileLockError {
+    Contended(String),
+    Io(String),
+}
+
+impl fmt::Display for OsFileLockError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            OsFileLockError::Contended(msg) => write!(f, "lock contended: {}", msg),
+            OsFileLockError::Io(msg) => write!(f, "lock I/O error: {}", msg),
         }
-        let mut code: u32 = 0;
-        let ok = GetExitCodeProcess(handle, &mut code);
-        CloseHandle(handle);
-        ok != 0 && code == STILL_ACTIVE
     }
 }
 
-#[cfg(target_os = "linux")]
-fn is_pid_alive(pid: u32) -> bool {
-    pid != 0 && Path::new(&format!("/proc/{}", pid)).exists()
+impl std::error::Error for OsFileLockError {}
+
+/// Kernel-enforced non-blocking exclusive file lock held on an open `File` handle.
+/// Automatically released by the OS kernel on drop or process crash (zero unlink-reclaim TOCTOU).
+pub struct OsFileLock {
+    file: File,
+    #[allow(dead_code)]
+    path: PathBuf,
 }
 
-#[cfg(not(any(target_os = "windows", target_os = "linux")))]
-fn is_pid_alive(pid: u32) -> bool {
-    pid != 0
+#[cfg(target_os = "windows")]
+mod os_lock_impl {
+    use super::OsFileLockError;
+    use std::ffi::c_void;
+    use std::fs::File;
+    use std::os::windows::io::AsRawHandle;
+    use std::path::Path;
+
+    // Lock a 1-byte sentinel far beyond small diagnostic metadata at byte offset 0 so contending
+    // processes can still read holder diagnostics without hitting mandatory-lock read errors.
+    const WIN_LOCK_OFFSET_LOW: u32 = 0xFFFF_FFFE;
+    const WIN_LOCK_OFFSET_HIGH: u32 = 0;
+    const LOCKFILE_FAIL_IMMEDIATELY: u32 = 0x0000_0001;
+    const LOCKFILE_EXCLUSIVE_LOCK: u32 = 0x0000_0002;
+    const ERROR_LOCK_VIOLATION: u32 = 33;
+    const ERROR_IO_PENDING: u32 = 997;
+
+    #[repr(C)]
+    struct Overlapped {
+        internal: usize,
+        internal_high: usize,
+        offset: u32,
+        offset_high: u32,
+        h_event: *mut c_void,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn LockFileEx(
+            h_file: *mut c_void,
+            dw_flags: u32,
+            dw_reserved: u32,
+            n_number_of_bytes_to_lock_low: u32,
+            n_number_of_bytes_to_lock_high: u32,
+            lp_overlapped: *mut Overlapped,
+        ) -> i32;
+        fn UnlockFileEx(
+            h_file: *mut c_void,
+            dw_reserved: u32,
+            n_number_of_bytes_to_lock_low: u32,
+            n_number_of_bytes_to_lock_high: u32,
+            lp_overlapped: *mut Overlapped,
+        ) -> i32;
+        fn GetLastError() -> u32;
+    }
+
+    fn sentinel_overlapped() -> Overlapped {
+        Overlapped {
+            internal: 0,
+            internal_high: 0,
+            offset: WIN_LOCK_OFFSET_LOW,
+            offset_high: WIN_LOCK_OFFSET_HIGH,
+            h_event: std::ptr::null_mut(),
+        }
+    }
+
+    pub fn try_lock(file: &File, path: &Path) -> Result<(), OsFileLockError> {
+        let mut ov = sentinel_overlapped();
+        let ok = unsafe {
+            LockFileEx(
+                file.as_raw_handle(),
+                LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+                0,
+                1,
+                0,
+                &mut ov,
+            )
+        };
+        if ok != 0 {
+            return Ok(());
+        }
+        let code = unsafe { GetLastError() };
+        if code == ERROR_LOCK_VIOLATION || code == ERROR_IO_PENDING {
+            Err(OsFileLockError::Contended(String::new()))
+        } else {
+            Err(OsFileLockError::Io(format!(
+                "LockFileEx failed on '{}' (Win32 error {})",
+                path.display(),
+                code
+            )))
+        }
+    }
+
+    pub fn unlock(file: &File) {
+        let mut ov = sentinel_overlapped();
+        unsafe {
+            let _ = UnlockFileEx(file.as_raw_handle(), 0, 1, 0, &mut ov);
+        }
+    }
+}
+
+#[cfg(unix)]
+mod os_lock_impl {
+    use super::OsFileLockError;
+    use std::fs::File;
+    use std::io::ErrorKind;
+    use std::os::unix::io::AsRawFd;
+    use std::path::Path;
+
+    const LOCK_EX: i32 = 2;
+    const LOCK_NB: i32 = 4;
+    const LOCK_UN: i32 = 8;
+
+    unsafe extern "C" {
+        fn flock(fd: i32, operation: i32) -> i32;
+    }
+
+    pub fn try_lock(file: &File, path: &Path) -> Result<(), OsFileLockError> {
+        let rc = unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) };
+        if rc == 0 {
+            return Ok(());
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() == ErrorKind::WouldBlock {
+            Err(OsFileLockError::Contended(String::new()))
+        } else {
+            Err(OsFileLockError::Io(format!(
+                "flock failed on '{}': {}",
+                path.display(),
+                err
+            )))
+        }
+    }
+
+    pub fn unlock(file: &File) {
+        unsafe {
+            let _ = flock(file.as_raw_fd(), LOCK_UN);
+        }
+    }
+}
+
+fn read_lock_holder_metadata(file: &mut File) -> String {
+    let mut buf = [0u8; 512];
+    if file.seek(SeekFrom::Start(0)).is_err() {
+        return String::new();
+    }
+    match file.read(&mut buf) {
+        Ok(n) if n > 0 => String::from_utf8_lossy(&buf[..n]).trim().to_string(),
+        _ => String::new(),
+    }
+}
+
+impl OsFileLock {
+    /// Attempts a non-blocking exclusive OS file lock on `path` and writes diagnostic `metadata`
+    /// while holding the lock. Never unlinks the lock path on contention or drop.
+    pub fn try_acquire(path: &Path, metadata: &str) -> Result<Self, OsFileLockError> {
+        let priv_dir = private_state_dir();
+        let is_private = path.starts_with(&priv_dir);
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent).map_err(|e| {
+                OsFileLockError::Io(format!(
+                    "Failed creating lock directory '{}': {}",
+                    parent.display(),
+                    e
+                ))
+            })?;
+            if is_private {
+                ensure_private_dir_perms(parent);
+            }
+        }
+
+        let mut opts = OpenOptions::new();
+        opts.read(true).write(true).create(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(path).map_err(|e| {
+            OsFileLockError::Io(format!(
+                "Failed opening lock file '{}': {}",
+                path.display(),
+                e
+            ))
+        })?;
+
+        match os_lock_impl::try_lock(&file, path) {
+            Ok(()) => {
+                let _ = file.set_len(0);
+                let _ = file.seek(SeekFrom::Start(0));
+                let _ = file.write_all(metadata.as_bytes());
+                let _ = file.flush();
+                Ok(Self {
+                    file,
+                    path: path.to_path_buf(),
+                })
+            }
+            Err(OsFileLockError::Contended(_)) => {
+                let holder = read_lock_holder_metadata(&mut file);
+                Err(OsFileLockError::Contended(holder))
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for OsFileLock {
+    fn drop(&mut self) {
+        os_lock_impl::unlock(&self.file);
+    }
 }
 
 struct SpawnLockGuard {
-    path: PathBuf,
-    owner_tag: String,
-}
-
-fn parse_spawn_lock_content(raw: &str) -> Option<(u32, &str)> {
-    let first_line = raw.lines().next()?.trim();
-    let (pid_str, nonce) = first_line.split_once(':')?;
-    let pid = pid_str.parse::<u32>().ok()?;
-    if pid == 0 || nonce.is_empty() || !nonce.bytes().all(|b| b.is_ascii_alphanumeric()) {
-        return None;
-    }
-    Some((pid, nonce))
-}
-
-fn lock_file_age_secs(path: &Path) -> Option<u64> {
-    let meta = fs::metadata(path).ok()?;
-    let modified = meta.modified().ok()?;
-    SystemTime::now()
-        .duration_since(modified)
-        .ok()
-        .map(|d| d.as_secs())
-}
-
-fn generate_lock_nonce() -> String {
-    let rs = RandomState::new();
-    let mut h = rs.build_hasher();
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    h.write_u128(nanos);
-    h.write_u32(std::process::id());
-    h.write_u64(ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed));
-    format!("{:016x}", h.finish())
+    _lock: OsFileLock,
 }
 
 impl SpawnLockGuard {
     fn acquire(serial: &str) -> Result<Self, String> {
-        let lock_path = env::temp_dir().join(format!(
+        let lock_path = private_state_dir().join(format!(
             "droiddom_spawn_{}.lock",
             sanitize_serial_for_filename(serial)
         ));
-        Self::acquire_at(
-            lock_path,
-            serial,
-            SPAWN_LOCK_WAIT_MS,
-            SPAWN_LOCK_MAX_AGE_SECS,
-        )
+        Self::acquire_at(lock_path, serial, SPAWN_LOCK_WAIT_MS)
     }
 
-    fn acquire_at(
-        lock_path: PathBuf,
-        serial: &str,
-        wait_ms: u64,
-        max_age_secs: u64,
-    ) -> Result<Self, String> {
+    fn acquire_at(lock_path: PathBuf, serial: &str, wait_ms: u64) -> Result<Self, String> {
         let deadline = Instant::now() + Duration::from_millis(wait_ms);
-        let my_pid = std::process::id();
-        let owner_tag = format!("{}:{}", my_pid, generate_lock_nonce());
+        let meta = format!("pid={} serial={}\n", std::process::id(), serial);
 
         loop {
-            match OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&lock_path)
-            {
-                Ok(mut f) => {
-                    let _ = writeln!(f, "{}", owner_tag);
-                    let _ = f.flush();
-                    return Ok(Self {
-                        path: lock_path,
-                        owner_tag,
-                    });
-                }
-                Err(ref e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    if Self::is_lock_reclaimable(&lock_path, max_age_secs) {
-                        let _ = fs::remove_file(&lock_path);
-                        continue;
-                    }
+            match OsFileLock::try_acquire(&lock_path, &meta) {
+                Ok(lock) => return Ok(Self { _lock: lock }),
+                Err(OsFileLockError::Contended(holder)) => {
                     if Instant::now() >= deadline {
-                        // NEVER unlink an active owner's lockfile on timeout (`R2-P1-15`).
-                        let holder = fs::read_to_string(&lock_path)
-                            .ok()
-                            .and_then(|raw| {
-                                parse_spawn_lock_content(&raw)
-                                    .map(|(pid, _)| format!(" (held by live PID {})", pid))
-                            })
-                            .unwrap_or_default();
+                        let suffix = if holder.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" (held by {})", holder)
+                        };
                         return Err(format!(
                             "Timed out waiting for daemon spawn lock on {}{}",
-                            serial, holder
+                            serial, suffix
                         ));
                     }
                     thread::sleep(Duration::from_millis(50));
                 }
-                Err(e) => {
+                Err(OsFileLockError::Io(e)) => {
                     return Err(format!(
                         "Failed acquiring spawn lock '{}': {}",
                         lock_path.display(),
@@ -677,32 +1079,6 @@ impl SpawnLockGuard {
             }
         }
     }
-
-    fn is_lock_reclaimable(path: &Path, max_age_secs: u64) -> bool {
-        let age_secs = lock_file_age_secs(path).unwrap_or(0);
-        if age_secs > max_age_secs {
-            return true;
-        }
-        match fs::read_to_string(path) {
-            Ok(raw) => match parse_spawn_lock_content(&raw) {
-                Some((pid, _)) => !is_pid_alive(pid),
-                None => age_secs >= SPAWN_LOCK_MALFORMED_GRACE_SECS,
-            },
-            Err(ref e) if e.kind() == std::io::ErrorKind::NotFound => false,
-            Err(_) => age_secs > max_age_secs,
-        }
-    }
-}
-
-impl Drop for SpawnLockGuard {
-    fn drop(&mut self) {
-        // Only remove the lockfile if it still belongs to our exact `{pid}:{nonce}` (`R2-P1-15`).
-        if let Ok(raw) = fs::read_to_string(&self.path)
-            && raw.trim() == self.owner_tag
-        {
-            let _ = fs::remove_file(&self.path);
-        }
-    }
 }
 
 impl DaemonClient {
@@ -710,15 +1086,25 @@ impl DaemonClient {
         // Resolve exact serial first (NEVER reuse a global cross-device default cache!)
         let serial = resolve_serial(serial_opt)?;
 
-        // 0. Per-serial ultra-fast zero-ADB-spawn warm TCP path (<0.5ms connect, verified by token + fingerprint + ping serial!)
+        // 0. Per-serial ultra-fast zero-ADB-spawn warm TCP path (<0.5ms connect, verified by token + fingerprint + ping serial + uid!)
         if let Ok(raw) = fs::read_to_string(fastpath_cache_file(&serial))
             && let Ok(cached) = serde_json::from_str::<FastPathConnEntry>(&raw)
             && cached.serial == serial
             && cached.jar_fp == agent_jar_fingerprint()
             && cached.jar_len == EMBEDDED_AGENT_JAR.len()
             && cached.mode_tag == mode_to_tag(mode)
-            && let Ok(mut client) =
-                Self::try_dial_with_timeout(&cached.serial, cached.port, cached.flavor, 90)
+            && cached.daemon_uid.is_none_or(|u| match mode {
+                PrivilegeMode::Root => u == 0,
+                PrivilegeMode::Shell => u != 0,
+                PrivilegeMode::Auto => (u == 0) == cached.flavor.is_root(),
+            })
+            && let Ok(mut client) = Self::try_dial_with_timeout_and_hint(
+                &cached.serial,
+                cached.port,
+                cached.flavor,
+                90,
+                cached.device_serialno.as_deref(),
+            )
             && let Ok(ping_val) = client.ping_value()
             && verify_ping_identity(
                 &serial,
@@ -727,6 +1113,7 @@ impl DaemonClient {
                 cached.agent_version.as_deref(),
             )
             .is_ok()
+            && verify_ping_privilege(&ping_val, mode, cached.flavor).is_ok()
         {
             return Ok(client);
         }
@@ -747,55 +1134,105 @@ impl DaemonClient {
             PrivilegeMode::Auto => detected_flavor,
         };
 
-        // 1. Reuse warm daemon if already alive AND matches our embedded agent jar fingerprint
+        // Resolve physical hardware serial so USB & Wi-Fi aliases of the same phone share one
+        // SpawnLockGuard and daemon auth token without mutual `pkill` (`X-BUG-P1-14`).
+        let hw_serial = resolve_hw_serial_cached_or_probe(&serial);
+        let daemon_key = daemon_identity_key(&serial, hw_serial.as_deref());
+
+        // 1. Reuse warm daemon if already alive AND matches embedded jar fingerprint AND privilege UID
         if remote_jar_matches_embedded(&serial)
             && let Some(existing_port) = find_existing_forward_port(&serial)
-            && let Ok(mut client) = Self::try_dial(&serial, existing_port, target_flavor)
+            && let Ok(mut client) = Self::try_dial_with_timeout_and_hint(
+                &serial,
+                existing_port,
+                target_flavor,
+                400,
+                Some(daemon_key),
+            )
             && let Ok(ping_val) = client.ping_value()
-            && verify_ping_identity(&serial, &ping_val, None, None).is_ok()
+            && verify_ping_identity(&serial, &ping_val, hw_serial.as_deref(), None).is_ok()
+            && verify_ping_privilege(&ping_val, mode, target_flavor).is_ok()
         {
             save_fastpath_entry(&serial, existing_port, target_flavor, mode, &ping_val);
             return Ok(client);
         }
 
-        // 2. Serialize cold push + spawn per serial so concurrent callers never `pkill` each other
-        let _spawn_lock = SpawnLockGuard::acquire(&serial)?;
+        // 2. Serialize cold push + spawn per physical hw_serial (falling back to transport serial)
+        // so concurrent USB/Wi-Fi callers for the same handset never `pkill` each other (`X-BUG-P1-14`).
+        let _spawn_lock = SpawnLockGuard::acquire(daemon_key)?;
 
-        // Re-check warm daemon after acquiring spawn lock (another caller may have just spawned it)
-        if remote_jar_matches_embedded(&serial)
-            && let Some(existing_port) = find_existing_forward_port(&serial)
-            && let Ok(mut client) = Self::try_dial(&serial, existing_port, target_flavor)
-            && let Ok(ping_val) = client.ping_value()
-            && verify_ping_identity(&serial, &ping_val, None, None).is_ok()
-        {
-            save_fastpath_entry(&serial, existing_port, target_flavor, mode, &ping_val);
-            return Ok(client);
+        // Re-check warm daemon after acquiring spawn lock (another caller or sibling transport may have started it)
+        if remote_jar_matches_embedded(&serial) {
+            if let Some(existing_port) = find_existing_forward_port(&serial)
+                && let Ok(mut client) = Self::try_dial_with_timeout_and_hint(
+                    &serial,
+                    existing_port,
+                    target_flavor,
+                    400,
+                    Some(daemon_key),
+                )
+                && let Ok(ping_val) = client.ping_value()
+                && verify_ping_identity(&serial, &ping_val, hw_serial.as_deref(), None).is_ok()
+                && verify_ping_privilege(&ping_val, mode, target_flavor).is_ok()
+            {
+                save_fastpath_entry(&serial, existing_port, target_flavor, mode, &ping_val);
+                return Ok(client);
+            }
+            // If another transport (e.g. USB vs Wi-Fi) for the same hw_serial already has a live
+            // resident daemon and shared auth token, attach a transport-local forward WITHOUT pkill!
+            if daemon_auth_token_with_hint(&serial, Some(daemon_key)).is_some()
+                && let Ok(new_port) = setup_adb_forward(&serial)
+                && let Ok(mut client) = Self::try_dial_with_timeout_and_hint(
+                    &serial,
+                    new_port,
+                    target_flavor,
+                    400,
+                    Some(daemon_key),
+                )
+                && let Ok(ping_val) = client.ping_value()
+                && verify_ping_identity(&serial, &ping_val, hw_serial.as_deref(), None).is_ok()
+                && verify_ping_privilege(&ping_val, mode, target_flavor).is_ok()
+            {
+                save_fastpath_entry(&serial, new_port, target_flavor, mode, &ping_val);
+                return Ok(client);
+            }
         }
 
         // 3. Push embedded jar + fingerprint marker
         push_embedded_jar(&serial)?;
 
-        // 4. Generate fresh 32-hex auth token, persist per-serial, and spawn detached resident daemon
+        // 4. Generate fresh 32-hex auth token, persist keyed by verified hw_serial (fallback: serial),
+        // and spawn detached resident daemon
         let auth_token = generate_daemon_token();
-        persist_daemon_auth_token(&serial, &auth_token)?;
+        persist_daemon_auth_token_for_device(&serial, hw_serial.as_deref(), &auth_token)?;
         spawn_remote_daemon(&serial, target_flavor, &auth_token)?;
 
-        // 5. Prune stale forwards and bind fresh dynamic host TCP port -> device:27918
+        // 5. Prune stale forwards and bind fresh dynamic host TCP port -> device:27918 (per transport)
         let port = setup_adb_forward(&serial)?;
 
         // 6. Poll socket readiness up to 3.5s
         let deadline = Instant::now() + Duration::from_millis(3500);
         let mut last_err = String::from("Daemon socket not ready");
         while Instant::now() < deadline {
-            match Self::try_dial(&serial, port, target_flavor) {
+            match Self::try_dial_with_timeout_and_hint(
+                &serial,
+                port,
+                target_flavor,
+                400,
+                Some(daemon_key),
+            ) {
                 Ok(mut client) => match client.ping_value() {
-                    Ok(ping_val) => match verify_ping_identity(&serial, &ping_val, None, None) {
-                        Ok(()) => {
-                            save_fastpath_entry(&serial, port, target_flavor, mode, &ping_val);
-                            return Ok(client);
+                    Ok(ping_val) => {
+                        match verify_ping_identity(&serial, &ping_val, hw_serial.as_deref(), None)
+                            .and_then(|()| verify_ping_privilege(&ping_val, mode, target_flavor))
+                        {
+                            Ok(_) => {
+                                save_fastpath_entry(&serial, port, target_flavor, mode, &ping_val);
+                                return Ok(client);
+                            }
+                            Err(e) => last_err = e,
                         }
-                        Err(e) => last_err = e,
-                    },
+                    }
                     Err(e) => last_err = e,
                 },
                 Err(e) => last_err = e,
@@ -812,14 +1249,15 @@ impl DaemonClient {
     }
 
     pub fn try_dial(serial: &str, port: u16, flavor: RootFlavor) -> Result<Self, String> {
-        Self::try_dial_with_timeout(serial, port, flavor, 400)
+        Self::try_dial_with_timeout_and_hint(serial, port, flavor, 400, None)
     }
 
-    fn try_dial_with_timeout(
+    fn try_dial_with_timeout_and_hint(
         serial: &str,
         port: u16,
         flavor: RootFlavor,
         connect_timeout_ms: u64,
+        hw_serial_hint: Option<&str>,
     ) -> Result<Self, String> {
         let addr = SocketAddr::from(([127, 0, 0, 1], port));
         let stream = TcpStream::connect_timeout(&addr, Duration::from_millis(connect_timeout_ms))
@@ -842,7 +1280,7 @@ impl DaemonClient {
         };
 
         // Authenticate immediately on TCP connect before sending any command (`TECH-P0-02`)
-        if let Some(tok) = daemon_auth_token(serial) {
+        if let Some(tok) = daemon_auth_token_with_hint(serial, hw_serial_hint) {
             let auth_resp = client.request_with_timeout(&format!("auth {}", tok), 2500)?;
             check_agent_ok(&auth_resp)
                 .map_err(|e| format!("Daemon authentication failed on {}: {}", serial, e))?;
@@ -952,8 +1390,14 @@ fn infer_transport(serial: &str) -> &'static str {
     }
 }
 
-fn parse_adb_devices_l_output(stdout: &str) -> Vec<AdbDeviceInfo> {
-    let mut devices = Vec::new();
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedAdbDeviceRow {
+    info: AdbDeviceInfo,
+    transport_id: String,
+}
+
+fn parse_adb_devices_l_rows(stdout: &str) -> Vec<ParsedAdbDeviceRow> {
+    let mut rows = Vec::new();
     for line in stdout.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with("List of devices") || trimmed.starts_with('*')
@@ -978,6 +1422,7 @@ fn parse_adb_devices_l_output(stdout: &str) -> Vec<AdbDeviceInfo> {
         let mut model = String::new();
         let mut product = String::new();
         let mut device_codename = String::new();
+        let mut transport_id = String::new();
         for &tok in &tokens[meta_start..] {
             if let Some(val) = tok.strip_prefix("model:") {
                 model = val.to_string();
@@ -985,23 +1430,36 @@ fn parse_adb_devices_l_output(stdout: &str) -> Vec<AdbDeviceInfo> {
                 product = val.to_string();
             } else if let Some(val) = tok.strip_prefix("device:") {
                 device_codename = val.to_string();
+            } else if let Some(val) = tok.strip_prefix("transport_id:") {
+                transport_id = val.to_string();
             }
         }
         if product.is_empty() && !device_codename.is_empty() {
             product = device_codename;
         }
 
-        devices.push(AdbDeviceInfo {
-            serial: serial.to_string(),
-            state,
-            transport: infer_transport(serial).to_string(),
-            model,
-            product,
-            android_version: String::new(),
-            hw_serial: String::new(),
+        rows.push(ParsedAdbDeviceRow {
+            info: AdbDeviceInfo {
+                serial: serial.to_string(),
+                state,
+                transport: infer_transport(serial).to_string(),
+                model,
+                product,
+                android_version: String::new(),
+                hw_serial: String::new(),
+            },
+            transport_id,
         });
     }
-    devices
+    rows
+}
+
+#[cfg(test)]
+fn parse_adb_devices_l_output(stdout: &str) -> Vec<AdbDeviceInfo> {
+    parse_adb_devices_l_rows(stdout)
+        .into_iter()
+        .map(|r| r.info)
+        .collect()
 }
 
 fn parse_device_meta_output(raw: &str) -> (String, String) {
@@ -1015,9 +1473,9 @@ fn parse_device_meta_output(raw: &str) -> (String, String) {
     }
 }
 
-fn fetch_device_meta(serial: &str) -> Option<(String, String)> {
+fn fetch_device_meta_with_timeout(serial: &str, timeout_ms: u64) -> Option<(String, String)> {
     const META_CMD: &str = r#"v="$(getprop ro.build.version.release)"; s="$(getprop ro.serialno)"; if [ -z "$s" ] || [ "$s" = "unknown" ]; then s="$(getprop ro.boot.serialno)"; fi; printf '%s|%s\n' "$v" "$s""#;
-    let out = run_adb_timeout(&["-s", serial, "shell", META_CMD], 2500).ok()?;
+    let out = run_adb_timeout(&["-s", serial, "shell", META_CMD], timeout_ms).ok()?;
     let (ver, hw) = parse_device_meta_output(&out);
     if ver.is_empty() && hw.is_empty() {
         None
@@ -1026,17 +1484,100 @@ fn fetch_device_meta(serial: &str) -> Option<(String, String)> {
     }
 }
 
+fn fetch_device_meta(serial: &str) -> Option<(String, String)> {
+    fetch_device_meta_with_timeout(serial, 2500)
+}
+
+fn is_device_meta_entry_valid(
+    serial: &str,
+    entry: &CachedDeviceMeta,
+    transport_id: &str,
+    model: &str,
+    product: &str,
+    now: Instant,
+) -> bool {
+    if entry.transport_id != transport_id || entry.model != model || entry.product != product {
+        return false;
+    }
+    if is_wireless_serial(serial)
+        && now.saturating_duration_since(entry.cached_at) > WIRELESS_DEVICE_META_TTL
+    {
+        return false;
+    }
+    true
+}
+
+fn record_probed_hw_serial_in_cache(serial: &str, android_version: Option<&str>, hw_serial: &str) {
+    if !is_verified_hw_serial(hw_serial) {
+        return;
+    }
+    let cache = DEVICE_META_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(mut guard) = cache.lock() {
+        let now = Instant::now();
+        if let Some(existing) = guard.get_mut(serial)
+            && existing.hw_serial == hw_serial
+        {
+            if let Some(v) = android_version
+                && !v.is_empty()
+            {
+                existing.android_version = v.to_string();
+            }
+            existing.cached_at = now;
+            return;
+        }
+        guard.insert(
+            serial.to_string(),
+            CachedDeviceMeta {
+                transport_id: String::new(),
+                model: String::new(),
+                product: String::new(),
+                android_version: android_version.unwrap_or("").to_string(),
+                hw_serial: hw_serial.to_string(),
+                cached_at: now,
+            },
+        );
+    }
+}
+
+/// Returns the verified physical hardware serial (`ro.serialno` / `ro.boot.serialno`) for `serial`
+/// using the in-memory metadata cache (honoring the 15s TTL for wireless serials) with a short
+/// on-device probe fallback when uncached or expired (`X-BUG-P1-12`, `X-BUG-P1-14`).
+pub fn resolve_hw_serial_cached_or_probe(serial: &str) -> Option<String> {
+    let trimmed = serial.trim();
+    if validate_serial(trimmed).is_err() {
+        return None;
+    }
+    if let Some(cache) = DEVICE_META_CACHE.get()
+        && let Ok(guard) = cache.lock()
+        && let Some(entry) = guard.get(trimmed)
+        && (!is_wireless_serial(trimmed)
+            || Instant::now().saturating_duration_since(entry.cached_at)
+                <= WIRELESS_DEVICE_META_TTL)
+        && is_verified_hw_serial(&entry.hw_serial)
+    {
+        return Some(entry.hw_serial.clone());
+    }
+
+    let (ver, hw) = fetch_device_meta_with_timeout(trimmed, 1500)?;
+    if !is_verified_hw_serial(&hw) {
+        return None;
+    }
+    record_probed_hw_serial_in_cache(trimmed, Some(&ver), &hw);
+    Some(hw)
+}
+
 /// Lists all attached ADB devices (`adb devices -l`) with transport/model/product metadata.
 /// When `enrich_online` is true, populates cached `android_version` (`ro.build.version.release`)
-/// and `hw_serial` (`ro.serialno`) for online devices (`state == "device"`).
+/// and `hw_serial` (`ro.serialno`) for online devices (`state == "device"`), validating cached
+/// entries by `(serial, transport_id, model, product)` and a 15s TTL for wireless serials (`X-BUG-P1-12`).
 pub fn list_adb_devices_detailed(enrich_online: bool) -> Result<Vec<AdbDeviceInfo>, String> {
-    let stdout = run_adb_timeout(&["devices", "-l"], 4000)?;
-    let mut devices = parse_adb_devices_l_output(&stdout);
+    let stdout = run_adb_timeout(&["devices", "-l"], 10_000)?;
+    let mut rows = parse_adb_devices_l_rows(&stdout);
 
-    let online_serials: HashSet<&str> = devices
+    let online_serials: HashSet<&str> = rows
         .iter()
-        .filter(|d| d.state == "device")
-        .map(|d| d.serial.as_str())
+        .filter(|r| r.info.state == "device")
+        .map(|r| r.info.serial.as_str())
         .collect();
 
     if let Some(cache) = DEVICE_META_CACHE.get()
@@ -1047,28 +1588,51 @@ pub fn list_adb_devices_detailed(enrich_online: bool) -> Result<Vec<AdbDeviceInf
 
     if enrich_online {
         let cache = DEVICE_META_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-        for dev in &mut devices {
-            if dev.state != "device" {
+        let now = Instant::now();
+        for row in &mut rows {
+            if row.info.state != "device" {
                 continue;
             }
-            let cached = cache
-                .lock()
-                .ok()
-                .and_then(|guard| guard.get(&dev.serial).cloned());
+            let cached = cache.lock().ok().and_then(|guard| {
+                guard.get(&row.info.serial).and_then(|entry| {
+                    if is_device_meta_entry_valid(
+                        &row.info.serial,
+                        entry,
+                        &row.transport_id,
+                        &row.info.model,
+                        &row.info.product,
+                        now,
+                    ) {
+                        Some((entry.android_version.clone(), entry.hw_serial.clone()))
+                    } else {
+                        None
+                    }
+                })
+            });
             if let Some((ver, hw)) = cached {
-                dev.android_version = ver;
-                dev.hw_serial = hw;
-            } else if let Some((ver, hw)) = fetch_device_meta(&dev.serial) {
+                row.info.android_version = ver;
+                row.info.hw_serial = hw;
+            } else if let Some((ver, hw)) = fetch_device_meta(&row.info.serial) {
                 if let Ok(mut guard) = cache.lock() {
-                    guard.insert(dev.serial.clone(), (ver.clone(), hw.clone()));
+                    guard.insert(
+                        row.info.serial.clone(),
+                        CachedDeviceMeta {
+                            transport_id: row.transport_id.clone(),
+                            model: row.info.model.clone(),
+                            product: row.info.product.clone(),
+                            android_version: ver.clone(),
+                            hw_serial: hw.clone(),
+                            cached_at: Instant::now(),
+                        },
+                    );
                 }
-                dev.android_version = ver;
-                dev.hw_serial = hw;
+                row.info.android_version = ver;
+                row.info.hw_serial = hw;
             }
         }
     }
 
-    Ok(devices)
+    Ok(rows.into_iter().map(|r| r.info).collect())
 }
 
 fn parse_adb_devices_output(stdout: &str) -> Vec<AdbDeviceEntry> {
@@ -1089,6 +1653,21 @@ fn parse_adb_devices_output(stdout: &str) -> Vec<AdbDeviceEntry> {
     }
     entries
 }
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolveSerialError {
+    pub code: &'static str,
+    pub message: String,
+    pub candidates: Vec<String>,
+}
+
+impl fmt::Display for ResolveSerialError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.message)
+    }
+}
+
+impl std::error::Error for ResolveSerialError {}
 
 fn format_no_online_devices_error(entries: &[AdbDeviceEntry]) -> String {
     let unauthorized: Vec<&str> = entries
@@ -1125,13 +1704,15 @@ fn format_no_online_devices_error(entries: &[AdbDeviceEntry]) -> String {
     }
 
     if hints.is_empty() {
-        "No online ADB devices found (`adb devices`). Connect an Android device with USB debugging enabled or run `droiddom wifi connect <ip:port>`.".into()
+        "No online ADB devices found (`adb devices`). Connect an Android device with USB debugging enabled, or pair/connect wirelessly with `droiddom wifi pair <ip:port> <code>` and `droiddom wifi connect <ip:port>`.".into()
     } else {
         format!("No online ADB devices available — {}.", hints.join("; "))
     }
 }
 
-fn resolve_from_device_entries(entries: &[AdbDeviceEntry]) -> Result<String, String> {
+fn resolve_from_device_entries_detailed(
+    entries: &[AdbDeviceEntry],
+) -> Result<String, ResolveSerialError> {
     let online: Vec<&str> = entries
         .iter()
         .filter(|e| e.state == "device")
@@ -1139,20 +1720,127 @@ fn resolve_from_device_entries(entries: &[AdbDeviceEntry]) -> Result<String, Str
         .collect();
 
     match online.len() {
-        0 => Err(format_no_online_devices_error(entries)),
+        0 => {
+            let unauthorized: Vec<String> = entries
+                .iter()
+                .filter(|e| e.state == "unauthorized")
+                .map(|e| e.serial.clone())
+                .collect();
+            let offline: Vec<String> = entries
+                .iter()
+                .filter(|e| e.state == "offline")
+                .map(|e| e.serial.clone())
+                .collect();
+            let others: Vec<String> = entries
+                .iter()
+                .filter(|e| !matches!(e.state.as_str(), "device" | "unauthorized" | "offline"))
+                .map(|e| e.serial.clone())
+                .collect();
+            let message = format_no_online_devices_error(entries);
+            let (code, candidates) = if !unauthorized.is_empty() {
+                ("DEVICE_UNAUTHORIZED", unauthorized)
+            } else if !offline.is_empty() {
+                ("DEVICE_OFFLINE", offline)
+            } else {
+                ("NO_ONLINE_DEVICE", others)
+            };
+            Err(ResolveSerialError {
+                code,
+                message,
+                candidates,
+            })
+        }
         1 => {
-            validate_serial(online[0])?;
+            validate_serial(online[0]).map_err(|message| ResolveSerialError {
+                code: "INVALID_SERIAL",
+                message,
+                candidates: Vec::new(),
+            })?;
             Ok(online[0].to_string())
         }
-        _ => Err(format!(
-            "Multiple online ADB devices found: [{}]. Specify a target with CLI `-s <serial>`, MCP `serial` parameter, or `DROIDDOM_SERIAL=<serial>`.",
-            online.join(", ")
-        )),
+        _ => Err(ResolveSerialError {
+            code: "MULTIPLE_DEVICES",
+            message: format!(
+                "Multiple online ADB devices found: [{}]. Specify a target with CLI `-s <serial>`, MCP `serial` parameter, or `DROIDDOM_SERIAL=<serial>`.",
+                online.join(", ")
+            ),
+            candidates: online.into_iter().map(str::to_string).collect(),
+        }),
     }
 }
 
+#[cfg(test)]
+fn resolve_serial_against_entries(
+    entries: &[AdbDeviceEntry],
+    explicit_opt: Option<&str>,
+) -> Result<String, ResolveSerialError> {
+    if let Some(raw) = explicit_opt
+        && !raw.trim().is_empty()
+    {
+        let target = raw.trim();
+        validate_serial(target).map_err(|message| ResolveSerialError {
+            code: "INVALID_SERIAL",
+            message,
+            candidates: Vec::new(),
+        })?;
+        if let Some(entry) = entries.iter().find(|e| e.serial == target) {
+            return match entry.state.as_str() {
+                "device" => Ok(target.to_string()),
+                "unauthorized" => Err(ResolveSerialError {
+                    code: "DEVICE_UNAUTHORIZED",
+                    message: format!(
+                        "Device '{}' is unauthorized: unlock the phone and accept the 'Allow USB debugging' RSA prompt.",
+                        target
+                    ),
+                    candidates: vec![target.to_string()],
+                }),
+                "offline" => Err(ResolveSerialError {
+                    code: "DEVICE_OFFLINE",
+                    message: format!(
+                        "Device '{}' is offline: replug the USB cable or run `adb kill-server && adb start-server`.",
+                        target
+                    ),
+                    candidates: vec![target.to_string()],
+                }),
+                other => Err(ResolveSerialError {
+                    code: "NO_ONLINE_DEVICE",
+                    message: format!("Device '{}' is not online (state: {}).", target, other),
+                    candidates: vec![target.to_string()],
+                }),
+            };
+        }
+        let online_candidates: Vec<String> = entries
+            .iter()
+            .filter(|e| e.state == "device")
+            .map(|e| e.serial.clone())
+            .collect();
+        return Err(ResolveSerialError {
+            code: "DEVICE_NOT_FOUND",
+            message: if online_candidates.is_empty() {
+                format!(
+                    "Requested device '{}' not found in `adb devices` (no online devices attached).",
+                    target
+                )
+            } else {
+                format!(
+                    "Requested device '{}' not found in `adb devices` (online candidates: [{}]).",
+                    target,
+                    online_candidates.join(", ")
+                )
+            },
+            candidates: online_candidates,
+        });
+    }
+    resolve_from_device_entries_detailed(entries)
+}
+
+#[cfg(test)]
+fn resolve_from_device_entries(entries: &[AdbDeviceEntry]) -> Result<String, String> {
+    resolve_from_device_entries_detailed(entries).map_err(|e| e.message)
+}
+
 fn list_adb_device_entries() -> Result<Vec<AdbDeviceEntry>, String> {
-    let raw = run_adb_raw_timeout(&["devices"], 5000)?;
+    let raw = run_adb_raw_timeout(&["devices"], 10_000)?;
     let stdout = String::from_utf8_lossy(&raw.stdout);
     let stderr = String::from_utf8_lossy(&raw.stderr).trim().to_string();
     if !raw.success {
@@ -1179,23 +1867,42 @@ pub fn list_online_serials() -> Result<Vec<String>, String> {
         .collect())
 }
 
-pub fn resolve_serial(serial_opt: Option<&str>) -> Result<String, String> {
+/// Resolves the target ADB serial, returning structured machine-readable error codes
+/// (`NO_ONLINE_DEVICE`, `MULTIPLE_DEVICES`, `DEVICE_UNAUTHORIZED`, `DEVICE_OFFLINE`,
+/// `INVALID_SERIAL`, `DEVICE_NOT_FOUND`) and candidate serials (`X-BUG-P1-28`, `X-P2-01`).
+pub fn resolve_serial_detailed(serial_opt: Option<&str>) -> Result<String, ResolveSerialError> {
     if let Some(s) = serial_opt
         && !s.trim().is_empty()
     {
         let trimmed = s.trim();
-        validate_serial(trimmed)?;
+        validate_serial(trimmed).map_err(|message| ResolveSerialError {
+            code: "INVALID_SERIAL",
+            message,
+            candidates: Vec::new(),
+        })?;
         return Ok(trimmed.to_string());
     }
     if let Ok(env_s) = env::var("DROIDDOM_SERIAL")
         && !env_s.trim().is_empty()
     {
         let trimmed = env_s.trim();
-        validate_serial(trimmed)?;
+        validate_serial(trimmed).map_err(|message| ResolveSerialError {
+            code: "INVALID_SERIAL",
+            message,
+            candidates: Vec::new(),
+        })?;
         return Ok(trimmed.to_string());
     }
-    let entries = list_adb_device_entries()?;
-    resolve_from_device_entries(&entries)
+    let entries = list_adb_device_entries().map_err(|message| ResolveSerialError {
+        code: "NO_ONLINE_DEVICE",
+        message,
+        candidates: Vec::new(),
+    })?;
+    resolve_from_device_entries_detailed(&entries)
+}
+
+pub fn resolve_serial(serial_opt: Option<&str>) -> Result<String, String> {
+    resolve_serial_detailed(serial_opt).map_err(|e| e.message)
 }
 
 pub fn probe_root_flavor(serial: &str) -> RootFlavor {
@@ -1360,6 +2067,8 @@ fn clear_device_local_caches(serial: &str) {
     if validate_serial(serial).is_ok() {
         let _ = fs::remove_file(fastpath_cache_file(serial));
         let _ = fs::remove_file(token_file_path(serial));
+        let _ = fs::remove_file(legacy_temp_fastpath_file(serial));
+        let _ = fs::remove_file(legacy_temp_token_file_path(serial));
     }
 }
 
@@ -1404,21 +2113,68 @@ pub fn invalidate_device_caches(serial: &str) {
     }
 }
 
+fn clear_device_local_caches_if_port_matches(serial: &str, expected_port: u16) -> bool {
+    if validate_serial(serial).is_err() {
+        return false;
+    }
+    let fast_path = fastpath_cache_file(serial);
+    let matches_port = fs::read_to_string(&fast_path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<FastPathConnEntry>(&raw).ok())
+        .is_some_and(|entry| entry.serial == serial && entry.port == expected_port);
+    if matches_port {
+        clear_device_local_caches(serial);
+    }
+    matches_port
+}
+
+/// Port-scoped cache invalidation (`X-BUG-P1-13`): when `expected_forward_port` is `Some(port)`,
+/// ONLY removes `fastconn`/local caches matching `port` and ONLY removes the ADB forward on `port`,
+/// so a stale recovery thread can never wipe a newer session's freshly established forward/token.
+/// When `expected_forward_port` is `None`, falls back to full `invalidate_device_caches(serial)`.
+pub fn invalidate_device_caches_for_port(serial: &str, expected_forward_port: Option<u16>) {
+    let Some(exp_port) = expected_forward_port else {
+        invalidate_device_caches(serial);
+        return;
+    };
+    let trimmed = serial.trim();
+    if trimmed.is_empty() || validate_serial(trimmed).is_err() {
+        return;
+    }
+    let _ = clear_device_local_caches_if_port_matches(trimmed, exp_port);
+    for p in list_all_forwards_for_serial_fast(trimmed, 1200) {
+        if p == exp_port {
+            let port_spec = format!("tcp:{}", p);
+            if run_adb_timeout(&["-s", trimmed, "forward", "--remove", &port_spec], 1000).is_err() {
+                let _ = run_adb_timeout(&["forward", "--remove", &port_spec], 1000);
+            }
+        }
+    }
+}
+
 fn push_embedded_jar(serial: &str) -> Result<(), String> {
     let safe_serial = sanitize_serial_for_filename(serial);
     let fp = agent_jar_fingerprint();
-    let tmp_path: PathBuf = env::temp_dir().join(format!(
-        "droiddom-agent-{}-{}-{}.jar",
+    let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path: PathBuf = private_state_dir().join(format!(
+        "droiddom-agent-{}-{}-{}-{}.jar",
         fp,
         safe_serial,
-        std::process::id()
+        std::process::id(),
+        seq
     ));
     atomic_write_file(&tmp_path, EMBEDDED_AGENT_JAR)?;
 
-    let tmp_str = tmp_path
-        .to_str()
-        .ok_or_else(|| "Temp agent jar path is not valid UTF-8".to_string())?;
-    let push_res = run_adb_timeout(&["-s", serial, "push", tmp_str, REMOTE_JAR_PATH], 20_000);
+    let push_res = run_adb_os_timeout(
+        &[
+            OsStr::new("-s"),
+            OsStr::new(serial),
+            OsStr::new("push"),
+            tmp_path.as_os_str(),
+            OsStr::new(REMOTE_JAR_PATH),
+        ],
+        20_000,
+    );
     let _ = fs::remove_file(&tmp_path);
     push_res.map_err(|e| format!("adb push failed: {}", e))?;
 
@@ -1454,7 +2210,8 @@ fn spawn_remote_daemon(serial: &str, flavor: RootFlavor, auth_token: &str) -> Re
     };
 
     let wrapped = flavor.wrap_shell_cmd(&inner_start);
-    let mut cmd = Command::new("adb");
+    let adb = resolve_adb_binary()?;
+    let mut cmd = Command::new(&adb.path);
     apply_no_window(&mut cmd);
     let mut child = cmd
         .args(["-s", serial, "shell", &wrapped])
@@ -1513,28 +2270,144 @@ pub fn apply_oem_fleet_tuning(serial: &str, flavor: RootFlavor) -> Result<Vec<St
     Ok(applied)
 }
 
+fn remove_forwards_for_target_checked(
+    serial: &str,
+    remote_target: &str,
+) -> Result<(), Vec<String>> {
+    let mut errs = Vec::new();
+    for p in list_forwards_for_target(serial, remote_target) {
+        let spec = format!("tcp:{}", p);
+        if let Err(e1) = run_adb_timeout(&["-s", serial, "forward", "--remove", &spec], 3000)
+            && let Err(e2) = run_adb_timeout(&["forward", "--remove", &spec], 3000)
+        {
+            errs.push(format!(
+                "failed removing forward {} -> {} ({}; fallback: {})",
+                spec, remote_target, e1, e2
+            ));
+        }
+    }
+    let remaining = list_forwards_for_target(serial, remote_target);
+    if !remaining.is_empty() {
+        let ports: Vec<String> = remaining.iter().map(|p| format!("tcp:{}", p)).collect();
+        errs.push(format!(
+            "ADB forward(s) [{}] -> {} still active after removal",
+            ports.join(", "),
+            remote_target
+        ));
+    }
+    if errs.is_empty() { Ok(()) } else { Err(errs) }
+}
+
+fn verify_stop_shell_output(stdout: &str) -> Result<(), String> {
+    if stdout.lines().any(|l| l.trim() == "DROIDDOM_STILL_RUNNING") {
+        return Err(
+            "remote daemon process dev.droiddom.agent.Main is still running after pkill".into(),
+        );
+    }
+    if stdout.lines().any(|l| l.trim() == "DROIDDOM_STOPPED") {
+        return Ok(());
+    }
+    let preview: String = stdout.trim().chars().take(120).collect();
+    Err(format!(
+        "could not verify remote daemon process exit (unexpected shell output: {:?})",
+        preview
+    ))
+}
+
 pub fn stop_daemon(serial_opt: Option<&str>) -> Result<String, String> {
     let serial = resolve_serial(serial_opt)?;
+    let hw_serial =
+        cached_hw_serial_local_only(&serial).or_else(|| resolve_hw_serial_cached_or_probe(&serial));
     let flavor = probe_root_flavor(&serial);
-    if let Some(port) = find_existing_forward_port(&serial)
-        && let Ok(mut client) = DaemonClient::try_dial(&serial, port, flavor)
-    {
-        let _ = client.request_with_timeout("quit", 1500);
-    }
-    prune_forwards_for_target(&serial, DEVICE_TCP_TARGET);
-    prune_forwards_for_target(&serial, DEVICE_VIDEO_TCP_TARGET);
+    let mut errors: Vec<String> = Vec::new();
+    let mut quit_err: Option<String> = None;
 
-    let kill_cmd =
-        flavor.wrap_shell_cmd("pkill -f dev.droiddom.agent.Main >/dev/null 2>&1 || true");
-    let _ = run_adb_timeout(&["-s", &serial, "shell", &kill_cmd], 4000);
+    if let Some(port) = find_existing_forward_port(&serial) {
+        match DaemonClient::try_dial(&serial, port, flavor) {
+            Ok(mut client) => match client.request_with_timeout("quit", 2000) {
+                Ok(resp) => {
+                    if let Err(e) = check_agent_ok(&resp) {
+                        quit_err = Some(format!("graceful quit RPC rejected: {}", e));
+                    } else {
+                        thread::sleep(Duration::from_millis(120));
+                    }
+                }
+                Err(e) if e.contains("Daemon closed connection") => {
+                    // Clean EOF as the daemon exits on `quit`.
+                    thread::sleep(Duration::from_millis(120));
+                }
+                Err(e) => {
+                    quit_err = Some(format!("graceful quit RPC failed: {}", e));
+                }
+            },
+            Err(e) => {
+                quit_err = Some(format!("could not dial warm daemon for quit: {}", e));
+            }
+        }
+    }
+
+    if let Err(mut fwd_errs) = remove_forwards_for_target_checked(&serial, DEVICE_TCP_TARGET) {
+        errors.append(&mut fwd_errs);
+    }
+    if let Err(mut vid_errs) = remove_forwards_for_target_checked(&serial, DEVICE_VIDEO_TCP_TARGET)
+    {
+        errors.append(&mut vid_errs);
+    }
+
+    let stop_and_verify_inner = "\
+        if (ps -A -o ARGS 2>/dev/null || ps -ef 2>/dev/null || ps 2>/dev/null) | grep -q '[d]ev\\.droiddom\\.agent\\.Main'; then \
+            pkill -f dev.droiddom.agent.Main 2>/dev/null || true; \
+            sleep 0.25; \
+            if (ps -A -o ARGS 2>/dev/null || ps -ef 2>/dev/null || ps 2>/dev/null) | grep -q '[d]ev\\.droiddom\\.agent\\.Main'; then \
+                pkill -9 -f dev.droiddom.agent.Main 2>/dev/null || true; \
+                sleep 0.2; \
+            fi; \
+        fi; \
+        if (ps -A -o ARGS 2>/dev/null || ps -ef 2>/dev/null || ps 2>/dev/null) | grep -q '[d]ev\\.droiddom\\.agent\\.Main'; then \
+            echo DROIDDOM_STILL_RUNNING; \
+        else \
+            echo DROIDDOM_STOPPED; \
+        fi";
+    let kill_cmd = flavor.wrap_shell_cmd(stop_and_verify_inner);
+    match run_adb_timeout(&["-s", &serial, "shell", &kill_cmd], 6000) {
+        Ok(out) => {
+            if let Err(verify_err) = verify_stop_shell_output(&out) {
+                if let Some(qe) = quit_err.take() {
+                    errors.push(qe);
+                }
+                errors.push(verify_err);
+            }
+        }
+        Err(shell_err) => {
+            if let Some(qe) = quit_err.take() {
+                errors.push(qe);
+            }
+            errors.push(format!("remote daemon stop shell failed: {}", shell_err));
+        }
+    }
+
     clear_device_local_caches(&serial);
+    if let Some(hw) = hw_serial.as_deref()
+        && hw != serial
+        && is_verified_hw_serial(hw)
+    {
+        let _ = fs::remove_file(token_file_path(hw));
+    }
     let _ = fs::remove_file(legacy_default_fastpath_file());
+
+    if !errors.is_empty() {
+        return Err(format!(
+            "Failed cleanly stopping daemon on {}: {}",
+            serial,
+            errors.join("; ")
+        ));
+    }
     Ok(serial)
 }
 
 #[allow(dead_code)]
 pub fn state_cache_path(serial: &str) -> PathBuf {
-    env::temp_dir().join(format!(
+    private_state_dir().join(format!(
         "droiddom_refs_{}.json",
         sanitize_serial_for_filename(serial)
     ))
@@ -1543,7 +2416,7 @@ pub fn state_cache_path(serial: &str) -> PathBuf {
 pub fn state_cache_path_for_scope(serial: &str, scope: &str) -> PathBuf {
     let safe_serial = sanitize_serial_for_filename(serial);
     let safe_scope = sanitize_serial_for_filename(scope);
-    env::temp_dir().join(format!("droiddom_refs_{}_{}.json", safe_serial, safe_scope))
+    private_state_dir().join(format!("droiddom_refs_{}_{}.json", safe_serial, safe_scope))
 }
 
 #[cfg(test)]
@@ -1597,6 +2470,14 @@ mod tests {
     #[test]
     fn test_sha256_and_jar_fingerprint() {
         assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
             sha256_prefix16_hex(b"abc"),
             "ba7816bf8f01cfea414140de5dae2223"
         );
@@ -1604,6 +2485,46 @@ mod tests {
         assert_eq!(fp.len(), 32);
         assert!(fp.bytes().all(|b| b.is_ascii_hexdigit()));
         assert_eq!(fp, agent_jar_fingerprint());
+    }
+
+    #[test]
+    fn test_private_state_dir_resolution() {
+        let win_lad = private_state_dir_from(
+            true,
+            Some(r"C:\Users\dev\AppData\Local"),
+            Some(r"C:\Users\dev"),
+            None,
+            None,
+            1000,
+        );
+        assert_eq!(
+            win_lad,
+            PathBuf::from(r"C:\Users\dev\AppData\Local")
+                .join("droiddom")
+                .join("state")
+        );
+
+        let unix_xdg = private_state_dir_from(
+            false,
+            None,
+            None,
+            Some("/run/user/1000"),
+            Some("/home/dev"),
+            1000,
+        );
+        assert_eq!(unix_xdg, PathBuf::from("/run/user/1000").join("droiddom"));
+
+        let unix_home = private_state_dir_from(false, None, None, None, Some("/home/dev"), 1000);
+        assert_eq!(
+            unix_home,
+            PathBuf::from("/home/dev").join(".droiddom").join("state")
+        );
+
+        let state_dir = private_state_dir();
+        assert!(state_dir.is_dir());
+        assert!(token_file_path("DEV1").starts_with(&state_dir));
+        assert!(fastpath_cache_file("DEV1").starts_with(&state_dir));
+        assert!(state_cache_path_for_scope("DEV1", "mcp").starts_with(&state_dir));
     }
 
     #[test]
@@ -1718,54 +2639,110 @@ R5CR001\tunauthorized
     }
 
     #[test]
-    fn test_spawn_lock_guard_live_pid_and_nonce_safety() {
-        let base = env::temp_dir().join(format!(
+    fn test_os_file_lock_and_spawn_lock_guard_contention_and_release() {
+        let base = private_state_dir().join(format!(
             "droiddom_lock_test_{}_{}.lock",
             std::process::id(),
-            generate_lock_nonce()
+            ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed)
         ));
         let _ = fs::remove_file(&base);
 
-        // 1. Live owner lock must NOT be unlinked on timeout (`R2-P1-15`)
-        let live_guard = SpawnLockGuard::acquire_at(base.clone(), "DEV_LOCK", 200, 120).unwrap();
-        let orig_content = fs::read_to_string(&base).unwrap();
-        let (pid, nonce) = parse_spawn_lock_content(&orig_content).unwrap();
-        assert_eq!(pid, std::process::id());
-        assert!(!nonce.is_empty());
+        // 1. Acquire OS lock and verify contention reports metadata without unlinking lockfile
+        let lock1 = OsFileLock::try_acquire(&base, "holder=worker1\n").unwrap();
+        assert_eq!(lock1.path(), base.as_path());
+        match OsFileLock::try_acquire(&base, "holder=worker2\n") {
+            Err(OsFileLockError::Contended(meta)) => {
+                assert!(
+                    meta.contains("holder=worker1"),
+                    "expected holder diagnostics, got {:?}",
+                    meta
+                );
+            }
+            Ok(_) => panic!("second OsFileLock::try_acquire must fail while lock1 is held"),
+            Err(OsFileLockError::Io(e)) => panic!("unexpected IO error on contention: {}", e),
+        }
 
-        let contend_err = SpawnLockGuard::acquire_at(base.clone(), "DEV_LOCK", 120, 120)
+        // SpawnLockGuard also respects the OS lock and never unlinks it on timeout
+        let contend_err = SpawnLockGuard::acquire_at(base.clone(), "DEV_LOCK", 120)
             .err()
-            .expect("contending lock against live PID must fail");
-        assert!(contend_err.contains("live PID"), "err={}", contend_err);
-        assert_eq!(
-            fs::read_to_string(&base).unwrap(),
-            orig_content,
-            "timeout must never unlink live owner's lockfile"
+            .expect("contending SpawnLockGuard must time out");
+        assert!(
+            contend_err.contains("holder=worker1"),
+            "err={}",
+            contend_err
         );
+        assert!(base.exists(), "timeout must never unlink active lockfile");
 
-        // 2. Drop removes lockfile when `{pid}:{nonce}` still matches
-        drop(live_guard);
-        assert!(!base.exists());
+        // 2. Dropping lock1 releases the OS lock cleanly (without unlinking path)
+        drop(lock1);
+        let lock2 = OsFileLock::try_acquire(&base, "holder=worker2\n").unwrap();
+        assert_eq!(fs::read_to_string(&base).unwrap(), "holder=worker2\n");
+        drop(lock2);
 
-        // 3. Dead PID lockfile IS reclaimed cleanly
-        let dead_pid: u32 = 999_999_999;
-        assert!(!is_pid_alive(dead_pid));
-        fs::write(&base, format!("{}:deadnonce1234\n", dead_pid)).unwrap();
-        let reclaimed = SpawnLockGuard::acquire_at(base.clone(), "DEV_LOCK", 250, 120).unwrap();
-        let new_content = fs::read_to_string(&base).unwrap();
-        assert_eq!(new_content.trim(), reclaimed.owner_tag);
-
-        // 4. Drop MUST NOT unlink another owner's newly written `{pid}:{nonce}`
-        let foreign_tag = format!("{}:foreignnonce9999\n", std::process::id());
-        fs::write(&base, &foreign_tag).unwrap();
-        drop(reclaimed);
-        assert_eq!(
-            fs::read_to_string(&base).unwrap(),
-            foreign_tag,
-            "Drop must never delete a lockfile owned by a different nonce"
-        );
+        // 3. SpawnLockGuard acquires cleanly after release
+        let guard = SpawnLockGuard::acquire_at(base.clone(), "DEV_LOCK", 200).unwrap();
+        assert!(fs::read_to_string(&base).unwrap().contains("DEV_LOCK"));
+        drop(guard);
 
         let _ = fs::remove_file(&base);
+    }
+
+    #[test]
+    fn test_verify_ping_privilege_and_stop_shell_verification() {
+        let root_ping: Value =
+            serde_json::from_str(r#"{"ok":true,"pong":true,"serial":"ABC","uid":0}"#).unwrap();
+        let shell_ping: Value =
+            serde_json::from_str(r#"{"ok":true,"pong":true,"serial":"ABC","uid":2000}"#).unwrap();
+        let no_uid_ping: Value =
+            serde_json::from_str(r#"{"ok":true,"pong":true,"serial":"ABC"}"#).unwrap();
+
+        assert_eq!(
+            verify_ping_privilege(&root_ping, PrivilegeMode::Root, RootFlavor::SuDashC).unwrap(),
+            Some(0)
+        );
+        assert!(
+            verify_ping_privilege(&shell_ping, PrivilegeMode::Root, RootFlavor::SuDashC).is_err()
+        );
+        assert!(
+            verify_ping_privilege(&no_uid_ping, PrivilegeMode::Root, RootFlavor::SuDashC).is_err()
+        );
+
+        assert_eq!(
+            verify_ping_privilege(&shell_ping, PrivilegeMode::Shell, RootFlavor::UnrootedShell)
+                .unwrap(),
+            Some(2000)
+        );
+        assert!(
+            verify_ping_privilege(&root_ping, PrivilegeMode::Shell, RootFlavor::UnrootedShell)
+                .is_err()
+        );
+        assert!(
+            verify_ping_privilege(
+                &no_uid_ping,
+                PrivilegeMode::Shell,
+                RootFlavor::UnrootedShell
+            )
+            .is_err()
+        );
+
+        assert!(
+            verify_ping_privilege(&root_ping, PrivilegeMode::Auto, RootFlavor::SuDashC).is_ok()
+        );
+        assert!(
+            verify_ping_privilege(&shell_ping, PrivilegeMode::Auto, RootFlavor::SuDashC).is_err()
+        );
+        assert!(
+            verify_ping_privilege(&shell_ping, PrivilegeMode::Auto, RootFlavor::UnrootedShell)
+                .is_ok()
+        );
+        assert!(
+            verify_ping_privilege(&root_ping, PrivilegeMode::Auto, RootFlavor::UnrootedShell)
+                .is_err()
+        );
+
+        assert!(verify_stop_shell_output("DROIDDOM_STOPPED\n").is_ok());
+        assert!(verify_stop_shell_output("DROIDDOM_STILL_RUNNING\n").is_err());
+        assert!(verify_stop_shell_output("").is_err());
     }
 
     #[test]
@@ -1876,8 +2853,29 @@ R5CR777777C            no permissions (user in plugdev group) usb:1-4 transport_
         }
         {
             let mut g = meta_cache.lock().unwrap();
-            g.insert(target_serial.clone(), ("15".into(), "HW_TARGET".into()));
-            g.insert(keep_serial.clone(), ("14".into(), "HW_KEEP".into()));
+            let now = Instant::now();
+            g.insert(
+                target_serial.clone(),
+                CachedDeviceMeta {
+                    transport_id: "1".into(),
+                    model: "Pixel".into(),
+                    product: "panther".into(),
+                    android_version: "15".into(),
+                    hw_serial: "HW_TARGET".into(),
+                    cached_at: now,
+                },
+            );
+            g.insert(
+                keep_serial.clone(),
+                CachedDeviceMeta {
+                    transport_id: "2".into(),
+                    model: "Pixel".into(),
+                    product: "husky".into(),
+                    android_version: "14".into(),
+                    hw_serial: "HW_KEEP".into(),
+                    cached_at: now,
+                },
+            );
         }
 
         let target_fast = fastpath_cache_file(&target_serial);
@@ -1899,10 +2897,9 @@ R5CR777777C            no permissions (user in plugdev group) usb:1-4 transport_
         {
             let g = meta_cache.lock().unwrap();
             assert!(!g.contains_key(&target_serial));
-            assert_eq!(
-                g.get(&keep_serial),
-                Some(&("14".to_string(), "HW_KEEP".to_string()))
-            );
+            let kept = g.get(&keep_serial).expect("keep_serial must remain cached");
+            assert_eq!(kept.android_version, "14");
+            assert_eq!(kept.hw_serial, "HW_KEEP");
         }
         assert!(!target_fast.exists());
         assert!(!target_tok.exists());
@@ -1920,5 +2917,171 @@ R5CR777777C            no permissions (user in plugdev group) usb:1-4 transport_
         let bound_port = listener.local_addr().unwrap().port();
         assert!(is_local_port_listening(bound_port));
         drop(listener);
+    }
+
+    #[test]
+    fn test_x_bug_p1_28_and_x_p2_01_resolve_serial_detailed_codes() {
+        // Invalid explicit serial syntax -> INVALID_SERIAL
+        let inv = resolve_serial_detailed(Some("-bad-serial")).unwrap_err();
+        assert_eq!(inv.code, "INVALID_SERIAL");
+        assert!(inv.candidates.is_empty());
+
+        // Empty devices -> NO_ONLINE_DEVICE with `droiddom wifi pair` guidance (`X-P2-01`)
+        let empty_err = resolve_from_device_entries_detailed(&[]).unwrap_err();
+        assert_eq!(empty_err.code, "NO_ONLINE_DEVICE");
+        assert!(empty_err.candidates.is_empty());
+        assert!(
+            empty_err.message.contains("droiddom wifi pair"),
+            "msg={}",
+            empty_err.message
+        );
+        assert!(
+            empty_err.message.contains("droiddom wifi connect"),
+            "msg={}",
+            empty_err.message
+        );
+
+        // Multiple online devices -> MULTIPLE_DEVICES with candidate list
+        let multi =
+            parse_adb_devices_output("List of devices attached\nDEV_A\tdevice\nDEV_B\tdevice\n");
+        let multi_err = resolve_from_device_entries_detailed(&multi).unwrap_err();
+        assert_eq!(multi_err.code, "MULTIPLE_DEVICES");
+        assert_eq!(multi_err.candidates, vec!["DEV_A", "DEV_B"]);
+
+        // Unauthorized device -> DEVICE_UNAUTHORIZED
+        let unauth = parse_adb_devices_output("List of devices attached\nR5CR001\tunauthorized\n");
+        let unauth_err = resolve_from_device_entries_detailed(&unauth).unwrap_err();
+        assert_eq!(unauth_err.code, "DEVICE_UNAUTHORIZED");
+        assert_eq!(unauth_err.candidates, vec!["R5CR001"]);
+
+        // Offline device -> DEVICE_OFFLINE
+        let offline =
+            parse_adb_devices_output("List of devices attached\n192.168.1.8:5555\toffline\n");
+        let offline_err = resolve_from_device_entries_detailed(&offline).unwrap_err();
+        assert_eq!(offline_err.code, "DEVICE_OFFLINE");
+        assert_eq!(offline_err.candidates, vec!["192.168.1.8:5555"]);
+
+        // Explicit serial lookup against entries -> DEVICE_NOT_FOUND with online candidates
+        let single = parse_adb_devices_output("List of devices attached\nDEV_A\tdevice\n");
+        let not_found = resolve_serial_against_entries(&single, Some("DEV_MISSING")).unwrap_err();
+        assert_eq!(not_found.code, "DEVICE_NOT_FOUND");
+        assert_eq!(not_found.candidates, vec!["DEV_A"]);
+        assert_eq!(
+            resolve_serial_against_entries(&single, Some("DEV_A")).unwrap(),
+            "DEV_A"
+        );
+    }
+
+    #[test]
+    fn test_x_bug_p1_12_13_14_meta_cache_shared_token_and_port_scoped_invalidation() {
+        // 1. DEVICE_META_CACHE validates (transport_id, model, product) and 15s wireless TTL (`X-BUG-P1-12`)
+        let rows = parse_adb_devices_l_rows(
+            "List of devices attached\n\
+             192.168.1.50:5555 device product:husky model:Pixel_8_Pro transport_id:42\n",
+        );
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].transport_id, "42");
+
+        let now = Instant::now();
+        let entry = CachedDeviceMeta {
+            transport_id: "42".into(),
+            model: "Pixel_8_Pro".into(),
+            product: "husky".into(),
+            android_version: "15".into(),
+            hw_serial: "HW_PHONE_A".into(),
+            cached_at: now,
+        };
+        assert!(is_device_meta_entry_valid(
+            "192.168.1.50:5555",
+            &entry,
+            "42",
+            "Pixel_8_Pro",
+            "husky",
+            now + Duration::from_secs(10),
+        ));
+        // Transport ID / model / product change invalidates immediately (DHCP reuse protection)
+        assert!(!is_device_meta_entry_valid(
+            "192.168.1.50:5555",
+            &entry,
+            "43",
+            "Pixel_8_Pro",
+            "husky",
+            now + Duration::from_secs(1),
+        ));
+        assert!(!is_device_meta_entry_valid(
+            "192.168.1.50:5555",
+            &entry,
+            "42",
+            "Pixel_9",
+            "husky",
+            now + Duration::from_secs(1),
+        ));
+        // Wireless serial expires after 15s TTL; USB serial does not
+        assert!(!is_device_meta_entry_valid(
+            "192.168.1.50:5555",
+            &entry,
+            "42",
+            "Pixel_8_Pro",
+            "husky",
+            now + Duration::from_secs(16),
+        ));
+        assert!(is_device_meta_entry_valid(
+            "HW_PHONE_A",
+            &entry,
+            "42",
+            "Pixel_8_Pro",
+            "husky",
+            now + Duration::from_secs(120),
+        ));
+
+        // 2. USB and Wi-Fi aliases of the same hw_serial share one daemon token (`X-BUG-P1-14`)
+        let pid = std::process::id();
+        let hw = format!("HW_SHARED_{}", pid);
+        let wifi_alias = format!("192.0.2.{}:5555", (pid % 200) + 10);
+        let shared_tok = "0123456789abcdef0123456789abcdef";
+        record_probed_hw_serial_in_cache(&wifi_alias, Some("15"), &hw);
+        persist_daemon_auth_token_for_device(&wifi_alias, Some(&hw), shared_tok).unwrap();
+        assert_eq!(daemon_auth_token(&hw).as_deref(), Some(shared_tok));
+        assert_eq!(daemon_auth_token(&wifi_alias).as_deref(), Some(shared_tok));
+        assert!(token_file_path(&hw).exists());
+        assert!(!token_file_path(&wifi_alias).exists());
+
+        // 3. Port-scoped cache invalidation preserves newer session on a different port (`X-BUG-P1-13`)
+        let port_serial = format!("TEST_PORT_SCOPE_{}", pid);
+        let fast_entry = FastPathConnEntry {
+            serial: port_serial.clone(),
+            port: 41234,
+            flavor: RootFlavor::UnrootedShell,
+            mode_tag: mode_to_tag(PrivilegeMode::Auto),
+            jar_len: EMBEDDED_AGENT_JAR.len(),
+            jar_fp: agent_jar_fingerprint().to_string(),
+            device_serialno: Some(port_serial.clone()),
+            agent_version: Some("0.4".into()),
+            daemon_uid: Some(2000),
+        };
+        atomic_write_file(
+            &fastpath_cache_file(&port_serial),
+            serde_json::to_string(&fast_entry).unwrap().as_bytes(),
+        )
+        .unwrap();
+        atomic_write_file(&token_file_path(&port_serial), shared_tok.as_bytes()).unwrap();
+
+        assert!(!clear_device_local_caches_if_port_matches(
+            &port_serial,
+            55555
+        ));
+        assert!(fastpath_cache_file(&port_serial).exists());
+        assert!(token_file_path(&port_serial).exists());
+
+        assert!(clear_device_local_caches_if_port_matches(
+            &port_serial,
+            41234
+        ));
+        assert!(!fastpath_cache_file(&port_serial).exists());
+        assert!(!token_file_path(&port_serial).exists());
+
+        // Cleanup shared token fixtures
+        clear_device_local_caches(&wifi_alias);
+        clear_device_local_caches(&hw);
     }
 }
