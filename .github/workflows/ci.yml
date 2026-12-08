@@ -20,6 +20,79 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Lint Pure LF Line Endings & PowerShell AST Syntax
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          foreach ($lfFile in @(".github/workflows/ci.yml", ".github/workflows/release.yml", "scripts/build-agent.sh")) {
+            $bytes = [System.IO.File]::ReadAllBytes((Resolve-Path $lfFile))
+            if ($bytes -contains [byte]13) {
+              throw "CRLF (0x0D) byte detected in pure-LF file: $lfFile"
+            }
+          }
+
+          foreach ($psFile in @("scripts/install.ps1", "scripts/build-agent.ps1")) {
+            $tokens = $null
+            $parseErrors = $null
+            $fullPath = (Resolve-Path $psFile).Path
+            [void][System.Management.Automation.Language.Parser]::ParseFile($fullPath, [ref]$tokens, [ref]$parseErrors)
+            if ($parseErrors -and $parseErrors.Count -gt 0) {
+              $details = ($parseErrors | ForEach-Object { $_.ToString() }) -join "`n"
+              throw "PowerShell AST parse failed in ${psFile}:`n$details"
+            }
+          }
+
+          foreach ($wfFile in @(".github/workflows/release.yml", ".github/workflows/ci.yml")) {
+            $lines = [System.IO.File]::ReadAllLines((Resolve-Path $wfFile))
+            $pwshBlocks = 0
+            for ($i = 0; $i -lt $lines.Length; $i++) {
+              if ($lines[$i] -match '^\s*shell:\s*pwsh\s*$') {
+                $stepIndent = ($lines[$i] -replace '^(\s*).*$', '$1').Length
+                $runIdx = -1
+                for ($j = $i + 1; $j -lt $lines.Length; $j++) {
+                  $line = $lines[$j]
+                  if ($line -match '^\s*$' -or $line -match '^\s*#') { continue }
+                  $indent = ($line -replace '^(\s*).*$', '$1').Length
+                  if ($indent -lt $stepIndent -or $line -match '^\s*-\s') { break }
+                  if ($line -match '^\s*run:\s*\|\s*$') { $runIdx = $j; break }
+                }
+                if ($runIdx -ge 0) {
+                  $pwshBlocks++
+                  $blockLines = [System.Collections.Generic.List[string]]::new()
+                  $blockIndent = -1
+                  for ($k = $runIdx + 1; $k -lt $lines.Length; $k++) {
+                    $bl = $lines[$k]
+                    if ($bl.Trim().Length -eq 0) {
+                      $blockLines.Add("")
+                      continue
+                    }
+                    $curIndent = ($bl -replace '^(\s*).*$', '$1').Length
+                    if ($blockIndent -lt 0) {
+                      if ($curIndent -le $stepIndent) { break }
+                      $blockIndent = $curIndent
+                    }
+                    if ($curIndent -lt $blockIndent) { break }
+                    $blockLines.Add($bl.Substring($blockIndent))
+                  }
+                  $rawScript = $blockLines -join "`n"
+                  $sanitized = [regex]::Replace($rawScript, '\$\{\{[^}]+\}\}', 'gha_expr')
+                  $tokens = $null
+                  $parseErrors = $null
+                  [void][System.Management.Automation.Language.Parser]::ParseInput($sanitized, [ref]$tokens, [ref]$parseErrors)
+                  if ($parseErrors -and $parseErrors.Count -gt 0) {
+                    $details = ($parseErrors | ForEach-Object { $_.ToString() }) -join "`n"
+                    throw "PowerShell AST parse failed in ${wfFile} (line $($runIdx + 1)):`n$details"
+                  }
+                }
+              }
+            }
+            if ($wfFile.EndsWith("release.yml") -and $pwshBlocks -lt 3) {
+              throw "Expected at least 3 pwsh blocks in $wfFile, found $pwshBlocks"
+            }
+          }
+          Write-Host "Verified pure LF and PowerShell AST across workflows and scripts."
+
       - name: Install Linux WebKit2GTK system dependencies
         if: runner.os == 'Linux'
         run: |
@@ -37,22 +110,22 @@ jobs:
         with:
           packages: "platforms;android-35 build-tools;35.0.0"
 
-      - name: Build 19KB Android Resident Micro-Agent (Unix)
+      - name: Build Android Resident Micro-Agent (Unix)
         if: runner.os != 'Windows'
         run: bash scripts/build-agent.sh
 
-      - name: Build 19KB Android Resident Micro-Agent (Windows)
+      - name: Build Android Resident Micro-Agent (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          $SdkRoot = $env:ANDROID_HOME
-          $AndroidJar = Join-Path $SdkRoot "platforms\android-35\android.jar"
-          $D8Bat = Join-Path $SdkRoot "build-tools\35.0.0\d8.bat"
-          New-Item -ItemType Directory -Force -Path agent\build\classes | Out-Null
-          $JavaFiles = Get-ChildItem -Path agent\src -Recurse -Filter "*.java" | ForEach-Object { $_.FullName }
-          & javac --release 11 -encoding UTF-8 -cp $AndroidJar -d agent\build\classes $JavaFiles
-          $ClassFiles = Get-ChildItem -Path agent\build\classes -Recurse -Filter "*.class" | ForEach-Object { $_.FullName }
-          & $D8Bat --min-api 26 --release --lib $AndroidJar --output agent\build\droiddom-agent.jar $ClassFiles
+          $ErrorActionPreference = "Stop"
+          & .\scripts\build-agent.ps1
+          if ($LASTEXITCODE -ne 0) {
+            throw "build-agent.ps1 failed with exit code $LASTEXITCODE"
+          }
+          if (-not (Test-Path "agent\build\droiddom-agent.jar")) {
+            throw "agent\build\droiddom-agent.jar was not produced"
+          }
 
       - name: Install Rust Toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -65,5 +138,11 @@ jobs:
       - name: Cargo Check & Clippy
         run: cargo clippy --all-targets -- -D warnings
 
+      - name: Cargo Unit Tests
+        run: cargo test --locked
+
       - name: Cargo Build (Release)
         run: cargo build --release --locked
+
+      - name: MCP Protocol E2E Smoke Test (Protocol-Only)
+        run: node scripts/test-mcp-e2e.mjs --protocol-only

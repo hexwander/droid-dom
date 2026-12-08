@@ -7,22 +7,90 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.3.0)"
+        description: "Release tag (e.g. v0.4.0)"
         required: true
-        default: "v0.3.0"
+        default: "v0.4.0"
 
 permissions:
   contents: write
 
 env:
   CARGO_TERM_COLOR: always
+  # Pinned official Google Android SDK Platform-Tools r35.0.2 URLs & verified SHA-256 digests
+  PLATFORM_TOOLS_LINUX_URL: "https://dl.google.com/android/repository/platform-tools_r35.0.2-linux.zip"
+  PLATFORM_TOOLS_LINUX_SHA256: "acfdcccb123a8718c46c46c059b2f621140194e5ec1ac9d81715be3d6ab6cd0a"
+  PLATFORM_TOOLS_DARWIN_URL: "https://dl.google.com/android/repository/platform-tools_r35.0.2-darwin.zip"
+  PLATFORM_TOOLS_DARWIN_SHA256: "1820078db90bf21628d257ff052528af1c61bb48f754b3555648f5652fa35d78"
+  PLATFORM_TOOLS_WIN_URL: "https://dl.google.com/android/repository/platform-tools_r35.0.2-win.zip"
+  PLATFORM_TOOLS_WIN_SHA256: "2975a3eac0b19182748d64195375ad056986561d994fffbdc64332a516300bb9"
 
 jobs:
+  resolve-tag:
+    name: Resolve & Pin Immutable Tag Commit
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.pin.outputs.tag }}
+      commit_sha: ${{ steps.pin.outputs.commit_sha }}
+    steps:
+      - name: Resolve Target Tag to Immutable Commit SHA
+        id: pin
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RAW_TAG: ${{ inputs.tag || github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          TAG="${RAW_TAG#refs/tags/}"
+          if [[ ! "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "Error: Invalid release tag '${TAG}' (expected vX.Y.Z)." >&2
+            exit 1
+          fi
+          REMOTE_URL="https://x-access-token:${GH_TOKEN}@github.com/${REPO}.git"
+          LS_OUT="$(git ls-remote --tags "${REMOTE_URL}" "refs/tags/${TAG}" "refs/tags/${TAG}^{}")"
+          if [ -z "${LS_OUT}" ]; then
+            echo "Error: Tag 'refs/tags/${TAG}' does not exist in ${REPO}." >&2
+            exit 1
+          fi
+          COMMIT_SHA="$(printf '%s\n' "${LS_OUT}" | awk -v ref="refs/tags/${TAG}^{}" '$2 == ref { print $1; exit }')"
+          if [ -z "${COMMIT_SHA}" ]; then
+            COMMIT_SHA="$(printf '%s\n' "${LS_OUT}" | awk -v ref="refs/tags/${TAG}" '$2 == ref { print $1; exit }')"
+          fi
+          if [[ ! "${COMMIT_SHA}" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "Error: Failed to resolve 40-char commit SHA for tag '${TAG}' (got '${COMMIT_SHA}')." >&2
+            exit 1
+          fi
+          echo "Resolved release tag ${TAG} -> immutable commit ${COMMIT_SHA}"
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+          echo "commit_sha=${COMMIT_SHA}" >> "${GITHUB_OUTPUT}"
+
   build-agent:
-    name: Build Reproducible 19KB Android Micro-Agent
+    name: Validate Tag & Build Android Micro-Agent
+    needs: resolve-tag
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve-tag.outputs.commit_sha }}
+
+      - name: Verify Release Tag Matches Cargo.toml Version
+        env:
+          RELEASE_TAG: ${{ needs.resolve-tag.outputs.tag }}
+          EXPECTED_SHA: ${{ needs.resolve-tag.outputs.commit_sha }}
+        run: |
+          ACTUAL_SHA="$(git rev-parse HEAD)"
+          if [ "${ACTUAL_SHA}" != "${EXPECTED_SHA}" ]; then
+            echo "Error: Checked-out HEAD (${ACTUAL_SHA}) does not match pinned tag SHA (${EXPECTED_SHA})." >&2
+            exit 1
+          fi
+          CARGO_VER="$(grep -m1 '^version = ' Cargo.toml | sed -E 's/^version = "([^"]+)"/\1/')"
+          EXPECTED_TAG="v${CARGO_VER}"
+          echo "Cargo.toml version : ${CARGO_VER}"
+          echo "Release tag        : ${RELEASE_TAG}"
+          echo "Pinned commit SHA  : ${ACTUAL_SHA}"
+          if [ "${RELEASE_TAG}" != "${EXPECTED_TAG}" ]; then
+            echo "Error: Release tag '${RELEASE_TAG}' does not match Cargo.toml version ('${EXPECTED_TAG}')." >&2
+            exit 1
+          fi
 
       - uses: actions/setup-java@v4
         with:
@@ -43,7 +111,7 @@ jobs:
 
   build-binaries:
     name: Build Release Binary (${{ matrix.asset }})
-    needs: build-agent
+    needs: [resolve-tag, build-agent]
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -53,25 +121,32 @@ jobs:
             target: x86_64-pc-windows-msvc
             asset: droiddom-windows-x86_64
             ext: zip
+            can_run_native: true
           - os: windows-latest
             target: aarch64-pc-windows-msvc
             asset: droiddom-windows-aarch64
             ext: zip
+            can_run_native: false
           - os: macos-latest
             target: aarch64-apple-darwin
             asset: droiddom-macos-aarch64
             ext: tar.gz
+            can_run_native: true
           - os: macos-latest
             target: x86_64-apple-darwin
             asset: droiddom-macos-x86_64
             ext: tar.gz
+            can_run_native: false
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
             asset: droiddom-linux-x86_64
             ext: tar.gz
+            can_run_native: true
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve-tag.outputs.commit_sha }}
 
       - name: Download Freshly Built droiddom-agent.jar
         uses: actions/download-artifact@v4
@@ -97,22 +172,179 @@ jobs:
       - name: Build Single-File Release Binary
         run: cargo build --release --locked --target ${{ matrix.target }}
 
+      - name: Bundle Verified Official Minimal ADB (Unix)
+        if: runner.os != 'Windows'
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          TMP_PT="$(mktemp -d)"
+          trap 'rm -rf "${TMP_PT}"' EXIT
+          if [ "${{ runner.os }}" = "macOS" ]; then
+            # Official platform-tools darwin zip ships a universal binary supporting both aarch64 and x86_64 natively
+            PT_URL="${PLATFORM_TOOLS_DARWIN_URL}"
+            EXPECTED_SHA="${PLATFORM_TOOLS_DARWIN_SHA256}"
+          else
+            PT_URL="${PLATFORM_TOOLS_LINUX_URL}"
+            EXPECTED_SHA="${PLATFORM_TOOLS_LINUX_SHA256}"
+          fi
+          curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 --retry 3 --retry-delay 2 "${PT_URL}" -o "${TMP_PT}/platform-tools.zip"
+          if command -v sha256sum >/dev/null 2>&1; then
+            ACTUAL_SHA="$(sha256sum "${TMP_PT}/platform-tools.zip" | awk '{print tolower($1)}')"
+          else
+            ACTUAL_SHA="$(shasum -a 256 "${TMP_PT}/platform-tools.zip" | awk '{print tolower($1)}')"
+          fi
+          if [ "${ACTUAL_SHA}" != "${EXPECTED_SHA}" ]; then
+            echo "Error: SHA-256 mismatch for ${PT_URL}! Expected=${EXPECTED_SHA} Actual=${ACTUAL_SHA}" >&2
+            exit 1
+          fi
+          echo "Verified Platform-Tools SHA-256: ${ACTUAL_SHA}"
+          unzip -oq "${TMP_PT}/platform-tools.zip" "platform-tools/adb" "platform-tools/NOTICE.txt" -d "${TMP_PT}"
+          cp "${TMP_PT}/platform-tools/adb" dist/adb
+          cp "${TMP_PT}/platform-tools/NOTICE.txt" dist/ADB-NOTICE.txt
+          chmod +x dist/adb
+          ls -lh dist/adb dist/ADB-NOTICE.txt
+
+      - name: Bundle Verified Official Minimal ADB (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          # Official Windows adb.exe runs natively on x86_64 and cleanly on Windows ARM64 via x64 emulation
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $tmpDir = Join-Path $env:RUNNER_TEMP ("platform-tools-bundle-" + [Guid]::NewGuid().ToString("N"))
+          New-Item -ItemType Directory -Force -Path $tmpDir | Out-Null
+          try {
+            $zipPath = Join-Path $tmpDir "platform-tools.zip"
+            & curl.exe -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 --retry 3 --retry-delay 2 $env:PLATFORM_TOOLS_WIN_URL -o $zipPath
+            if ($LASTEXITCODE -ne 0) { throw "Failed to download $env:PLATFORM_TOOLS_WIN_URL" }
+            $actualSha = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($actualSha -ne $env:PLATFORM_TOOLS_WIN_SHA256.ToLowerInvariant()) {
+              throw "SHA-256 mismatch for Platform-Tools Windows ZIP! Expected=$($env:PLATFORM_TOOLS_WIN_SHA256) Actual=$actualSha"
+            }
+            Write-Host "Verified Platform-Tools SHA-256: $actualSha"
+            Expand-Archive -Path $zipPath -DestinationPath $tmpDir -Force
+            $ptDir = Join-Path $tmpDir "platform-tools"
+            foreach ($f in @("adb.exe", "AdbWinApi.dll", "AdbWinUsbApi.dll")) {
+              $src = Join-Path $ptDir $f
+              if (-not (Test-Path $src)) { throw "Missing required file in platform-tools archive: $f" }
+              Copy-Item -Path $src -Destination (Join-Path "dist" $f) -Force
+            }
+            $noticeSrc = Join-Path $ptDir "NOTICE.txt"
+            if (-not (Test-Path $noticeSrc)) { throw "Missing NOTICE.txt in platform-tools archive" }
+            Copy-Item -Path $noticeSrc -Destination (Join-Path "dist" "ADB-NOTICE.txt") -Force
+            Get-ChildItem dist\adb.exe, dist\AdbWinApi.dll, dist\AdbWinUsbApi.dll, dist\ADB-NOTICE.txt
+          } finally {
+            Remove-Item -Recurse -Force $tmpDir -ErrorAction SilentlyContinue
+          }
+
       - name: Package Archive (Unix)
         if: runner.os != 'Windows'
         run: |
+          set -euo pipefail
           mkdir -p dist
           cp "target/${{ matrix.target }}/release/droiddom" dist/
           cp SKILL.md README.md LICENSE dist/
-          tar -C dist -czf "${{ matrix.asset }}.${{ matrix.ext }}" droiddom SKILL.md README.md LICENSE
+          tar -C dist -czf "${{ matrix.asset }}.${{ matrix.ext }}" droiddom adb ADB-NOTICE.txt SKILL.md README.md LICENSE
 
       - name: Package Archive (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
+          $ErrorActionPreference = "Stop"
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           Copy-Item "target\${{ matrix.target }}\release\droiddom.exe" dist\
           Copy-Item SKILL.md, README.md, LICENSE dist\
-          Compress-Archive -Path dist\* -DestinationPath "${{ matrix.asset }}.${{ matrix.ext }}" -Force
+          $files = @(
+            "dist\droiddom.exe",
+            "dist\adb.exe",
+            "dist\AdbWinApi.dll",
+            "dist\AdbWinUsbApi.dll",
+            "dist\ADB-NOTICE.txt",
+            "dist\SKILL.md",
+            "dist\README.md",
+            "dist\LICENSE"
+          )
+          Compress-Archive -Path $files -DestinationPath "${{ matrix.asset }}.${{ matrix.ext }}" -Force
+
+      - name: Clean-PATH Zero-ADB Packaged Archive Smoke Test (Unix)
+        if: runner.os != 'Windows'
+        run: |
+          set -euo pipefail
+          SMOKE_DIR="$(mktemp -d)"
+          trap 'rm -rf "${SMOKE_DIR}"' EXIT
+          mkdir -p "${SMOKE_DIR}/empty_bin" "${SMOKE_DIR}/home"
+          tar -xzf "${{ matrix.asset }}.${{ matrix.ext }}" -C "${SMOKE_DIR}"
+          test -x "${SMOKE_DIR}/droiddom"
+          test -x "${SMOKE_DIR}/adb"
+          test -f "${SMOKE_DIR}/ADB-NOTICE.txt"
+          "${SMOKE_DIR}/adb" --version | grep -q "Android Debug Bridge version"
+          if [ "${{ matrix.can_run_native }}" = "true" ]; then
+            CARGO_VER="$(grep -m1 '^version = ' Cargo.toml | sed -E 's/^version = "([^"]+)"/\1/')"
+            JSON_OUT="$(env -i PATH="${SMOKE_DIR}/empty_bin" HOME="${SMOKE_DIR}/home" "${SMOKE_DIR}/droiddom" doctor --host-only --json)"
+            echo "${JSON_OUT}"
+            echo "${JSON_OUT}" | grep -q '"ok": true'
+            echo "${JSON_OUT}" | grep -q '"source": "bundled_sibling"'
+            echo "${JSON_OUT}" | grep -q "\"version\": \"${CARGO_VER}\""
+          fi
+
+      - name: Clean-PATH Zero-ADB Packaged Archive Smoke Test (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $smokeDir = Join-Path $env:RUNNER_TEMP ("smoke-" + [Guid]::NewGuid().ToString("N"))
+          New-Item -ItemType Directory -Force -Path $smokeDir | Out-Null
+          try {
+            Expand-Archive -Path "${{ matrix.asset }}.${{ matrix.ext }}" -DestinationPath $smokeDir -Force
+            foreach ($f in @("droiddom.exe", "adb.exe", "AdbWinApi.dll", "AdbWinUsbApi.dll", "ADB-NOTICE.txt")) {
+              if (-not (Test-Path (Join-Path $smokeDir $f))) { throw "Packaged archive missing $f" }
+            }
+            $adbVerOut = (& (Join-Path $smokeDir "adb.exe") --version | Out-String)
+            if ($LASTEXITCODE -ne 0 -or $adbVerOut -notmatch "Android Debug Bridge version") {
+              throw "Bundled adb.exe failed --version check: $adbVerOut"
+            }
+            if ("${{ matrix.can_run_native }}" -eq "true") {
+              $cargoToml = Get-Content -Path "Cargo.toml" -Raw
+              $cargoVer = ([regex]::Match($cargoToml, '(?m)^version\s*=\s*"([^"]+)"')).Groups[1].Value
+              $cleanHome = Join-Path $smokeDir "home"
+              New-Item -ItemType Directory -Force -Path $cleanHome | Out-Null
+              $saved = @{
+                PATH = $env:PATH
+                ANDROID_HOME = $env:ANDROID_HOME
+                ANDROID_SDK_ROOT = $env:ANDROID_SDK_ROOT
+                DROIDDOM_ADB = $env:DROIDDOM_ADB
+                ADB_PATH = $env:ADB_PATH
+                LOCALAPPDATA = $env:LOCALAPPDATA
+                USERPROFILE = $env:USERPROFILE
+              }
+              try {
+                $env:PATH = Join-Path $env:SystemRoot "System32"
+                Remove-Item Env:ANDROID_HOME -ErrorAction SilentlyContinue
+                Remove-Item Env:ANDROID_SDK_ROOT -ErrorAction SilentlyContinue
+                Remove-Item Env:DROIDDOM_ADB -ErrorAction SilentlyContinue
+                Remove-Item Env:ADB_PATH -ErrorAction SilentlyContinue
+                $env:LOCALAPPDATA = $cleanHome
+                $env:USERPROFILE = $cleanHome
+                $jsonOut = (& (Join-Path $smokeDir "droiddom.exe") doctor --host-only --json | Out-String)
+                if ($LASTEXITCODE -ne 0) { throw "Clean-PATH doctor --host-only --json exited ${LASTEXITCODE}: $jsonOut" }
+                Write-Host $jsonOut
+                $parsed = $jsonOut | ConvertFrom-Json
+                if (-not $parsed.ok) { throw "Expected doctor ok=true" }
+                if ($parsed.adb.source -ne "bundled_sibling") { throw "Expected bundled_sibling ADB, got $($parsed.adb.source)" }
+                if ($parsed.version -ne $cargoVer) { throw "Expected version $cargoVer, got $($parsed.version)" }
+              } finally {
+                foreach ($k in $saved.Keys) {
+                  if ($null -eq $saved[$k]) {
+                    Remove-Item "Env:$k" -ErrorAction SilentlyContinue
+                  } else {
+                    Set-Item "Env:$k" $saved[$k]
+                  }
+                }
+              }
+            }
+          } finally {
+            Remove-Item -Recurse -Force $smokeDir -ErrorAction SilentlyContinue
+          }
 
       - uses: actions/upload-artifact@v4
         with:
@@ -121,10 +353,22 @@ jobs:
 
   publish-release:
     name: Publish GitHub Release & Checksums
-    needs: [build-agent, build-binaries]
+    needs: [resolve-tag, build-agent, build-binaries]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve-tag.outputs.commit_sha }}
+
+      - name: Verify Release Tag Matches Cargo.toml Version
+        env:
+          RELEASE_TAG: ${{ needs.resolve-tag.outputs.tag }}
+        run: |
+          CARGO_VER="$(grep -m1 '^version = ' Cargo.toml | sed -E 's/^version = "([^"]+)"/\1/')"
+          if [ "${RELEASE_TAG}" != "v${CARGO_VER}" ]; then
+            echo "Error: Release tag '${RELEASE_TAG}' does not match Cargo.toml version 'v${CARGO_VER}'." >&2
+            exit 1
+          fi
 
       - name: Collect All Artifacts
         uses: actions/download-artifact@v4
@@ -141,7 +385,8 @@ jobs:
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ inputs.tag || github.ref_name }}
+          tag_name: ${{ needs.resolve-tag.outputs.tag }}
+          target_commitish: ${{ needs.resolve-tag.outputs.commit_sha }}
           generate_release_notes: true
           files: |
             artifacts/*

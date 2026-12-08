@@ -2,19 +2,35 @@
 /**
  * DroidDOM End-to-End MCP Protocol & Real Hardware Verification Suite
  * Verifies:
- *   1. MCP 2025-03-26 Newline-Delimited JSON-RPC (Claude Code / Cursor / Claude Desktop / SDK v1.x)
- *   2. Legacy Content-Length Header JSON-RPC (LSP-derived MCP hosts)
- *   3. All core MCP tools against a live Android phone (`android_list_devices`, `android_open`,
- *      `android_snapshot`, `android_click` with numeric & "@ref" string IDs, `android_handoff` gate)
+ *   1. Legacy Content-Length Header JSON-RPC (handshake enforcement, initialize, ping, 20 tools)
+ *   2. Strict JSON-RPC 2.0 envelope & MCP tool argument validation (scalar/no-ID rejection,
+ *      pre-init rejection, missing `action` rejection across tool families)
+ *   3. Standard Newline-Delimited MCP 2025-03-26 against a live Android phone (unless
+ *      `--protocol-only` is passed): passive `android_list_devices`, `android_control_status`,
+ *      explicit-serial `android_open`, `android_snapshot`, and `android_click` invalid-ref check
  */
-import { spawn, execFileSync } from "node:child_process";
+import { spawn } from "node:child_process";
+import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = path.resolve(__dirname, "..");
 const BIN =
   process.env.DROIDDOM_BIN ||
-  path.resolve(__dirname, "..", "target", "release", process.platform === "win32" ? "droiddom.exe" : "droiddom");
+  path.resolve(REPO_ROOT, "target", "release", process.platform === "win32" ? "droiddom.exe" : "droiddom");
+const PROTOCOL_ONLY = process.argv.includes("--protocol-only") || process.env.DROIDDOM_E2E_PROTOCOL_ONLY === "1";
+
+function readCargoVersion() {
+  const toml = fs.readFileSync(path.join(REPO_ROOT, "Cargo.toml"), "utf8");
+  const m = toml.match(/^version\s*=\s*"([^"]+)"/m);
+  if (!m) {
+    throw new Error("Could not parse version from Cargo.toml");
+  }
+  return m[1];
+}
+
+const EXPECTED_VERSION = readCargoVersion();
 
 function assert(cond, msg) {
   if (!cond) {
@@ -22,17 +38,50 @@ function assert(cond, msg) {
   }
 }
 
-async function testContentLengthFraming() {
-  console.log("[1/2] Testing Content-Length (LSP-style) MCP framing...");
-  const proc = spawn(BIN, ["mcp", "--headless"], { stdio: ["pipe", "pipe", "pipe"] });
+async function closeChildGracefully(proc) {
+  try {
+    proc.stdin.end();
+  } catch {
+    // ignore
+  }
+  await new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      try {
+        proc.kill();
+      } catch {
+        // ignore
+      }
+      resolve();
+    }, 3000);
+    proc.once("exit", () => {
+      clearTimeout(timer);
+      resolve();
+    });
+  });
+}
 
-  const sendCL = (obj) => {
-    const body = JSON.stringify(obj);
-    proc.stdin.write(`Content-Length: ${Buffer.byteLength(body)}\r\n\r\n${body}`);
-  };
+async function testContentLengthFramingAndValidation() {
+  console.log("[1/2] Testing Content-Length MCP framing, handshake & strict validation...");
+  const proc = spawn(BIN, ["mcp", "--headless"], { stdio: ["pipe", "pipe", "pipe"] });
+  let stderr = "";
+  proc.stderr.setEncoding("utf8");
+  proc.stderr.on("data", (d) => {
+    stderr += d;
+  });
 
   let buf = Buffer.alloc(0);
-  const responses = [];
+  const queue = [];
+  const waiters = [];
+
+  const dispatchMessage = (msg) => {
+    if (waiters.length > 0) {
+      const next = waiters.shift();
+      next(msg);
+    } else {
+      queue.push(msg);
+    }
+  };
+
   proc.stdout.on("data", (chunk) => {
     buf = Buffer.concat([buf, chunk]);
     while (true) {
@@ -45,49 +94,139 @@ async function testContentLengthFraming() {
       if (buf.length < headerEnd + 4 + len) break;
       const jsonStr = buf.subarray(headerEnd + 4, headerEnd + 4 + len).toString("utf8");
       buf = buf.subarray(headerEnd + 4 + len);
-      responses.push(JSON.parse(jsonStr));
+      dispatchMessage(JSON.parse(jsonStr));
     }
   });
 
-  sendCL({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2024-11-05" } });
-  sendCL({ jsonrpc: "2.0", method: "notifications/initialized" });
-  sendCL({ jsonrpc: "2.0", id: 2, method: "ping" });
-  sendCL({ jsonrpc: "2.0", id: 3, method: "tools/list" });
+  const nextResponse = (label, timeoutMs = 10000) => {
+    if (queue.length > 0) {
+      return Promise.resolve(queue.shift());
+    }
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        reject(new Error(`Timeout waiting for Content-Length response (${label}); stderr=${stderr}`));
+      }, timeoutMs);
+      waiters.push((msg) => {
+        clearTimeout(timer);
+        resolve(msg);
+      });
+    });
+  };
 
-  await new Promise((r) => setTimeout(r, 400));
-  proc.kill();
+  const sendCL = (obj) => {
+    const body = JSON.stringify(obj);
+    proc.stdin.write(`Content-Length: ${Buffer.byteLength(body)}\r\n\r\n${body}`);
+  };
 
-  assert(responses.length === 3, `Expected 3 Content-Length responses, got ${responses.length}`);
-  assert(responses[0].result?.serverInfo?.name === "droiddom", "initialize serverInfo mismatch");
-  assert(responses[2].result?.tools?.length === 20, `Expected 20 MCP tools, got ${responses[2].result?.tools?.length}`);
-  const toolNames = new Set(responses[2].result.tools.map((t) => t.name));
-  assert(toolNames.has("android_control_status"), "Missing android_control_status tool");
-  assert(toolNames.has("android_wake"), "Missing android_wake tool");
-  const sysTool = responses[2].result.tools.find((t) => t.name === "android_system");
-  const sysActions = new Set(sysTool?.inputSchema?.properties?.action?.enum || []);
-  assert(sysActions.has("screen_off"), "android_system missing screen_off action");
-  assert(sysActions.has("screen_on"), "android_system missing screen_on action");
-  assert(sysActions.has("rotate"), "android_system missing rotate action");
-  console.log("  ✓ Content-Length framing OK (initialize + ping + 20 tools + v0.4 android_system actions)");
+  try {
+    // 1. Pre-init tools/list MUST be rejected with -32002
+    sendCL({ jsonrpc: "2.0", id: 100, method: "tools/list" });
+    const preInitResp = await nextResponse("pre-init tools/list");
+    assert(preInitResp.id === 100, `Expected id=100, got ${preInitResp.id}`);
+    assert(preInitResp.error?.code === -32002, `Expected -32002 before initialize, got ${JSON.stringify(preInitResp)}`);
+
+    // 2. Malformed no-ID object and scalar JSON MUST return -32600
+    sendCL({ jsonrpc: "2.0" });
+    const badObjResp = await nextResponse("malformed no-id object");
+    assert(badObjResp.error?.code === -32600, `Expected -32600 for malformed no-ID object, got ${JSON.stringify(badObjResp)}`);
+
+    sendCL(42);
+    const scalarResp = await nextResponse("scalar payload");
+    assert(scalarResp.error?.code === -32600, `Expected -32600 for scalar payload, got ${JSON.stringify(scalarResp)}`);
+
+    // 3. Complete MCP initialize + notifications/initialized handshake
+    sendCL({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2024-11-05" } });
+    const initResp = await nextResponse("initialize");
+    assert(initResp.id === 1, "initialize id mismatch");
+    assert(initResp.result?.serverInfo?.name === "droiddom", "initialize serverInfo.name mismatch");
+    assert(
+      initResp.result?.serverInfo?.version === EXPECTED_VERSION,
+      `Expected serverInfo.version=${EXPECTED_VERSION}, got ${initResp.result?.serverInfo?.version}`
+    );
+
+    sendCL({ jsonrpc: "2.0", method: "notifications/initialized" });
+
+    sendCL({ jsonrpc: "2.0", id: 2, method: "ping" });
+    const pingResp = await nextResponse("ping");
+    assert(pingResp.id === 2 && pingResp.result !== undefined, "ping failed");
+
+    sendCL({ jsonrpc: "2.0", id: 3, method: "tools/list" });
+    const listResp = await nextResponse("tools/list");
+    assert(listResp.id === 3, "tools/list id mismatch");
+    assert(listResp.result?.tools?.length === 20, `Expected 20 MCP tools, got ${listResp.result?.tools?.length}`);
+    const toolNames = new Set(listResp.result.tools.map((t) => t.name));
+    assert(toolNames.has("android_control_status"), "Missing android_control_status tool");
+    assert(toolNames.has("android_wake"), "Missing android_wake tool");
+
+    const listDevTool = listResp.result.tools.find((t) => t.name === "android_list_devices");
+    assert(
+      listDevTool?.inputSchema?.properties?.probe?.type === "boolean",
+      "android_list_devices missing boolean `probe` property"
+    );
+
+    const sysTool = listResp.result.tools.find((t) => t.name === "android_system");
+    const sysActions = new Set(sysTool?.inputSchema?.properties?.action?.enum || []);
+    assert(sysActions.has("screen_off"), "android_system missing screen_off action");
+    assert(sysActions.has("screen_on"), "android_system missing screen_on action");
+    assert(sysActions.has("rotate"), "android_system missing rotate action");
+
+    const wifiTool = listResp.result.tools.find((t) => t.name === "android_wifi_adb");
+    const wifiActions = new Set(wifiTool?.inputSchema?.properties?.action?.enum || []);
+    assert(wifiActions.has("disable"), "android_wifi_adb missing disable action");
+
+    // 4. Strict validation: missing `action` MUST fail loudly (never silently default)
+    const validationCases = [
+      { id: 10, name: "android_app", arguments: { serial: "FAKE_SER" } },
+      { id: 11, name: "android_file", arguments: { serial: "FAKE_SER" } },
+      { id: 12, name: "android_wifi_adb", arguments: {} },
+      { id: 13, name: "android_system", arguments: { serial: "FAKE_SER" } },
+      { id: 14, name: "android_system", arguments: { serial: "FAKE_SER", action: "rotate", target: "45" } },
+    ];
+    for (const tc of validationCases) {
+      sendCL({ jsonrpc: "2.0", id: tc.id, method: "tools/call", params: { name: tc.name, arguments: tc.arguments } });
+      const r = await nextResponse(`validate ${tc.name}`);
+      assert(r.id === tc.id, `Validation response id mismatch for ${tc.name}`);
+      assert(r.result?.isError === true, `Expected isError=true for ${tc.name} with ${JSON.stringify(tc.arguments)}`);
+    }
+
+    console.log(
+      `  ✓ Content-Length framing, handshake, v${EXPECTED_VERSION} serverInfo, 20 tools & strict validation OK`
+    );
+  } finally {
+    await closeChildGracefully(proc);
+  }
 }
 
 async function testNewlineMcpLiveHardware() {
   console.log("[2/2] Testing Standard Newline MCP 2025-03-26 + Live Android Hardware...");
   const proc = spawn(BIN, ["mcp", "--headless"], { stdio: ["pipe", "pipe", "pipe"] });
+  let stderr = "";
+  proc.stderr.setEncoding("utf8");
+  proc.stderr.on("data", (d) => {
+    stderr += d;
+  });
 
   let lineBuf = "";
   const pending = new Map();
+  const unnamed = [];
+  const unnamedWaiters = [];
+
+  proc.stdout.setEncoding("utf8");
   proc.stdout.on("data", (chunk) => {
-    lineBuf += chunk.toString("utf8");
+    lineBuf += chunk;
     let idx;
     while ((idx = lineBuf.indexOf("\n")) !== -1) {
       const line = lineBuf.slice(0, idx).trim();
       lineBuf = lineBuf.slice(idx + 1);
       if (!line) continue;
       const msg = JSON.parse(line);
-      if (msg.id !== undefined && pending.has(msg.id)) {
+      if (msg.id !== undefined && msg.id !== null && pending.has(msg.id)) {
         pending.get(msg.id)(msg);
         pending.delete(msg.id);
+      } else if (unnamedWaiters.length > 0) {
+        unnamedWaiters.shift()(msg);
+      } else {
+        unnamed.push(msg);
       }
     }
   });
@@ -96,7 +235,10 @@ async function testNewlineMcpLiveHardware() {
   const callRpc = (method, params = {}) =>
     new Promise((resolve, reject) => {
       const id = nextId++;
-      const timer = setTimeout(() => reject(new Error(`Timeout waiting for ${method}`)), 12000);
+      const timer = setTimeout(
+        () => reject(new Error(`Timeout waiting for ${method}; stderr=${stderr}`)),
+        12000
+      );
       pending.set(id, (msg) => {
         clearTimeout(timer);
         resolve(msg);
@@ -104,66 +246,121 @@ async function testNewlineMcpLiveHardware() {
       proc.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
     });
 
-  const initRes = await callRpc("initialize", { protocolVersion: "2025-03-26" });
-  assert(initRes.result.protocolVersion === "2025-03-26", "Protocol negotiation failed");
-  proc.stdin.write(JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }) + "\n");
+  const awaitUnnamed = (label) => {
+    if (unnamed.length > 0) return Promise.resolve(unnamed.shift());
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`Timeout waiting for ${label}`)), 5000);
+      unnamedWaiters.push((msg) => {
+        clearTimeout(timer);
+        resolve(msg);
+      });
+    });
+  };
 
-  const pingRes = await callRpc("ping");
-  assert(pingRes.result !== undefined, "ping failed");
+  try {
+    // Verify newline scalar JSON returns JSON-RPC -32600 (not -32700 parse error)
+    proc.stdin.write("true\n");
+    const scalarRes = await awaitUnnamed("newline scalar");
+    assert(
+      scalarRes.error?.code === -32600,
+      `Expected -32600 for newline scalar JSON, got ${JSON.stringify(scalarRes)}`
+    );
 
-  const devRes = await callRpc("tools/call", { name: "android_list_devices", arguments: {} });
-  const fleet = JSON.parse(devRes.result.content[0].text);
-  assert(Array.isArray(fleet) && fleet.length >= 1, "No online Android device found for live test");
-  const onlineDev = fleet.find((d) => d.state === "device") || fleet[0];
-  assert(
-    onlineDev.transport === "usb" || onlineDev.transport === "wifi",
-    `Expected transport usb|wifi, got ${onlineDev.transport}`
-  );
-  assert(onlineDev.state === "device", `Expected online device state='device', got ${onlineDev.state}`);
-  assert(
-    typeof onlineDev.android_version === "string" && onlineDev.android_version.length > 0,
-    "Missing android_version in android_list_devices response"
-  );
-  console.log(
-    `  ✓ android_list_devices -> ${onlineDev.serial} [${onlineDev.transport}/${onlineDev.state}] (${onlineDev.model}, Android ${onlineDev.android_version}, ${onlineDev.android_sdk}, warm=${onlineDev.warm_rtt_ms.toFixed(2)}ms)`
-  );
+    const initRes = await callRpc("initialize", { protocolVersion: "2025-03-26" });
+    assert(initRes.result?.protocolVersion === "2025-03-26", "Protocol negotiation failed");
+    assert(initRes.result?.serverInfo?.version === EXPECTED_VERSION, "Newline initialize version mismatch");
+    proc.stdin.write(JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }) + "\n");
 
-  // Verify android_system rotate validation fails cleanly on invalid orientation
-  const badRotRes = await callRpc("tools/call", {
-    name: "android_system",
-    arguments: { serial: onlineDev.serial, action: "rotate", target: "45" },
-  });
-  assert(badRotRes.result?.isError === true, "Expected invalid rotate mode to return isError=true");
-  console.log("  ✓ android_system rotate input validation OK");
+    const pingRes = await callRpc("ping");
+    assert(pingRes.result !== undefined, "ping failed");
 
-  // Open Display Settings via `android_open`
-  const openRes = await callRpc("tools/call", {
-    name: "android_open",
-    arguments: { target: "display", label: "Open Display Settings" },
-  });
-  assert(!openRes.result.isError, `android_open failed: ${openRes.result.content[0].text}`);
-  await new Promise((r) => setTimeout(r, 600));
+    if (PROTOCOL_ONLY) {
+      console.log("  ✓ Newline MCP 2025-03-26 protocol checks OK (--protocol-only; live device checks skipped)");
+      return;
+    }
 
-  // Snapshot via `android_snapshot`
-  const t0 = performance.now();
-  const snapRes = await callRpc("tools/call", {
-    name: "android_snapshot",
-    arguments: { wake_if_needed: true },
-  });
-  const snapMs = (performance.now() - t0).toFixed(1);
-  const domText = snapRes.result.content[0].text;
-  assert(domText.includes("[DroidDOM"), "Snapshot header missing");
-  console.log(`  ✓ android_snapshot (${snapMs} ms) -> ${domText.split("\n")[0]}`);
+    // Passive default `android_list_devices` (must NOT spawn daemons; returns probed: false)
+    const devRes = await callRpc("tools/call", { name: "android_list_devices", arguments: {} });
+    assert(!devRes.result?.isError, `android_list_devices failed: ${devRes.result?.content?.[0]?.text}`);
+    const parsed = JSON.parse(devRes.result.content[0].text);
+    assert(
+      parsed && typeof parsed.adb === "object" && typeof parsed.adb.path === "string" && parsed.adb.path.length > 0,
+      "Missing adb.path in android_list_devices response"
+    );
+    assert(
+      typeof parsed.adb.source === "string" && parsed.adb.source.length > 0,
+      "Missing adb.source in android_list_devices response"
+    );
+    assert(parsed.probed === false, `Expected passive android_list_devices probed=false, got ${parsed.probed}`);
+    assert(
+      Array.isArray(parsed.devices) && parsed.devices.length >= 1,
+      "No Android device found for live test (pass --protocol-only to run without a device)"
+    );
+    const onlineDev = parsed.devices.find((d) => d.state === "device");
+    assert(onlineDev, "No online ADB device (state='device') attached for live test");
+    assert(
+      onlineDev.transport === "usb" || onlineDev.transport === "wifi",
+      `Expected transport usb|wifi, got ${onlineDev.transport}`
+    );
+    console.log(
+      `  ✓ android_list_devices (passive) [adb=${parsed.adb.source}:${parsed.adb.path}] -> ${onlineDev.serial} [${onlineDev.transport}/${onlineDev.state}] (${onlineDev.model}, Android ${onlineDev.android_version || "?"})`
+    );
 
-  // Test tolerant string "@ref" parsing (`"@4"` or first clickable ref)
-  const matchClickable = domText.match(/@(\d+)\s+\[[^\]]*click[^\]]*\]/);
-  assert(matchClickable, "Expected at least one clickable @ref in Display Settings");
-  const targetRefStr = `@${matchClickable[1]}`;
-  console.log(`  ✓ Verified tolerant string @ref parser Ready (found clickable ${targetRefStr})`);
+    // Control status with explicit serial
+    const ctrlRes = await callRpc("tools/call", {
+      name: "android_control_status",
+      arguments: { serial: onlineDev.serial },
+    });
+    assert(!ctrlRes.result?.isError, `android_control_status failed: ${ctrlRes.result?.content?.[0]?.text}`);
+    const ctrl = JSON.parse(ctrlRes.result.content[0].text);
+    assert(ctrl.serial === onlineDev.serial, "android_control_status serial mismatch");
+    assert(typeof ctrl.mode === "string" && typeof ctrl.agent_allowed === "boolean", "Invalid android_control_status shape");
+    console.log(`  ✓ android_control_status (${ctrl.serial}) -> mode=${ctrl.mode}, agent_allowed=${ctrl.agent_allowed}`);
 
-  proc.kill();
-  console.log("ALL MCP E2E PROTOCOL & HARDWARE CHECKS PASSED!");
+    // Verify android_system rotate validation fails cleanly on invalid orientation
+    const badRotRes = await callRpc("tools/call", {
+      name: "android_system",
+      arguments: { serial: onlineDev.serial, action: "rotate", target: "45" },
+    });
+    assert(badRotRes.result?.isError === true, "Expected invalid rotate mode to return isError=true");
+    console.log("  ✓ android_system rotate input validation OK");
+
+    // Open Display Settings with explicit serial
+    const openRes = await callRpc("tools/call", {
+      name: "android_open",
+      arguments: { serial: onlineDev.serial, target: "display", label: "Open Display Settings" },
+    });
+    assert(!openRes.result?.isError, `android_open failed: ${openRes.result?.content?.[0]?.text}`);
+    await new Promise((r) => setTimeout(r, 600));
+
+    // Snapshot with explicit serial
+    const t0 = performance.now();
+    const snapRes = await callRpc("tools/call", {
+      name: "android_snapshot",
+      arguments: { serial: onlineDev.serial, wake_if_needed: true },
+    });
+    assert(!snapRes.result?.isError, `android_snapshot failed: ${snapRes.result?.content?.[0]?.text}`);
+    const snapMs = (performance.now() - t0).toFixed(1);
+    const domText = snapRes.result.content[0].text;
+    assert(domText.includes("[DroidDOM"), "Snapshot header missing");
+    console.log(`  ✓ android_snapshot (${snapMs} ms) -> ${domText.split("\n")[0]}`);
+
+    const matchClickable = domText.match(/@(\d+)\s+\[[^\]]*click[^\]]*\]/);
+    assert(matchClickable, "Expected at least one clickable @ref in Display Settings");
+    console.log(`  ✓ Verified snapshot clickable @ref present (@${matchClickable[1]})`);
+
+    // Verify in-memory @ref lookup rejects nonexistent ref cleanly with explicit serial
+    const badClickRes = await callRpc("tools/call", {
+      name: "android_click",
+      arguments: { serial: onlineDev.serial, ref_id: "@999999" },
+    });
+    assert(badClickRes.result?.isError === true, "Expected invalid @999999 click to return isError=true");
+    console.log("  ✓ android_click unknown @ref error handling OK");
+  } finally {
+    await closeChildGracefully(proc);
+  }
 }
 
-await testContentLengthFraming();
+await testContentLengthFramingAndValidation();
 await testNewlineMcpLiveHardware();
+console.log("ALL MCP E2E CHECKS PASSED!");
