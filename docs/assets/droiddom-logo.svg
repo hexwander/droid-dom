@@ -1,0 +1,49 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="192" height="192" viewBox="0 0 192 192" fill="none" role="img" aria-label="DroidDOM">
+  <title>DroidDOM</title>
+  <defs>
+    <linearGradient id="b-tile" x1="0" y1="0" x2="192" y2="192" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#1C2433"/>
+      <stop offset="0.55" stop-color="#10151E"/>
+      <stop offset="1" stop-color="#07090D"/>
+    </linearGradient>
+    <linearGradient id="b-rim" x1="0" y1="0" x2="0" y2="192" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.22"/>
+      <stop offset="0.5" stop-color="#FFFFFF" stop-opacity="0.06"/>
+      <stop offset="1" stop-color="#00E5FF" stop-opacity="0.14"/>
+    </linearGradient>
+    <linearGradient id="b-sheen" x1="0" y1="0" x2="0" y2="96" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.07"/>
+      <stop offset="1" stop-color="#FFFFFF" stop-opacity="0"/>
+    </linearGradient>
+    <radialGradient id="b-halo" cx="96" cy="104" r="78" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#00E5FF" stop-opacity="0.20"/>
+      <stop offset="1" stop-color="#00E5FF" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="b-frame" x1="4" y1="4.8" x2="20" y2="21" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#FFFFFF"/>
+      <stop offset="1" stop-color="#DFE2EB"/>
+    </linearGradient>
+    <filter id="b-glow" filterUnits="userSpaceOnUse" x="-4" y="-4" width="32" height="32" color-interpolation-filters="sRGB">
+      <feGaussianBlur stdDeviation="0.55" result="b"/>
+      <feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge>
+    </filter>
+  </defs>
+  <path d="M0 96C0 17 17 0 96 0S192 17 192 96 175 192 96 192 0 175 0 96Z" fill="url(#b-tile)"/>
+  <path d="M0 96C0 17 17 0 96 0S192 17 192 96 175 192 96 192 0 175 0 96Z" fill="url(#b-halo)"/>
+  <path d="M0 96C0 17 17 0 96 0S192 17 192 96 175 192 96 192 0 175 0 96Z" fill="url(#b-sheen)"/>
+  <path d="M0 95.25C0 16.867 16.867 0 95.25 0S190.5 16.867 190.5 95.25 173.633 190.5 95.25 190.5 0 173.633 0 95.25Z" transform="translate(0.75 0.75)" fill="none" stroke="url(#b-rim)" stroke-width="1.5"/>
+  <g transform="translate(24 25.5) scale(6)" fill="none">
+    <g filter="url(#b-glow)">
+      <path d="M8 2.5L9.5 4.8" stroke="#00E5FF" stroke-linecap="round" stroke-width="1.5"/>
+      <path d="M16 2.5L14.5 4.8" stroke="#00E5FF" stroke-linecap="round" stroke-width="1.5"/>
+    </g>
+    <rect x="4" y="4.8" width="16" height="16.2" rx="4" fill="#10141A" stroke="url(#b-frame)" stroke-width="1.5"/>
+    <rect x="6.2" y="7" width="11.6" height="11.8" rx="2.2" fill="#0A0E14" stroke="#3B494C" stroke-width="1"/>
+    <g filter="url(#b-glow)">
+      <path d="M10 10.2H8.6V15.6H10" stroke="#00E5FF" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.4"/>
+      <path d="M14 10.2H15.4V15.6H14" stroke="#00E5FF" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.4"/>
+      <circle cx="12" cy="12.9" r="1.4" fill="#00E5FF"/>
+    </g>
+  </g>
+</svg>

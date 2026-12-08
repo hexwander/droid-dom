@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 24 24" fill="none" role="img" aria-label="DroidDOM">
+  <title>DroidDOM</title>
+  <path d="M8 2.5L9.5 4.8" stroke="#00E5FF" stroke-linecap="round" stroke-width="1.6"/>
+  <path d="M16 2.5L14.5 4.8" stroke="#00E5FF" stroke-linecap="round" stroke-width="1.6"/>
+  <rect x="4" y="4.8" width="16" height="16.2" rx="4" fill="#10141A" stroke="#DFE2EB" stroke-width="1.6"/>
+  <path d="M10 10.2H8.6V15.6H10" stroke="#00E5FF" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"/>
+  <path d="M14 10.2H15.4V15.6H14" stroke="#00E5FF" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"/>
+  <circle cx="12" cy="12.9" r="1.5" fill="#00E5FF"/>
+</svg>
