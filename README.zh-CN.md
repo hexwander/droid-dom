@@ -290,12 +290,13 @@ droiddom sys logcat --crash -n 60 # `sys notifications`、`sys quick-settings`�
 
 ## 真机兼容矩阵
 
-- **框架签名实测真机（下表）**：5 台 Android 15–17（`API 35–37`）物理真机在 Root（`adb-root` / `KernelSU`）环境下通过 `droiddom fleet compat-report` 完成的方法签名转储与延迟实测，完整报告见 [**`compat-matrix/COMPAT_MATRIX.md`**](compat-matrix/COMPAT_MATRIX.md)。
+- **框架签名实测真机（下表）**：5 台 Android 15–17（`API 35–37`）物理真机已完成框架方法签名转储与实测，覆盖 Root（`adb-root` / `KernelSU`）及**非 Root `shell (uid=2000)`**（`CapEff=0`，SELinux Enforcing `u:r:shell:s0`）双模式，完整报告见 [**`compat-matrix/COMPAT_MATRIX.md`**](compat-matrix/COMPAT_MATRIX.md)。
+- **非 Root `shell (uid=2000)` 厂商设置说明**：开启标准 USB 调试即可使用语义快照、截图、UTF-8 剪贴板、应用/文件管理与无线 ADB；若在未 Root 小米 HyperOS/MIUI 上注入点击与输入，需额外开启开发者选项中的**「USB 调试（安全设置）」**（`persist.security.adbinput=1`）；OPPO/一加 ColorOS 需开启**「禁止权限监控」**。
 - **API 兼容目标范围**：面向 Android 10–17（`API 29–37`），通过反射回退同时覆盖未 Root `shell (uid=2000)` 与 Root（`adb-root`、`Magisk`、`KernelSU`、`APatch`）权限层级（`API 29–34` 为 API 兼容支持范围，下表未列入其框架签名转储）。
 
 | 设备型号 | Android / API | 系统版本 | 权限模式 | 实测基准与特性验证 |
 | :--- | :--- | :--- | :--- | :--- |
-| **REDMI K90 Pro Max (`25102RKBEC`)** | Android 17 (`API 37`) | HyperOS 4.0 | `adb-root` | 120fps Unity 场景快照 `12.08 ms`（较 `uiautomator` 快 `188x`） |
+| **REDMI K90 Pro Max (`25102RKBEC`)** | Android 17 (`API 37`) | HyperOS 4.0 | **`shell (uid=2000)`** + `adb-root` | **`shell (uid=2000)`（`u:r:shell:s0`、`CapEff=0`）**：实测均耗时 `10.02 ms` / 最佳 `9.30 ms`（对比 `uiautomator` `2347.52 ms` 快 **`234.4x`**、Token 节省 **`95.0%`**），完整通过 UTF-8 剪贴板、截图、应用与文件管理；`adb-root`：120fps Unity 场景 `12.08 ms`（`188x`） |
 | **OnePlus 15 (`PLQ110`)** | Android 17 (`API 37`) | ColorOS / OxygenOS 17 | `KernelSU` | 快照 `10.14 ms`，热连接回环 Ping `0.78 ms` |
 | **Xiaomi 14 Pro (`23116PN5BC`)** | Android 16 (`API 36`) | HyperOS 3.0 | `adb-root` | Flutter (`SemanticsOwner`) `12.46 ms` 及混合 WebView 提取 |
 | **OnePlus Ace 5 Ultra (`PLC110`)** | Android 16 (`API 36`) | ColorOS 16.0 | `adb-root` | 首帧 WebView 唤醒与输入法软键盘遮挡剔除 |

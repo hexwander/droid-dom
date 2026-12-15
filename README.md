@@ -290,12 +290,13 @@ droiddom sys logcat --crash -n 60 # `sys notifications`, `sys quick-settings`, `
 
 ## Tested Hardware Compatibility Matrix
 
-- **Signature-verified hardware (table below)**: 5 physical Android 15–17 (`API 35–37`) devices verified via `droiddom fleet compat-report` under rooted (`adb-root` / `KernelSU`) test setups; full framework method dumps live in [**`compat-matrix/COMPAT_MATRIX.md`**](compat-matrix/COMPAT_MATRIX.md).
+- **Signature-verified hardware (table below)**: 5 physical Android 15–17 (`API 35–37`) devices verified via `droiddom fleet compat-report` across both rooted (`adb-root` / `KernelSU`) and unrooted **`shell (uid=2000)`** (`CapEff=0`, SELinux Enforcing `u:r:shell:s0`) execution modes; full framework method dumps live in [**`compat-matrix/COMPAT_MATRIX.md`**](compat-matrix/COMPAT_MATRIX.md).
+- **Non-root `shell (uid=2000)` OEM note**: Standard USB debugging works out of the box for DOM snapshots, screenshots, clipboard, app/file management, and wireless ADB; on stock unrooted Xiaomi HyperOS/MIUI also enable **USB debugging (Security settings)** (`persist.security.adbinput=1`), and on ColorOS/OnePlus enable **Disable permission monitoring** so `uid=2000` input injection is permitted.
 - **API-compatible target range**: Targets Android 10–17 (`API 29–37`) across both unrooted `shell (uid=2000)` and rooted (`adb-root`, `Magisk`, `KernelSU`, `APatch`) privilege tiers via reflection fallbacks (`API 29–34` are API-targeted rather than represented in the signature table below).
 
 | Device | Android / API | OS Build | Privilege | Verified Benchmark & Notes |
 | :--- | :--- | :--- | :--- | :--- |
-| **REDMI K90 Pro Max (`25102RKBEC`)** | Android 17 (`API 37`) | HyperOS 4.0 | `adb-root` | `12.08 ms` RTT inside 120fps Unity view (`188x` vs `uiautomator`) |
+| **REDMI K90 Pro Max (`25102RKBEC`)** | Android 17 (`API 37`) | HyperOS 4.0 | **`shell (uid=2000)`** + `adb-root` | **`shell (uid=2000)` (`u:r:shell:s0`, `CapEff=0`)**: `10.02 ms` avg / `9.30 ms` best warm RTT vs `2347.52 ms` `uiautomator` (**`234.4x`** faster, **`95.0%`** fewer tokens), UTF-8 clipboard, screenshot & fleet verified; `adb-root`: `12.08 ms` RTT inside 120fps Unity view (`188x`) |
 | **OnePlus 15 (`PLQ110`)** | Android 17 (`API 37`) | ColorOS / OxygenOS 17 | `KernelSU` | `10.14 ms` snapshot RTT, `0.78 ms` warm loopback ping |
 | **Xiaomi 14 Pro (`23116PN5BC`)** | Android 16 (`API 36`) | HyperOS 3.0 | `adb-root` | `12.46 ms` Flutter (`SemanticsOwner`) & hybrid WebView trees |
 | **OnePlus Ace 5 Ultra (`PLC110`)** | Android 16 (`API 36`) | ColorOS 16.0 | `adb-root` | First-frame WebView hydration & IME occlusion culling |

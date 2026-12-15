@@ -2,7 +2,7 @@
 
 ## Verification Scope
 
-- **Signature-verified hardware (table below)**: 5 physical Android 15–17 (`API 35–37`) devices dumped directly via `droiddom fleet compat-report` under rooted (`adb-root` / `KernelSU`) test setups.
+- **Signature-verified hardware (table below)**: 5 physical Android 15–17 (`API 35–37`) devices dumped directly via `droiddom fleet compat-report` under rooted (`adb-root` / `KernelSU`) test setups, plus end-to-end **unrooted `shell (uid=2000)`** verification (`Uid=2000`, `Gid=2000`, `CapEff=0`, SELinux Enforcing `u:r:shell:s0`) on **Redmi `25102RKBEC`** (Android 17 / HyperOS 4.0: `10.02 ms` avg / `9.30 ms` best warm RTT vs `2347.52 ms` `uiautomator`, `234.4x` faster, `95.0%` token reduction, all 10 Android 17 capability flags active).
 - **API-compatible target range**: DroidDOM targets Android 10–17 (`API 29–37`) across both unrooted `shell (uid=2000)` and rooted (`adb-root`, `Magisk`, `KernelSU`, `APatch`) privilege tiers using reflection fallbacks on older APIs (`API 29–34` are API-targeted rather than represented by signature dumps below).
 - **On-device agent footprint (`v0.4.0`)**: Zero-APK `~64 KB` (`65,238` bytes) resident `droiddom-agent.jar` launched via `app_process` over token-authenticated loopback TCP.
 - **Host ADB verification & desktop launch**: Verify 4-tier zero-conflict ADB resolution without an attached phone via `droiddom doctor --host-only --json`, or launch the 60fps floating Live Deck via `droiddom live` (or by double-clicking single-file `droiddom.exe` on Windows).

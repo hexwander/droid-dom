@@ -2183,16 +2183,55 @@ fn push_embedded_jar(serial: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn wrap_direct_root_shell_drop(inner_cmd: &str) -> String {
+    let escaped = inner_cmd.replace('\'', "'\\''");
+    // Drop from `adbd` uid=0 (`DirectAdbRoot`) to genuine Android `shell (uid=2000)` with
+    // standard ADB shell supplementary groups (`input`, `log`, `adb`, `sdcard_rw`, `sdcard_r`,
+    // `inet`, `readproc`) and `u:r:shell:s0` SELinux domain so `--privilege shell` enforces a
+    // true unrooted execution boundary even on KernelSU / AOSP `adb root` devices.
+    format!(
+        "if su -g 2000 -G 1004 -G 1007 -G 1011 -G 1015 -G 1028 -G 3003 -G 3009 -Z u:r:shell:s0 --ksu-no-new-privs 2000 -c true >/dev/null 2>&1; then \
+            su -g 2000 -G 1004 -G 1007 -G 1011 -G 1015 -G 1028 -G 3003 -G 3009 -Z u:r:shell:s0 --ksu-no-new-privs 2000 -c '{0}'; \
+         elif su -g 2000 -G 1004 -G 1007 -G 1011 -G 1015 -G 1028 -G 3003 -G 3009 -Z u:r:shell:s0 2000 -c true >/dev/null 2>&1; then \
+            su -g 2000 -G 1004 -G 1007 -G 1011 -G 1015 -G 1028 -G 3003 -G 3009 -Z u:r:shell:s0 2000 -c '{0}'; \
+         elif su 2000,1004,1007,1011,1015,1028,3003,3009 sh -c true >/dev/null 2>&1; then \
+            su 2000,1004,1007,1011,1015,1028,3003,3009 sh -c '{0}'; \
+         else \
+            su 2000 -c '{0}'; \
+         fi",
+        escaped
+    )
+}
+
+fn build_daemon_launch_cmd(
+    target_flavor: RootFlavor,
+    detected_flavor: RootFlavor,
+    inner_start: &str,
+) -> String {
+    if !target_flavor.is_root() && detected_flavor == RootFlavor::DirectAdbRoot {
+        wrap_direct_root_shell_drop(inner_start)
+    } else {
+        target_flavor.wrap_shell_cmd(inner_start)
+    }
+}
+
 fn spawn_remote_daemon(serial: &str, flavor: RootFlavor, auth_token: &str) -> Result<(), String> {
     // Always use highest available privilege to clean up any prior daemon (e.g. switching root -> shell)
     let cleanup_flavor = probe_root_flavor(serial);
-    let kill_inner = "pkill -f dev.droiddom.agent.Main >/dev/null 2>&1 || true";
+    let kill_inner = if !flavor.is_root() && cleanup_flavor.is_root() {
+        format!(
+            "pkill -f '[d]ev\\.droiddom\\.agent\\.Main' >/dev/null 2>&1 || true; chmod 644 {} 2>/dev/null || true; rm -f /data/local/tmp/droiddom-shell.log 2>/dev/null || true",
+            REMOTE_JAR_PATH
+        )
+    } else {
+        "pkill -f '[d]ev\\.droiddom\\.agent\\.Main' >/dev/null 2>&1 || true".to_string()
+    };
     let _ = run_adb_timeout(
         &[
             "-s",
             serial,
             "shell",
-            &cleanup_flavor.wrap_shell_cmd(kill_inner),
+            &cleanup_flavor.wrap_shell_cmd(&kill_inner),
         ],
         4000,
     );
@@ -2209,7 +2248,7 @@ fn spawn_remote_daemon(serial: &str, flavor: RootFlavor, auth_token: &str) -> Re
         )
     };
 
-    let wrapped = flavor.wrap_shell_cmd(&inner_start);
+    let wrapped = build_daemon_launch_cmd(flavor, cleanup_flavor, &inner_start);
     let adb = resolve_adb_binary()?;
     let mut cmd = Command::new(&adb.path);
     apply_no_window(&mut cmd);
@@ -2356,10 +2395,10 @@ pub fn stop_daemon(serial_opt: Option<&str>) -> Result<String, String> {
 
     let stop_and_verify_inner = "\
         if (ps -A -o ARGS 2>/dev/null || ps -ef 2>/dev/null || ps 2>/dev/null) | grep -q '[d]ev\\.droiddom\\.agent\\.Main'; then \
-            pkill -f dev.droiddom.agent.Main 2>/dev/null || true; \
+            pkill -f '[d]ev\\.droiddom\\.agent\\.Main' 2>/dev/null || true; \
             sleep 0.25; \
             if (ps -A -o ARGS 2>/dev/null || ps -ef 2>/dev/null || ps 2>/dev/null) | grep -q '[d]ev\\.droiddom\\.agent\\.Main'; then \
-                pkill -9 -f dev.droiddom.agent.Main 2>/dev/null || true; \
+                pkill -9 -f '[d]ev\\.droiddom\\.agent\\.Main' 2>/dev/null || true; \
                 sleep 0.2; \
             fi; \
         fi; \
@@ -3083,5 +3122,34 @@ R5CR777777C            no permissions (user in plugdev group) usb:1-4 transport_
         // Cleanup shared token fixtures
         clear_device_local_caches(&wifi_alias);
         clear_device_local_caches(&hw);
+    }
+
+    #[test]
+    fn test_build_daemon_launch_cmd_drops_direct_adb_root_to_shell_uid_2000() {
+        let inner = "DROIDDOM_TOKEN=abc ANDROID_DATA=/data/local/tmp CLASSPATH=/data/local/tmp/droiddom-agent.jar nohup app_process / dev.droiddom.agent.Main >/data/local/tmp/droiddom-shell.log 2>&1 </dev/null &";
+
+        // Stock unrooted or su-based device: `adb shell` is already uid=2000, so no su wrapper is added.
+        assert_eq!(
+            build_daemon_launch_cmd(RootFlavor::UnrootedShell, RootFlavor::UnrootedShell, inner),
+            inner
+        );
+        assert_eq!(
+            build_daemon_launch_cmd(RootFlavor::UnrootedShell, RootFlavor::SuDashC, inner),
+            inner
+        );
+
+        // DirectAdbRoot device (`adbd` runs as uid=0): must explicitly drop to uid=2000 + u:r:shell:s0.
+        let dropped =
+            build_daemon_launch_cmd(RootFlavor::UnrootedShell, RootFlavor::DirectAdbRoot, inner);
+        assert!(dropped.contains("-g 2000"));
+        assert!(dropped.contains("-G 3003"));
+        assert!(dropped.contains("-Z u:r:shell:s0"));
+        assert!(dropped.contains("--ksu-no-new-privs"));
+        assert!(dropped.contains("su 2000,1004,1007,1011,1015,1028,3003,3009 sh -c"));
+        assert!(dropped.contains(inner));
+
+        // Escapes embedded single quotes cleanly.
+        let quoted = wrap_direct_root_shell_drop("echo 'hi'");
+        assert!(quoted.contains("echo '\\''hi'\\''"));
     }
 }
